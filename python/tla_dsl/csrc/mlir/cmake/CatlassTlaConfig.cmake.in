@@ -90,9 +90,12 @@ if(NOT EXISTS "${_tla_aggregate_lib}")
   message(FATAL_ERROR "CatlassTla: aggregate compiler library not found under ${_tla_aggregate_dir}")
 endif()
 
-set(_tla_include_dirs "${TLA_CATLASS_DEV_DIR}/include")
+set(_tla_include_dirs "${TLA_CATLASS_DEV_DIR}/include" ${MLIR_INCLUDE_DIRS})
 if(DEFINED CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR)
   list(APPEND _tla_include_dirs "${CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR}/include")
+endif()
+if(_tla_include_dirs)
+  list(REMOVE_DUPLICATES _tla_include_dirs)
 endif()
 #: Include directories for a downstream dialect: TLA headers, generated
 #: TableGen output, and the MLIR/tblgen headers they include.

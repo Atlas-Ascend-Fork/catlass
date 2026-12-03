@@ -10,7 +10,7 @@
 
 ## 运行
 
-先构建上游 TLA（会安装 `catlass_dev` 组件到 `csrc/mlir/build/install`）：
+先构建上游 TLA（会安装 `TlaDialect` 组件到 `csrc/mlir/build/install`）：
 
 ```bash
 bash python/tla_dsl/build.sh

@@ -273,28 +273,28 @@ if (EXISTS "${TLA_REPO_ROOT}/tests/lit/CMakeLists.txt")
 endif()
 
 # ---------------------------------------------------------------------------
-# Downstream development surface (install component: catlass_dev)
+# Downstream development surface (install component: TlaDialect)
 #
 # Installs the TLA C++ headers (public + internal + TableGen-generated) and a
 # CMake package so a downstream project can `find_package(CatlassTla CONFIG)`
-# and link TLA::Compiler. Kept in a dedicated component so the runtime wheel is
-# unchanged.
+# and link TLA::Compiler. Headers follow the MLIR layout under include/mlir/tla;
+# the dedicated component keeps the runtime wheel unchanged.
 # ---------------------------------------------------------------------------
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
-  DESTINATION catlass/dev/include
-  COMPONENT catlass_dev
+  DESTINATION catlass/include/mlir/tla
+  COMPONENT TlaDialect
   FILES_MATCHING PATTERN "*.h" PATTERN "*.td" PATTERN "*.inc")
 
 # Internal (non-public) headers a downstream pass needs to compile.
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/lib/Passes/PassesInternal.h"
-  DESTINATION catlass/dev/include/Passes
-  COMPONENT catlass_dev)
+  DESTINATION catlass/include/mlir/tla/Passes
+  COMPONENT TlaDialect)
 
 # TableGen-generated headers (tla/Ops.h.inc, Attrs.h.inc, ...).
 install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tblgen/"
-  DESTINATION catlass/dev/include
-  COMPONENT catlass_dev
+  DESTINATION catlass/include/mlir/tla
+  COMPONENT TlaDialect
   FILES_MATCHING PATTERN "*.inc")
 
 set(TLA_AGGREGATE_SONAME "")
@@ -321,4 +321,4 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfigVersion.cmake"
   DESTINATION catlass/lib/cmake/CatlassTla
-  COMPONENT catlass_dev)
+  COMPONENT TlaDialect)

@@ -19,7 +19,7 @@ bash python/tla_dsl/build.sh
 再运行本示例：
 
 ```bash
-bash python/tla_dsl/tests/framework/run.sh
+bash python/tla_dsl/tests/framework/tla_cmake_package/run.sh
 ```
 
 脚本默认读取 `csrc/mlir/build/install/catlass/lib/cmake/CatlassTla`。装在其它位置时通过环境变量覆盖：
@@ -28,7 +28,7 @@ bash python/tla_dsl/tests/framework/run.sh
 | --- | --- |
 | `CatlassTla_DIR` | `CatlassTlaConfig.cmake` 所在目录 |
 | `CATLASS_TLA_INSTALL_PREFIX` | 安装前缀（默认 `csrc/mlir/build/install`） |
-| `TLA_FRAMEWORK_BUILD_DIR` | 构建目录（默认 `tests/framework/build`） |
+| `TLA_FRAMEWORK_BUILD_DIR` | 构建目录（默认 `tests/framework/tla_cmake_package/build`） |
 | `CMAKE_ARGS` | 追加给 `cmake` 的额外参数 |
 
 ## 目录结构

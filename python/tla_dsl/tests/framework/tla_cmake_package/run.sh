@@ -13,13 +13,13 @@
 # Overrides:
 #   CATLASS_TLA_INSTALL_PREFIX  install prefix (default: csrc/mlir/build/install)
 #   CatlassTla_DIR              path to the CatlassTla CMake package directory
-#   TLA_FRAMEWORK_BUILD_DIR     build directory (default: tests/framework/build)
+#   TLA_FRAMEWORK_BUILD_DIR     build directory (default: tests/framework/tla_cmake_package/build)
 #   CMAKE_ARGS                  extra arguments appended to the configure command
 
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-tla_dsl_root="$(cd "${here}/../.." && pwd)"
+tla_dsl_root="$(cd "${here}/../../.." && pwd)"
 install_prefix="${CATLASS_TLA_INSTALL_PREFIX:-${tla_dsl_root}/csrc/mlir/build/install}"
 catlass_tla_dir="${CatlassTla_DIR:-${install_prefix}/catlass/lib/cmake/CatlassTla}"
 build_dir="${TLA_FRAMEWORK_BUILD_DIR:-${here}/build}"

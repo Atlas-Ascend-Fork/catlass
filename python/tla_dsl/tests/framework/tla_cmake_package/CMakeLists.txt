@@ -8,7 +8,7 @@
 
 # Standalone example: build a small dialect against the installed CatlassTla
 # CMake package. It is not part of the pytest or lit suites; run it by hand with
-# tests/framework/run.sh.
+# tests/framework/tla_cmake_package/run.sh.
 cmake_minimum_required(VERSION 3.20)
 project(tla_downstream_example LANGUAGES CXX)
 

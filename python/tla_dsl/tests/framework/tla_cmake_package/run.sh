@@ -7,12 +7,15 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-# Build the standalone downstream example against the installed CatlassTla
-# package. This is a manual check, not part of the pytest or lit suites.
+# Build and run the standalone downstream compiler example. This is a manual
+# check, not part of the pytest or lit suites. It needs the catlass Python
+# package installed first, e.g.:
+#
+#   python -m pip install -e python/tla_dsl
 #
 # Overrides:
-#   CATLASS_TLA_INSTALL_PREFIX  install prefix (default: csrc/mlir/build/install)
 #   CatlassTla_DIR              path to the CatlassTla CMake package directory
+#   CATLASS_TLA_INSTALL_PREFIX  build-tree install prefix fallback
 #   TLA_FRAMEWORK_BUILD_DIR     build directory (default: tests/framework/tla_cmake_package/build)
 #   CMAKE_ARGS                  extra arguments appended to the configure command
 
@@ -20,10 +23,29 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tla_dsl_root="$(cd "${here}/../../.." && pwd)"
-install_prefix="${CATLASS_TLA_INSTALL_PREFIX:-${tla_dsl_root}/csrc/mlir/build/install}"
-# CMAKE_INSTALL_LIBDIR is lib or lib64 depending on the platform, as with MLIR.
+build_dir="${TLA_FRAMEWORK_BUILD_DIR:-${here}/build}"
+
+# Prefer the installed catlass package: pip install places the TLA headers and
+# the CatlassTla package beside the catlass module.
 catlass_tla_dir="${CatlassTla_DIR:-}"
 if [[ -z "${catlass_tla_dir}" ]]; then
+  python_bin="${PYTHON:-python}"
+  if command -v "${python_bin}" >/dev/null 2>&1; then
+    installed_catlass="$("${python_bin}" -c \
+      'import os, catlass; print(os.path.dirname(catlass.__file__))' 2>/dev/null || true)"
+    for candidate in "${installed_catlass}"/lib*/cmake/CatlassTla; do
+      if [[ -f "${candidate}/CatlassTlaConfig.cmake" ]]; then
+        catlass_tla_dir="${candidate}"
+        break
+      fi
+    done
+  fi
+fi
+
+# Fall back to the install tree produced by build.sh.
+if [[ -z "${catlass_tla_dir}" ]]; then
+  install_prefix="${CATLASS_TLA_INSTALL_PREFIX:-${tla_dsl_root}/csrc/mlir/build/install}"
+  # CMAKE_INSTALL_LIBDIR is lib or lib64 depending on the platform, as with MLIR.
   for candidate in "${install_prefix}/catlass"/lib*/cmake/CatlassTla; do
     if [[ -f "${candidate}/CatlassTlaConfig.cmake" ]]; then
       catlass_tla_dir="${candidate}"
@@ -31,11 +53,11 @@ if [[ -z "${catlass_tla_dir}" ]]; then
     fi
   done
 fi
-build_dir="${TLA_FRAMEWORK_BUILD_DIR:-${here}/build}"
 
 if [[ ! -f "${catlass_tla_dir}/CatlassTlaConfig.cmake" ]]; then
-  echo "error: CatlassTla package not found at ${catlass_tla_dir}" >&2
-  echo "build the upstream TLA first: bash ${tla_dsl_root}/build.sh" >&2
+  echo "error: CatlassTla package not found" >&2
+  echo "install the catlass Python package first:" >&2
+  echo "  python -m pip install -e ${tla_dsl_root}" >&2
   echo "or set CatlassTla_DIR / CATLASS_TLA_INSTALL_PREFIX" >&2
   exit 1
 fi
@@ -55,13 +77,18 @@ fi
 
 echo "==> Configuring ${build_dir}"
 cmake "${cmake_args[@]}"
-echo "==> Building downstream_example"
+echo "==> Building the downstream compiler"
 cmake --build "${build_dir}"
 
-library="${build_dir}/libdownstream_example.so"
+echo "==> Lowering tlaext.add to tla.add"
+"${build_dir}/tlaext-compile" "${here}/examples/add.tlaext.mlir" \
+  > "${build_dir}/add.tla.mlir"
+diff -u "${here}/examples/add.tla.mlir" "${build_dir}/add.tla.mlir"
+
+library="${build_dir}/libtlaext.so"
 if [[ -f "${library}" ]] && command -v readelf >/dev/null 2>&1; then
   echo "==> ${library} dependencies:"
   readelf -d "${library}" | grep NEEDED || true
 fi
 
-echo "downstream CMake package example built successfully: ${build_dir}"
+echo "downstream compiler example built and verified: ${build_dir}"

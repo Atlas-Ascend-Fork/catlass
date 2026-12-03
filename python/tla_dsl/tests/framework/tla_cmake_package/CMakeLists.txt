@@ -6,8 +6,9 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-# Standalone example: build a small dialect against the installed CatlassTla
-# CMake package. It is not part of the pytest or lit suites; run it by hand with
+# Standalone example: a small compiler that lowers its own add op to TLA's
+# tla.add, built against the installed CatlassTla CMake package. It is not part
+# of the pytest or lit suites; run it by hand with
 # tests/framework/tla_cmake_package/run.sh.
 cmake_minimum_required(VERSION 3.20)
 project(tla_downstream_example LANGUAGES CXX)
@@ -23,21 +24,35 @@ foreach(_target TLA::Compiler TLA::Passes TLA::Headers)
   endif()
 endforeach()
 
-# Generate Ops.h.inc / Ops.cpp.inc for the example dialect with the same
+# Generate Ops.h.inc / Ops.cpp.inc for the tlaext dialect with the same
 # mlir-tblgen the compiler itself was built with.
 tla_tablegen_dialect_ops(
-  NAME downstream
-  TD_FILE "${CMAKE_CURRENT_SOURCE_DIR}/include/downstream/DownstreamOps.td"
+  NAME tlaext
+  TD_FILE "${CMAKE_CURRENT_SOURCE_DIR}/include/tlaext/TlaExtOps.td"
   OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/tblgen"
+  INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/include"
   # AscendNPU-IR's MLIR TableGen files select the patched Type/AttrDef
   # definitions under this define; the compiler itself builds with it too.
   DEFINES BSPUB_DAVINCI_BISHENGIR_A5
 )
 
-add_library(downstream_example SHARED src/DownstreamOps.cpp)
-target_include_directories(downstream_example PRIVATE
+# The downstream dialect and the tlaext.add -> tla.add lowering.
+add_library(tlaext SHARED
+  src/TlaExtDialect.cpp
+  src/TlaExtOps.cpp
+  src/TlaExtToTla.cpp)
+target_include_directories(tlaext PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
-  "${downstream_TABLEGEN_INCLUDE_DIR}")
-target_compile_definitions(downstream_example PRIVATE BSPUB_DAVINCI_BISHENGIR_A5)
-target_link_libraries(downstream_example PRIVATE TLA::Passes)
-add_dependencies(downstream_example ${downstream_TABLEGEN_TARGET})
+  "${tlaext_TABLEGEN_INCLUDE_DIR}")
+target_compile_definitions(tlaext PRIVATE BSPUB_DAVINCI_BISHENGIR_A5)
+target_link_libraries(tlaext PRIVATE TLA::Passes)
+add_dependencies(tlaext ${tlaext_TABLEGEN_TARGET})
+
+# Driver: parse tlaext MLIR, run the lowering, print TLA MLIR.
+add_executable(tlaext-compile tools/tlaext-compile.cpp)
+target_include_directories(tlaext-compile PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_definitions(tlaext-compile PRIVATE BSPUB_DAVINCI_BISHENGIR_A5)
+target_link_libraries(tlaext-compile PRIVATE tlaext TLA::Passes)
+# Find libtlaext.so from the binary's own directory without LD_LIBRARY_PATH.
+set_target_properties(tlaext-compile PROPERTIES BUILD_RPATH "$ORIGIN")

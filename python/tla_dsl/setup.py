@@ -222,11 +222,20 @@ class CMakeBuild(build_ext):
                 src = installed_catlass / subdir
                 if src.is_dir():
                     self._install(src, extension_dir / subdir)
+            # Ship the CatlassTla CMake package so an installed package can run
+            # find_package(CatlassTla) without a separate build tree.
+            for lib_dir in sorted(installed_catlass.glob("lib*")):
+                if lib_dir.is_dir():
+                    self._install(lib_dir, extension_dir / lib_dir.name)
         else:
-            # dev mode: symlink/copy _mlir and .so back to source tree
-            mlir_src = installed_catlass / "_mlir"
-            if mlir_src.is_dir():
-                self._install(mlir_src, PROJECT_ROOT / "catlass" / "_mlir")
+            # dev mode: symlink/copy _mlir, headers and the .so back to source tree
+            for subdir in ("_mlir", "include"):
+                src = installed_catlass / subdir
+                if src.is_dir():
+                    self._install(src, PROJECT_ROOT / "catlass" / subdir)
+            for lib_dir in sorted(installed_catlass.glob("lib*")):
+                if lib_dir.is_dir():
+                    self._install(lib_dir, PROJECT_ROOT / "catlass" / lib_dir.name)
             so_files = list(installed_catlass.glob("_tla_type_bridge_native*.so"))
             if so_files:
                 self._install(so_files[0], PROJECT_ROOT / "catlass" / so_files[0].name)

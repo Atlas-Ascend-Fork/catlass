@@ -21,7 +21,16 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tla_dsl_root="$(cd "${here}/../../.." && pwd)"
 install_prefix="${CATLASS_TLA_INSTALL_PREFIX:-${tla_dsl_root}/csrc/mlir/build/install}"
-catlass_tla_dir="${CatlassTla_DIR:-${install_prefix}/catlass/lib/cmake/CatlassTla}"
+# CMAKE_INSTALL_LIBDIR is lib or lib64 depending on the platform, as with MLIR.
+catlass_tla_dir="${CatlassTla_DIR:-}"
+if [[ -z "${catlass_tla_dir}" ]]; then
+  for candidate in "${install_prefix}/catlass"/lib*/cmake/CatlassTla; do
+    if [[ -f "${candidate}/CatlassTlaConfig.cmake" ]]; then
+      catlass_tla_dir="${candidate}"
+      break
+    fi
+  done
+fi
 build_dir="${TLA_FRAMEWORK_BUILD_DIR:-${here}/build}"
 
 if [[ ! -f "${catlass_tla_dir}/CatlassTlaConfig.cmake" ]]; then

@@ -275,27 +275,46 @@ endif()
 # ---------------------------------------------------------------------------
 # Downstream development surface (install component: TlaDialect)
 #
-# Installs the TLA C++ headers (public + internal + TableGen-generated) and a
-# CMake package so a downstream project can `find_package(CatlassTla CONFIG)`
-# and link TLA::Compiler. Headers follow the MLIR layout under include/mlir/tla;
-# the dedicated component keeps the runtime wheel unchanged.
+# Mirrors the MLIR install layout: the TLA C++ headers (public + internal +
+# TableGen-generated) land under <prefix>/include/mlir/tla, and the CMake
+# package under <prefix>/<libdir>/cmake/CatlassTla. Kept in a dedicated
+# component so the runtime wheel is unchanged.
 # ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+set(TLA_INSTALL_PACKAGE_ROOT catlass)
+set(TLA_INSTALL_INCLUDEDIR
+    "${TLA_INSTALL_PACKAGE_ROOT}/${CMAKE_INSTALL_INCLUDEDIR}/mlir/tla")
+set(TLA_INSTALL_CMAKEDIR
+    "${TLA_INSTALL_PACKAGE_ROOT}/${CMAKE_INSTALL_LIBDIR}/cmake/CatlassTla")
+
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
-  DESTINATION catlass/include/mlir/tla
+  DESTINATION "${TLA_INSTALL_INCLUDEDIR}"
   COMPONENT TlaDialect
-  FILES_MATCHING PATTERN "*.h" PATTERN "*.td" PATTERN "*.inc")
+  FILES_MATCHING
+  PATTERN "*.def"
+  PATTERN "*.h"
+  PATTERN "*.inc"
+  PATTERN "*.td"
+  PATTERN "LICENSE.TXT")
 
 # Internal (non-public) headers a downstream pass needs to compile.
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/lib/Passes/PassesInternal.h"
-  DESTINATION catlass/include/mlir/tla/Passes
+  DESTINATION "${TLA_INSTALL_INCLUDEDIR}/Passes"
   COMPONENT TlaDialect)
 
-# TableGen-generated headers (tla/Ops.h.inc, Attrs.h.inc, ...).
+# TableGen-generated headers (tla/Ops.h.inc, Attrs.h.inc, ...), installed from
+# the build tree the same way MLIR installs its generated headers.
 install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tblgen/"
-  DESTINATION catlass/include/mlir/tla
+  DESTINATION "${TLA_INSTALL_INCLUDEDIR}"
   COMPONENT TlaDialect
-  FILES_MATCHING PATTERN "*.inc")
+  FILES_MATCHING
+  PATTERN "*.def"
+  PATTERN "*.gen"
+  PATTERN "*.h"
+  PATTERN "*.inc"
+  PATTERN "*.td"
+  PATTERN "CMakeFiles" EXCLUDE)
 
 set(TLA_AGGREGATE_SONAME "")
 # The aggregate library SOVERSION is derived from the LLVM/MLIR package version
@@ -312,7 +331,7 @@ include(CMakePackageConfigHelpers)
 configure_package_config_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CatlassTlaConfig.cmake.in"
   "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfig.cmake"
-  INSTALL_DESTINATION catlass/lib/cmake/CatlassTla)
+  INSTALL_DESTINATION "${TLA_INSTALL_CMAKEDIR}")
 write_basic_package_version_file(
   "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfigVersion.cmake"
   VERSION "${_tla_aggregate_version}"
@@ -320,5 +339,5 @@ write_basic_package_version_file(
 install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfigVersion.cmake"
-  DESTINATION catlass/lib/cmake/CatlassTla
+  DESTINATION "${TLA_INSTALL_CMAKEDIR}"
   COMPONENT TlaDialect)

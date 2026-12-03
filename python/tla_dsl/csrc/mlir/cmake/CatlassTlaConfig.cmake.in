@@ -29,11 +29,12 @@
 
 include(CMakeFindDependencyMacro)
 
-# Layout (relative to this file at <prefix>/lib/cmake/CatlassTla):
+# Layout (relative to this file at <prefix>/<libdir>/cmake/CatlassTla):
 #   <prefix>/include/mlir/tla       - TLA C++ + generated headers
 #   <prefix>/../_mlir/_mlir_libs    - the aggregate compiler shared library
 get_filename_component(_tla_catlass_root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
-set(TLA_CATLASS_INCLUDE_DIR "${_tla_catlass_root}/include/mlir/tla")
+set(TLA_CATLASS_INCLUDE_DIR
+    "${_tla_catlass_root}/@CMAKE_INSTALL_INCLUDEDIR@/mlir/tla")
 
 # MLIR/LLVM package locations and mlir-tblgen used to build this compiler.
 # Downstream projects get them as defaults; setting MLIR_DIR / LLVM_DIR or

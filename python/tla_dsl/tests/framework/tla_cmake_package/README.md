@@ -22,7 +22,7 @@ bash python/tla_dsl/build.sh
 bash python/tla_dsl/tests/framework/tla_cmake_package/run.sh
 ```
 
-脚本默认读取 `csrc/mlir/build/install/catlass/lib/cmake/CatlassTla`。装在其它位置时通过环境变量覆盖：
+脚本默认在 `csrc/mlir/build/install/catlass/lib*/cmake/CatlassTla` 下查找（`CMAKE_INSTALL_LIBDIR` 在部分平台为 `lib64`）。装在其它位置时通过环境变量覆盖：
 
 | 变量 | 作用 |
 | --- | --- |

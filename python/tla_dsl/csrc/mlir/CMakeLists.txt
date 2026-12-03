@@ -271,3 +271,54 @@ set(CATLASS_DSL_TLA_COMPILE_TOOL
 if (EXISTS "${TLA_REPO_ROOT}/tests/lit/CMakeLists.txt")
   add_subdirectory(${TLA_REPO_ROOT}/tests/lit ${CMAKE_CURRENT_BINARY_DIR}/tests/lit)
 endif()
+
+# ---------------------------------------------------------------------------
+# Downstream development surface (install component: catlass_dev)
+#
+# Installs the TLA C++ headers (public + internal + TableGen-generated) and a
+# CMake package so a downstream project can `find_package(CatlassTla CONFIG)`
+# and link TLA::Compiler. Kept in a dedicated component so the runtime wheel is
+# unchanged.
+# ---------------------------------------------------------------------------
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
+  DESTINATION catlass/dev/include
+  COMPONENT catlass_dev
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.td" PATTERN "*.inc")
+
+# Internal (non-public) headers a downstream pass needs to compile.
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/lib/Passes/PassesInternal.h"
+  DESTINATION catlass/dev/include/Passes
+  COMPONENT catlass_dev)
+
+# TableGen-generated headers (tla/Ops.h.inc, Attrs.h.inc, ...).
+install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tblgen/"
+  DESTINATION catlass/dev/include
+  COMPONENT catlass_dev
+  FILES_MATCHING PATTERN "*.inc")
+
+set(TLA_AGGREGATE_SONAME "")
+# The aggregate library SOVERSION is derived from the LLVM/MLIR package version
+# (see python/CMakeLists.txt); recompute it here for the install metadata.
+set(_tla_aggregate_version "${LLVM_PACKAGE_VERSION}")
+if(NOT _tla_aggregate_version)
+  set(_tla_aggregate_version "19.1")
+endif()
+string(REGEX REPLACE "^([0-9]+\\.[0-9]+).*$" "\\1"
+       _tla_aggregate_version "${_tla_aggregate_version}")
+set(TLA_AGGREGATE_SONAME "libCatlassAggregateCAPI.so.${_tla_aggregate_version}")
+
+include(CMakePackageConfigHelpers)
+configure_package_config_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CatlassTlaConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfig.cmake"
+  INSTALL_DESTINATION catlass/lib/cmake/CatlassTla)
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfigVersion.cmake"
+  VERSION "${_tla_aggregate_version}"
+  COMPATIBILITY SameMajorVersion)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/CatlassTlaConfigVersion.cmake"
+  DESTINATION catlass/lib/cmake/CatlassTla
+  COMPONENT catlass_dev)

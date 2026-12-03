@@ -1,0 +1,188 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+#
+# CatlassTlaConfig.cmake - CMake package for building against the CATLASS
+# Python TLA compiler.
+#
+# Provides:
+#   TLA::Compiler           - the aggregate compiler shared library (TLA passes + MLIR)
+#   TLA::Passes             - the TLA pass factory API
+#   TLA::Headers            - INTERFACE target carrying the TLA C++ include directories
+#   TLA_INCLUDE_DIRS        - TLA + MLIR include directories for a downstream dialect
+#   TLA_MLIR_DIR / TLA_LLVM_DIR / TLA_MLIR_TABLEGEN_EXE
+#                           - build-time MLIR/LLVM locations and mlir-tblgen
+#   tla_tablegen_dialect_ops(...)
+#                           - generate Ops.h.inc/Ops.cpp.inc for a downstream dialect
+#
+# The compiler library is the single MLIR image already loaded by the Catlass
+# Python bridge via DT_NEEDED; a project that links TLA::Compiler shares it and
+# must not bundle a second MLIR runtime. TLA::Passes is an interface onto the
+# same image: the TLA pass symbols are compiled into the aggregate library, so
+# linking TLA::Passes adds the pass API without a second copy of MLIR.
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+# Layout (relative to this file at <prefix>/lib/cmake/CatlassTla):
+#   <prefix>/dev/include            - TLA C++ + generated headers
+#   <prefix>/../_mlir/_mlir_libs    - the aggregate compiler shared library
+get_filename_component(_tla_catlass_root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(TLA_CATLASS_DEV_DIR "${_tla_catlass_root}/dev")
+
+# MLIR/LLVM package locations and mlir-tblgen used to build this compiler.
+# Downstream projects get them as defaults; setting MLIR_DIR / LLVM_DIR or
+# CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR before find_package overrides them.
+set(TLA_MLIR_DIR "@MLIR_DIR@")
+set(TLA_LLVM_DIR "@LLVM_DIR@")
+set(TLA_MLIR_TABLEGEN_EXE "@MLIR_TABLEGEN_EXE@")
+
+# AscendNPU-IR supplies MLIR/LLVM and the bishengir (HIVM) headers the passes use.
+if(NOT DEFINED CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR AND DEFINED ENV{CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR})
+  set(CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR "$ENV{CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR}")
+endif()
+if(DEFINED CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR)
+  if(NOT DEFINED MLIR_DIR)
+    set(MLIR_DIR "${CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR}/lib/cmake/mlir")
+  endif()
+  if(NOT DEFINED LLVM_DIR)
+    set(LLVM_DIR "${CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR}/lib/cmake/llvm")
+  endif()
+endif()
+if(NOT DEFINED MLIR_DIR AND DEFINED TLA_MLIR_DIR AND EXISTS "${TLA_MLIR_DIR}/MLIRConfig.cmake")
+  set(MLIR_DIR "${TLA_MLIR_DIR}")
+endif()
+if(NOT DEFINED LLVM_DIR AND DEFINED TLA_LLVM_DIR AND EXISTS "${TLA_LLVM_DIR}/LLVMConfig.cmake")
+  set(LLVM_DIR "${TLA_LLVM_DIR}")
+endif()
+
+if(NOT TARGET MLIR)
+  find_dependency(MLIR CONFIG)
+endif()
+if(NOT TARGET LLVM)
+  find_dependency(LLVM CONFIG)
+endif()
+
+# MLIRConfig may expose mlir-tblgen as a bare name; resolve it to a path so
+# tla_tablegen_dialect_ops can run it without relying on PATH.
+if(NOT TLA_MLIR_TABLEGEN_EXE OR NOT EXISTS "${TLA_MLIR_TABLEGEN_EXE}")
+  find_program(_TLA_MLIR_TABLEGEN_EXE
+    NAMES mlir-tblgen
+    HINTS
+      "${TLA_MLIR_DIR}/../../../bin"
+      "${CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR}/bin")
+  if(_TLA_MLIR_TABLEGEN_EXE)
+    set(TLA_MLIR_TABLEGEN_EXE "${_TLA_MLIR_TABLEGEN_EXE}")
+  endif()
+endif()
+
+set(_tla_aggregate_dir "${_tla_catlass_root}/_mlir/_mlir_libs")
+set(_tla_aggregate_lib "${_tla_aggregate_dir}/@TLA_AGGREGATE_SONAME@")
+if(NOT EXISTS "${_tla_aggregate_lib}")
+  set(_tla_aggregate_lib "${_tla_aggregate_dir}/libCatlassAggregateCAPI.so")
+endif()
+if(NOT EXISTS "${_tla_aggregate_lib}")
+  message(FATAL_ERROR "CatlassTla: aggregate compiler library not found under ${_tla_aggregate_dir}")
+endif()
+
+set(_tla_include_dirs "${TLA_CATLASS_DEV_DIR}/include")
+if(DEFINED CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR)
+  list(APPEND _tla_include_dirs "${CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR}/include")
+endif()
+#: Include directories for a downstream dialect: TLA headers, generated
+#: TableGen output, and the MLIR/tblgen headers they include.
+set(TLA_INCLUDE_DIRS "${_tla_include_dirs}")
+
+if(NOT TARGET TLA::Compiler)
+  add_library(TLA::Compiler SHARED IMPORTED)
+  set_target_properties(TLA::Compiler PROPERTIES
+    IMPORTED_LOCATION "${_tla_aggregate_lib}"
+    INTERFACE_INCLUDE_DIRECTORIES "${_tla_include_dirs}"
+    # A downstream library normally installs beside the aggregate image and
+    # relies on $ORIGIN; expose the directory so it can be added to the rpath.
+    INTERFACE_LINK_OPTIONS "-Wl,-rpath,${_tla_aggregate_dir}"
+  )
+  set(TLA_COMPILER_LIBRARY_DIR "${_tla_aggregate_dir}")
+endif()
+
+if(NOT TARGET TLA::Passes)
+  # The TLA pass factories live in the aggregate image. This target names that
+  # API; it intentionally carries no library of its own so a downstream module
+  # cannot embed a second MLIR runtime.
+  add_library(TLA::Passes INTERFACE IMPORTED)
+  set_target_properties(TLA::Passes PROPERTIES
+    INTERFACE_LINK_LIBRARIES TLA::Compiler
+  )
+endif()
+
+if(NOT TARGET TLA::Headers)
+  add_library(TLA::Headers INTERFACE IMPORTED)
+  set_target_properties(TLA::Headers PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_tla_include_dirs}"
+  )
+endif()
+
+# ---------------------------------------------------------------------------
+# tla_tablegen_dialect_ops(NAME <name> TD_FILE <file.td> OUTPUT_DIR <dir>
+#                          [INCLUDE_DIRS <dir>...] [DEFINES <def>...]
+#                          [DEPENDS <file>...])
+#
+# Generate <OUTPUT_DIR>/<name>/Ops.{h,cpp}.inc from a downstream ODS file with
+# the mlir-tblgen this compiler was built against. Sets, in the caller scope:
+#   <name>_TABLEGEN_TARGET        custom target to depend on
+#   <name>_TABLEGEN_INCLUDE_DIR   directory the dialect sources include from
+#
+# A downstream dialect source then does:
+#   #include "<name>/Ops.h.inc"      // GET_OP_CLASSES
+#   #include "<name>/Ops.cpp.inc"    // GET_OP_LIST / definitions
+# ---------------------------------------------------------------------------
+function(tla_tablegen_dialect_ops)
+  cmake_parse_arguments(ARG "" "NAME;TD_FILE;OUTPUT_DIR" "INCLUDE_DIRS;DEFINES;DEPENDS" ${ARGN})
+  if(NOT ARG_NAME OR NOT ARG_TD_FILE OR NOT ARG_OUTPUT_DIR)
+    message(FATAL_ERROR "tla_tablegen_dialect_ops requires NAME, TD_FILE and OUTPUT_DIR")
+  endif()
+  if(NOT TLA_MLIR_TABLEGEN_EXE OR NOT EXISTS "${TLA_MLIR_TABLEGEN_EXE}")
+    message(FATAL_ERROR
+      "tla_tablegen_dialect_ops: mlir-tblgen not found. Set TLA_MLIR_TABLEGEN_EXE "
+      "or CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR before find_package(CatlassTla).")
+  endif()
+
+  set(_inc_dir "${ARG_OUTPUT_DIR}/${ARG_NAME}")
+  set(_ops_h "${_inc_dir}/Ops.h.inc")
+  set(_ops_cpp "${_inc_dir}/Ops.cpp.inc")
+  # TLA headers + MLIR/tblgen headers are always searchable; the caller can add
+  # its own source tree and any extra definition.
+  set(_include_dirs ${TLA_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS} ${ARG_INCLUDE_DIRS})
+  if(_include_dirs)
+    list(REMOVE_DUPLICATES _include_dirs)
+  endif()
+  set(_tblgen_flags "")
+  foreach(_dir IN LISTS _include_dirs)
+    list(APPEND _tblgen_flags -I "${_dir}")
+  endforeach()
+  foreach(_def IN LISTS ARG_DEFINES)
+    list(APPEND _tblgen_flags -D "${_def}")
+  endforeach()
+
+  add_custom_command(
+    OUTPUT "${_ops_h}" "${_ops_cpp}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_inc_dir}"
+    COMMAND "${TLA_MLIR_TABLEGEN_EXE}" --gen-op-decls "${ARG_TD_FILE}"
+            ${_tblgen_flags} -o "${_ops_h}"
+    COMMAND "${TLA_MLIR_TABLEGEN_EXE}" --gen-op-defs "${ARG_TD_FILE}"
+            ${_tblgen_flags} -o "${_ops_cpp}"
+    COMMAND_EXPAND_LISTS
+    DEPENDS "${ARG_TD_FILE}" ${ARG_DEPENDS}
+    VERBATIM
+  )
+  add_custom_target("${ARG_NAME}_tblgen" DEPENDS "${_ops_h}" "${_ops_cpp}")
+  set("${ARG_NAME}_TABLEGEN_TARGET" "${ARG_NAME}_tblgen" PARENT_SCOPE)
+  set("${ARG_NAME}_TABLEGEN_INCLUDE_DIR" "${ARG_OUTPUT_DIR}" PARENT_SCOPE)
+endfunction()
+
+check_required_components(CatlassTla)

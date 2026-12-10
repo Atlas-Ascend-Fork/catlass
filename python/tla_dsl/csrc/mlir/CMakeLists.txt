@@ -6,6 +6,14 @@ endif()
 project(tla LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 
+# Embedded mode: CATLASS is configured as a subdirectory of CATCCOS. Keep
+# project(tla) even when embedded: lib/CAPI, lib/Passes, lib/Tools and
+# tools/tla-compile rely on PROJECT_SOURCE_DIR / PROJECT_BINARY_DIR pointing at
+# this csrc/mlir tree.
+option(CATLASS_EMBEDDED_IN_CATCCOS
+       "Build CATLASS as a subproject of CATCCOS" OFF)
+message("-- CATLASS_EMBEDDED_IN_CATCCOS Value: ${CATLASS_EMBEDDED_IN_CATCCOS}")
+
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   add_compile_options(-fstack-protector-strong)
   add_link_options(-Wl,-z,relro,-z,now)
@@ -265,9 +273,11 @@ add_subdirectory(python)
 # Convenience target: build all compiler tools.
 add_custom_target(tla-compiler DEPENDS TlaCompile _tla_type_bridge_native)
 
-# Lit regression tests for compiler tools.
+# Lit regression tests for compiler tools. CATCCOS owns the lit suite when
+# CATLASS is built as a subproject.
 set(CATLASS_DSL_TLA_COMPILE_TOOL
     "${CMAKE_CURRENT_BINARY_DIR}/tools/tla-compile/TlaCompile")
-if (EXISTS "${TLA_REPO_ROOT}/tests/lit/CMakeLists.txt")
+if (NOT CATLASS_EMBEDDED_IN_CATCCOS AND
+    EXISTS "${TLA_REPO_ROOT}/tests/lit/CMakeLists.txt")
   add_subdirectory(${TLA_REPO_ROOT}/tests/lit ${CMAKE_CURRENT_BINARY_DIR}/tests/lit)
 endif()

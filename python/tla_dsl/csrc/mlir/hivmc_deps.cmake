@@ -10,8 +10,10 @@
 
 # Static link closure of the in-process hivmc entry point
 # (bishengir::runHIVMCCompile), resolved from AscendNPU-IR r693abf3.
-# Each name is passed as -l<name> and resolved through
-# ${CATLASS_DSL_HIVM_LIB_DIR}, added by link_directories() in CMakeLists.txt.
+# Entries are bare target/library names; imported targets retain their
+# exported link dependencies. Other names use CATLASS_DSL_HIVM_LIB_DIR.
+# CATLASS_DSL_HIVM_REQUIRED_LIBS is omitted here because python/CMakeLists.txt
+# links both lists in the same archive group.
 # Dialects and archives a TLA kernel never uses, and archives that contribute
 # no objects to the link, are omitted. The list is explicit: no configure-time
 # dependency walk.
@@ -21,59 +23,36 @@
 # pulls (verify with a linker map). A missing archive fails at link time.
 set(CATLASS_DSL_HIVMC_REQUIRED_LIB_FILES
     # AscendNPU-IR / HIVM compile stack
-    BiShengIRAnnotationDialect
     BiShengIRAnnotationTransforms
     BiShengIRAscendDPXDialect
     BiShengIRBufferizationTransforms
-    BiShengIRDialectUtils
     BiShengIRExecutionEngineTransforms
     BiShengIRFuncToLLVM
-    BiShengIRHACCDialect
     BiShengIRHACCPipelines
-    BiShengIRHACCTransforms
-    BiShengIRHACCUtils
-    BiShengIRHFusionDialect
     BiShengIRHFusionTransformOps
     BiShengIRHFusionTransforms
-    BiShengIRHFusionUtils
     BiShengIRHIVMCLib
     BiShengIRHIVMCLibA3
     BiShengIRHIVMCLibA5
-    BiShengIRHIVMDialect
-    BiShengIRHIVMToStandard
     BiShengIRHIVMTransformOps
-    BiShengIRHIVMTransforms
     BiShengIRLLVMCommonConversion
     BiShengIRLinalgCanonicalizations
     BiShengIRLinalgDialectExt
-    BiShengIRMathExtDialect
-    BiShengIRMemRefDialect
-    BiShengIRMemRefExtDialect
     BiShengIRPass
     BiShengIRRetriablePassManager
     BiShengIRSCFTransformOps
     BiShengIRSCFTransforms
     BiShengIRSCFUtils
-    BiShengIRScopeDialect
     BiShengIRScopeTransforms
-    BiShengIRSymbolDialect
-    BiShengIRTensorDialect
     BiShengIRTensorTransforms
     BiShengIRToLLVMIRTranslationRegistration
     BiShengIRToolUtils
     BiShengIRTransform
     BiShengIRTransformOps
     BishengIRLLVMTransforms
-    MLIRAVEDialect
-    MLIRAVEUtils
     MLIRHACCToLLVM
     MLIRHACCToLLVMIRTranslation
-    MLIRHIVMAVEToAVEIntrin
-    MLIRHIVMAVEToStandard
-    MLIRHIVMAVETransforms
-    MLIRHIVMRegbaseIntrinsDialect
     MLIRHIVMRegbaseIntrinsToLLVMIRTranslation
-    MLIRHIVMRegbaseIntrinsUtils
     MLIRHIVMToLLVM
     MLIRHIVMToLLVMIRTranslation
 
@@ -323,7 +302,6 @@ set(CATLASS_DSL_HIVMC_REQUIRED_LIB_FILES
     MLIRTensorToSPIRV
     MLIRTensorTransformOps
     MLIRTensorTransforms
-    MLIRTensorUtils
     MLIRTilingInterface
     MLIRTosaDialect
     MLIRTosaShardingInterfaceImpl

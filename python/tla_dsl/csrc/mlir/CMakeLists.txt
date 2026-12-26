@@ -16,6 +16,16 @@ endif()
 project(tla LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 
+# Resolve the shared C++ runtime for the Python extension. The link options are
+# applied to CatlassAggregateCAPI only; TlaCompile keeps its existing linker
+# driver selection for conda toolchains.
+if("stdc++" IN_LIST CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+  find_library(CATLASS_SHARED_CXX_RUNTIME
+    NAMES "${CMAKE_SHARED_LIBRARY_PREFIX}stdc++${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    PATHS ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES}
+    NO_DEFAULT_PATH REQUIRED)
+endif()
+
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   add_compile_options(-fstack-protector-strong)
   add_link_options(-Wl,-z,relro,-z,now)

@@ -191,6 +191,16 @@ target_link_libraries(CatlassAggregateCAPI PRIVATE
   ${CATLASS_DSL_HIVMC_REQUIRED_LIB_FILES}
   -Wl,--end-group
 )
+if(CATLASS_SHARED_CXX_RUNTIME)
+  # Keep this policy on the Python shared library. TlaCompile may use a
+  # different final linker driver for conda toolchains. Clang needs the
+  # explicit suppression; GCC already links its C++ runtime by default.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_link_options(CatlassAggregateCAPI PRIVATE -nostdlib++)
+  endif()
+  target_link_libraries(CatlassAggregateCAPI PRIVATE
+    "${CATLASS_SHARED_CXX_RUNTIME}")
+endif()
 add_dependencies(CatlassAggregateCAPI TlaCompilePipeline TlaPasses)
 
 add_mlir_python_modules(CatlassPythonModules

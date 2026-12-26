@@ -650,6 +650,50 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         [["dsl_tutorials/extern_op/extern_simd_vf_add.py", *dev]],
     )
 
+    address_types = (
+        "Bool", "Int8", "UInt8", "HiFloat8", "Float8E4M3FN", "Float8E5M2",
+        "Float8E8M0", "Float4E2M1x2", "Float4E1M2x2", "Int4x2", "Int16",
+        "UInt16", "Float16", "BFloat16", "Int32", "UInt32", "Float32",
+        "Int64", "UInt64", "Float64",
+    )
+    address_cases = {
+        **{mode: address_types for mode in ("aligned", "dual", "stream", "stream-pair", "mask")},
+        "scalar": ("UInt8", "Float16", "Float32"),
+        "short": ("Float32", "Int64"),
+        "dynamic": ("Float32", "Int64"),
+        "negative": ("Float32",),
+        "zero": ("Float32",),
+        "mask-us-pack": ("UInt8",),
+        "mask-ds-pack": ("UInt8",),
+        "masked": ("Int64", "Float64"),
+        "one": ("Float32",),
+        "two": ("Float32",),
+        "slide": ("Float32",),
+        "unaligned": ("Float32",),
+        "wide": ("Int64", "UInt64"),
+        "partial": ("Float32",),
+        "no-advance": ("Float32",),
+        "conditional": ("Float32",),
+        "guarded-rows": ("Float32",),
+        "resume-zero": ("Float32",),
+        "resume-two": ("Float32",),
+        "e2b": ("Float16",),
+        "rebase": ("Float32",),
+        "coord": ("Float32",),
+        "nonunit": ("Float32",),
+        "runtime-step": ("Float32",),
+        "branches": ("Float32",),
+        **{f"count-{trips}": ("Float32",) for trips in (0, 1, 32767, 32768, 65535, 65536)},
+        "zn": ("Float32",),
+        "zn-unalign": ("Float32",),
+    }
+    for mode, dtypes in address_cases.items():
+        for dtype in dtypes:
+            yield (
+                f"addr-mode-{mode}-{dtype}",
+                [["end_to_end/addr_mode.py", "--dtype", dtype, "--mode", mode, *dev]],
+            )
+
     # --- DINTLV_B8: integer HIVM loads and typed low-precision SDK helpers ---
     for dtype in (
         "Int8", "UInt8", "Float8E4M3FN", "Float8E5M2", "HiFloat8", "Float8E8M0",

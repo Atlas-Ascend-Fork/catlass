@@ -995,6 +995,7 @@ static LogicalResult addUregCarryForChain(
     scf::ForOp newFor =
         b.create<scf::ForOp>(loc, forOp.getLowerBound(), forOp.getUpperBound(), forOp.getStep(), newInits);
 
+    newFor.setUnsignedCmp(forOp.getUnsignedCmp());
     IRMapping mapping;
     mapping.map(forOp.getInductionVar(), newFor.getInductionVar());
     auto newIterArgs = newFor.getRegionIterArgs();
@@ -1285,8 +1286,114 @@ static LogicalResult insertStoreUregPosts(func::FuncOp funcOp)
     return success();
 }
 
+// Validate links on tensor SSA before conversion to pointer carriers. Two
+// windows sharing a storage allocation are independent unless linked by UPDATE.
+static LogicalResult verifyAddrModeStreams(func::FuncOp func)
+{
+    DenseMap<Value, Operation*> producer;
+    auto marked = [](Operation* op) {
+        auto attr = op->getAttrOfType<AddrModeAttr>("addr_mode");
+        return attr && attr.getAddrMode() == ::AddrMode::areg;
+    };
+    // Before zero-trip guards are inserted, each loop result has the
+    // stream mode of the UPDATE yielded in its own iter_arg slot.
+    func.walk<WalkOrder::PostOrder>([&](Operation* op) {
+        if (Value next = nextWindowTensorFromUpdate(op))
+            producer[next] = op;
+        if (auto loop = dyn_cast<scf::ForOp>(op)) {
+            auto yielded = loop.getBody()->getTerminator()->getOperands();
+            for (auto [result, back] : llvm::zip(loop.getResults(), yielded))
+                if (Operation* update = producer.lookup(back))
+                    producer[result] = update;
+        }
+    });
+    DenseMap<Value, Operation*> loadConsumers, storeConsumers;
+    auto result = func.walk([&](Operation* op) {
+        Value window;
+        if (auto load = dyn_cast<LoadUnalignUpdateOp>(op))
+            window = load.getSource();
+        else if (auto store = dyn_cast<StoreUnalignUpdateOp>(op))
+            window = store.getDest();
+        else
+            return WalkResult::advance();
+        auto reject = [&](StringRef why) {
+            op->emitError("addr_mode=areg requires a unique UPDATE stream: ") << why;
+            return WalkResult::interrupt();
+        };
+        // An initial window can be captured by a guard. Only an UPDATE
+        // cursor or a loop carrier would split an existing stream.
+        auto crossesBranch = [&](Value input) {
+            if (input.getDefiningOp<scf::IfOp>())
+                return true;
+            auto guard = op->getParentOfType<scf::IfOp>();
+            bool carried = isa<BlockArgument>(input) && isa<scf::ForOp>(input.getParentBlock()->getParentOp());
+            return guard && (carried || producer.count(input)) &&
+                   !guard->isAncestor(input.getParentBlock()->getParentOp());
+        };
+        if (marked(op) && crossesBranch(window))
+            return reject("conditional window");
+        auto& consumers = isa<LoadUnalignUpdateOp>(op) ? loadConsumers : storeConsumers;
+        auto entry = consumers.try_emplace(window, op);
+        if (!entry.second && (marked(op) || marked(entry.first->second)))
+            return reject("multiple consumers");
+        auto mixed = [&](Value input) {
+            Operation* prior = producer.lookup(input);
+            return prior && marked(prior) != marked(op);
+        };
+        if (mixed(window))
+            return reject("mixed NORMAL and AREG");
+        if (auto loop = op->getParentOfType<scf::ForOp>()) {
+            if (auto idx = matchIterArgIndex(window, loop)) {
+                Value back = loop.getBody()->getTerminator()->getOperand(*idx);
+                if (mixed(loop.getInitArgs()[*idx]) || mixed(back))
+                    return reject("mixed NORMAL and AREG across loop");
+                Value init = loop.getInitArgs()[*idx];
+                if (marked(op) && (!producer.count(back) || crossesBranch(init)))
+                    return reject("ambiguous loop window");
+            }
+        }
+        return WalkResult::advance();
+    });
+    return failure(result.wasInterrupted());
+}
+
+// Put the guard outside the whole stream before introducing ureg carriers.
+// Pre and Post will then be inserted in the taken branch. The empty branch
+// returns every original initializer, including unrelated scalar results.
+static void guardEmptyStreams(func::FuncOp func)
+{
+    func.walk([](scf::ForOp loop) {
+        auto lb = getConstantIntValue(loop.getLowerBound());
+        auto ub = getConstantIntValue(loop.getUpperBound());
+        if (lb && ub && (loop.getUnsignedCmp() ? uint64_t(*lb) < uint64_t(*ub) : *lb < *ub))
+            return;
+        bool carries = llvm::any_of(*loop.getBody(), [&](Operation& op) {
+            if (auto load = dyn_cast<LoadUnalignUpdateOp>(op))
+                return matchIterArgIndex(load.getSource(), loop).has_value();
+            if (auto store = dyn_cast<StoreUnalignUpdateOp>(op))
+                return !store.getCompressed() && matchIterArgIndex(store.getDest(), loop).has_value();
+            return false;
+        });
+        if (!carries)
+            return;
+        OpBuilder b(loop);
+        Location loc = loop.getLoc();
+        auto pred = loop.getUnsignedCmp() ? arith::CmpIPredicate::ult : arith::CmpIPredicate::slt;
+        Value enters = b.create<arith::CmpIOp>(loc, pred, loop.getLowerBound(), loop.getUpperBound());
+        auto guard = b.create<scf::IfOp>(loc, loop.getResultTypes(), enters, true);
+        loop.replaceAllUsesWith(guard.getResults());
+        loop->moveBefore(guard.thenBlock(), guard.thenBlock()->end());
+        b.setInsertionPointToEnd(guard.thenBlock());
+        b.create<scf::YieldOp>(loc, loop.getResults());
+        b.setInsertionPointToEnd(guard.elseBlock());
+        b.create<scf::YieldOp>(loc, loop.getInitArgs());
+    });
+}
+
 static LogicalResult runOnFunction(func::FuncOp funcOp)
 {
+    if (failed(verifyAddrModeStreams(funcOp)))
+        return failure();
     LogicalResult compressionStatus = success();
     funcOp.walk([&](::tla::VecFuncOp vector) {
         if (failed(prepareCompressedUpdates(vector)))
@@ -1294,6 +1401,7 @@ static LogicalResult runOnFunction(func::FuncOp funcOp)
     });
     if (failed(compressionStatus))
         return failure();
+    guardEmptyStreams(funcOp);
     UregMaps uregMaps;
     bool changed = true;
     while (changed) {

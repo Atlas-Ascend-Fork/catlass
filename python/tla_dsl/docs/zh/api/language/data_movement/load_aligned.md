@@ -39,6 +39,7 @@ tla.Tensor.load(params: LoadParams | None = None, *, mask: MaskSSA | None = None
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL` 或 `POST_MODE_UPDATE`。 |
 | `length` | `_Sentinel \| None` | `None` | `None` 为单 VL。`tla.arch.VLx2` 只配合 `DIST_NORM`。 |
 | `post_update_stride` | `Any` | `None` | 仅当 `post_mode` 为 `POST_MODE_UPDATE` 时有效。元素步长。省略或 `None` 按 `tile_extent`（`origin_shape`）推进。显式 `0` 仍完成本次载入，返回的下一窗口停在当前地址。显式值与填充解耦。 |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` 仅支持 `POST_MODE_NORMAL`。详见[寻址规则](index.md#addr-mode)。 |
 
 表：load_dist
 

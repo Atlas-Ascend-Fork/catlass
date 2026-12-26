@@ -39,6 +39,7 @@ Table: `tla.params.NormalLoadParams`
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL` or `POST_MODE_UPDATE`. |
 | `length` | `_Sentinel \| None` | `None` | `None` selects one VL. `tla.arch.VLx2` is only used with `DIST_NORM`. |
 | `post_update_stride` | `Any` | `None` | Meaningful only when `post_mode` is `POST_MODE_UPDATE`. Element stride. Omitting it, or passing `None`, advances by `tile_extent` (`origin_shape`). An explicit `0` still performs this load, and the returned next window stays at the current address. An explicit value is independent of padding. |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` requires `POST_MODE_NORMAL`. See [addressing rules](index.md#addr-mode). |
 
 Table: load_dist
 

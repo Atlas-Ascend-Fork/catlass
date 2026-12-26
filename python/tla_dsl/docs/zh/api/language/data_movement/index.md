@@ -20,6 +20,7 @@ nav_order: 3
   - [功能说明](#s2-2)
   - [参数](#s2-3)
   - [约束](#s2-4)
+- [寄存器载入和写回的寻址模式](#addr-mode)
 - [`tla.Tensor.load`](#tla-tensor-load)
   - [函数原型](#s3-1)
   - [功能说明](#s3-2)
@@ -146,6 +147,16 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 - 寄存器级、地址可以不对齐的 UB 访问不用 `tla.copy`，改 `tensor.load` / `tensor.store`。
 
 量化枚举、原子写回枚举、32 字节对齐，都写在用到它们的通路里，不放在这里。
+
+<a id="addr-mode"></a>
+
+## 寄存器载入和写回的寻址模式
+
+在载入或写回参数中设置 `addr_mode=tla.params.AddrMode.AREG`，可要求 SIMD 模式下的线性 UB 视图使用仿射字节寻址。默认值 `AddrMode.NORMAL` 沿用原有寻址路径。两种模式都保留有效长度和掩码语义。AREG 不保证生成特定机器指令。
+
+最多允许四个循环下标参与地址计算。AREG 不支持间接寻址或循环下标之间的乘积。使用动态步长时，调用方需保证地址满足所选分布的对齐要求。只有非对齐搬运支持将 AREG 与 `POST_MODE_UPDATE` 配合使用。同一条 UPDATE 流必须保持相同的寻址模式。
+
+硬件循环计数器为 16 位，单段最多执行 65535 次。含 AREG 搬运的 i32 循环若无法在编译期证明执行次数不超过该上限，编译器会加入分段控制，即使访存地址固定也会如此。例如，65536 次循环会分为 65535 次和 1 次两段。动态循环可能因此增加控制开销。手写 IR 中使用 index 或 i64 计数器的循环不受该分段机制保护。
 
 <a id="tlatensorload"></a>
 

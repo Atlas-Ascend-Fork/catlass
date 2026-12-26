@@ -10,6 +10,7 @@
 
 #include "PassesCommon.h"
 #include "TlaDoubleVlAbi.h"
+#include "TlaAddrRegPlan.h"
 #include "PassesInternal.h"
 #include "Passes/TlaDebugPrint.h"
 #include "Passes/TlaTensorToMemref.h"
@@ -2782,7 +2783,7 @@ static FailureOr<Type> lowerSCFCarrierType(Type type)
 
 static LogicalResult lowerNestedVectorBlock(
     Block* sourceBlock, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
-    AutoFullPredicateCache& fullMasks);
+    AutoFullPredicateCache& fullMasks, AddrRegPlan& addrPlan);
 
 // Materialize one tla.tensor_desc as an addressable subview inside the helper.
 //
@@ -2792,7 +2793,7 @@ static LogicalResult lowerNestedVectorBlock(
 // subview of the helper's base-memref argument at the flat offset
 // coord0 * stride0 + coord1 * stride1.
 static LogicalResult materializeTensorDescSubview(
-    ::tla::TensorDescOp descOp, OpBuilder& b, DenseMap<Value, Value>& valueMap)
+    ::tla::TensorDescOp descOp, OpBuilder& b, DenseMap<Value, Value>& valueMap, AddrRegPlan& addrPlan)
 {
     Location loc = descOp.getLoc();
     Value baseMemref = valueMap.lookup(descOp.getResult());
@@ -2914,6 +2915,10 @@ static LogicalResult materializeTensorDescSubview(
         }
     } else {
         return descOp->emitError() << "unsupported layout to get flatOffset";
+    }
+    if (!addrPlan.windows.empty()) {
+        Value base = address ? address : baseMemref;
+        addrPlan.mappedOffsets[descOp.getResult()] = {base, flatOffset};
     }
     valueMap[descOp.getResult()] = ::tla::materializeFlatReinterpretSubview(b, loc, baseMemref, flatOffset, *lanesOr);
     return success();
@@ -5932,6 +5937,117 @@ static scf::IfOp lowerCompressedForExit(scf::ForOp loop)
     return guard;
 }
 
+// Only split unflagged i64 additions. The backend sees a byte GEP and a
+// zero-offset tile, while narrower arithmetic keeps its original wrap points.
+static Value emitAddrRegPointer(OpBuilder& b, Location loc, Value base, Value bytes, AddrRegPlan& plan)
+{
+    if (isa<MemRefType>(base.getType()))
+        base = b.create<mlir::memref::ExtractAlignedPointerAsIndexOp>(loc, base);
+    base = castValueToI64(b, loc, base);
+    // A live inttoptr was converted back to an integer for the NORMAL
+    // descriptor. Recover its byte expression before splitting the offset.
+    if (auto p2i = base.getDefiningOp<LLVM::PtrToIntOp>()) {
+        if (auto i2p = p2i.getArg().getDefiningOp<LLVM::IntToPtrOp>())
+            base = i2p.getArg();
+    }
+    while (auto add = base.getDefiningOp<arith::AddIOp>()) {
+        if (add.getOverflowFlags() != arith::IntegerOverflowFlags::none)
+            break;
+        // Addition is commutative. Keep the full address when neither
+        // operand (or both operands) has identifiable pointer provenance.
+        bool lhsBase = plan.addresses.contains(add.getLhs());
+        bool rhsBase = plan.addresses.contains(add.getRhs());
+        if (lhsBase == rhsBase)
+            break;
+        bytes = b.createOrFold<arith::AddIOp>(loc, lhsBase ? add.getRhs() : add.getLhs(), bytes);
+        base = lhsBase ? add.getLhs() : add.getRhs();
+    }
+    plan.offsets.push_back(bytes);
+    Value ptr = intToUbPtr(b, loc, base);
+    return b.create<LLVM::GEPOp>(loc, ptr.getType(), b.getI8Type(), ptr, ValueRange{bytes});
+}
+
+static LogicalResult emitAddrRegAccess(
+    Operation& op, TensorDescOp desc, OpBuilder& b, AddrRegPlan& plan, DenseMap<Value, Value>& map)
+{
+    Value window = desc.getResult();
+    auto [base, index] = plan.mappedOffsets.lookup(window);
+    Value mapped = map.lookup(window);
+    auto type = mapped ? dyn_cast<MemRefType>(mapped.getType()) : MemRefType();
+    if (!base || !index || !type)
+        return op.emitError("cannot resolve addr_mode=areg window");
+    Location loc = op.getLoc();
+    Value scale = b.create<arith::ConstantIntOp>(loc, elementStorageBytes(type.getElementType()), 64);
+    Value bytes = b.createOrFold<arith::MulIOp>(loc, castValueToI64(b, loc, index), scale);
+    Value ptr = emitAddrRegPointer(b, loc, base, bytes, plan);
+    if (isa<LoadUnalignPreOp, LoadUnalignUpdateOp, StoreUnalignUpdateOp>(op)) {
+        map[desc.getBase()] = ptr;
+        return success();
+    }
+    // The SDK mask helpers take strided memrefs. Preserve the descriptor
+    // ABI when replacing only the effective address.
+    auto view = MemRefType::get(type.getShape(), type.getElementType(), AffineMap{}, type.getMemorySpace());
+    Value addr = b.create<LLVM::PtrToIntOp>(loc, b.getI64Type(), ptr);
+    Value zeroBased = b.create<hivm::PointerCastOp>(loc, view, addr, ValueRange{});
+    map[window] = b.createOrFold<mlir::memref::CastOp>(loc, type, zeroBased);
+    return success();
+}
+
+// The device backend can select a 16-bit VLOOP even for an i32 loop.
+// Bound the trip count of each inner loop while retaining the original
+// induction variable and step. Forward all iter_args across chunk boundaries.
+static ValueRange boundAddrRegTrips(scf::ForOp loop)
+{
+    constexpr uint64_t maxTrips = UINT16_MAX;
+    Value lb = loop.getLowerBound(), ub = loop.getUpperBound(), step = loop.getStep();
+    auto lower = getConstantIntValue(lb);
+    auto upper = getConstantIntValue(ub);
+    auto stride = getConstantIntValue(step);
+    Type ty = lb.getType();
+    if (!ty.isInteger(32))
+        return loop.getResults();
+    if (stride && *stride > 0) {
+        uint64_t span = maxTrips * uint64_t(*stride);
+        if (span >= UINT32_MAX || (lower && upper && uint32_t(*upper) - uint32_t(*lower) <= span))
+            return loop.getResults();
+    }
+
+    Location loc = loop.getLoc();
+    OpBuilder b(loop);
+    // The after-region builder moves loop, so insert at its stable successor.
+    b.setInsertionPointAfter(loop);
+    auto pred = loop.getUnsignedCmp() ? arith::CmpIPredicate::ult : arith::CmpIPredicate::slt;
+    SmallVector<Value> init{lb};
+    llvm::append_range(init, loop.getInitArgs());
+    auto chunks = b.create<scf::WhileOp>(
+        loc, TypeRange(ValueRange(init)), init,
+        [&](OpBuilder& nb, Location loc, ValueRange args) {
+            Value more = nb.create<arith::CmpIOp>(loc, pred, args.front(), ub);
+            nb.create<scf::ConditionOp>(loc, more, args);
+        },
+        [&](OpBuilder& nb, Location loc, ValueRange args) {
+            Value first = args.front();
+            Value remaining = nb.create<arith::SubIOp>(loc, ub, first);
+            Value limit = nb.create<arith::ConstantIntOp>(loc, maxTrips, 32);
+            Value span = nb.createOrFold<arith::MulIOp>(loc, step, limit);
+            if (!stride) {
+                Value threshold = nb.create<arith::ConstantIntOp>(loc, UINT32_MAX / maxTrips, 32);
+                Value large = nb.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt, step, threshold);
+                span = nb.create<arith::SelectOp>(loc, large, remaining, span);
+            }
+            Value size = nb.create<arith::MinUIOp>(loc, remaining, span);
+            Value end = nb.create<arith::AddIOp>(loc, first, size);
+            loop.getLowerBoundMutable().assign(first);
+            loop.getUpperBoundMutable().assign(end);
+            loop.getInitArgsMutable().assign(args.drop_front());
+            SmallVector<Value> next{end};
+            llvm::append_range(next, loop.getResults());
+            auto yield = nb.create<scf::YieldOp>(loc, next);
+            loop->moveBefore(yield);
+        });
+    return chunks.getResults().drop_front();
+}
+
 // Keep register pairs as two SSA vectors at control-flow boundaries. Pack
 // locally for load/add/store lowering, where the aggregate never crosses a branch.
 static void appendSCFValue(
@@ -5957,7 +6073,7 @@ static Value readSCFValue(OpBuilder& b, Location loc, ValueRange values, size_t&
 
 static LogicalResult lowerScfFor(
     scf::ForOp forOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
-    AutoFullPredicateCache& fullMasks)
+    AutoFullPredicateCache& fullMasks, AddrRegPlan& addrPlan)
 {
     Location loc = forOp.getLoc();
     Value lb = lookupOrCloneScalarValue(b, forOp.getLowerBound(), valueMap);
@@ -6009,6 +6125,11 @@ static LogicalResult lowerScfFor(
             }
             valueMap[init] = mapped;
         }
+        if (addrPlan.streamArgs.contains(regionIterArgs[idx])) {
+            Value zero = b.create<arith::ConstantIntOp>(loc, 0, 64);
+            Value ptr = emitAddrRegPointer(b, loc, mapped, zero, addrPlan);
+            mapped = b.create<LLVM::PtrToIntOp>(loc, i64Ty, ptr);
+        }
         if (isa<::tla::VectorSSAx2Type>(init.getType()))
             pairTypes[idx] = dyn_cast<LLVM::LLVMStructType>(mapped.getType());
         appendSCFValue(b, loc, mapped, pairTypes[idx], mappedInits);
@@ -6026,7 +6147,7 @@ static LogicalResult lowerScfFor(
                     newArg = nb.create<arith::IndexCastOp>(nloc, nb.getIndexType(), newArg);
                 nestedMap[regionIterArgs[i]] = newArg;
             }
-            if (failed(lowerNestedVectorBlock(forOp.getBody(), nb, module, nestedMap, fullMasks))) {
+            if (failed(lowerNestedVectorBlock(forOp.getBody(), nb, module, nestedMap, fullMasks, addrPlan))) {
                 bodyStatus = failure();
                 nb.create<scf::YieldOp>(nloc, iterArgs);
                 return;
@@ -6068,6 +6189,7 @@ static LogicalResult lowerScfFor(
         });
     if (failed(bodyStatus))
         return failure();
+    newFor.setUnsignedCmp(forOp.getUnsignedCmp());
     ValueRange results = newFor.getResults();
     if (forOp
             .walk([](::tla::StoreUnalignUpdateOp store) {
@@ -6075,6 +6197,14 @@ static LogicalResult lowerScfFor(
             })
             .wasInterrupted())
         results = lowerCompressedForExit(newFor).getResults();
+    else if (forOp
+                 .walk([](Operation* op) {
+                     auto mode = op->getAttrOfType<AddrModeAttr>("addr_mode");
+                     return mode && mode.getAddrMode() == ::AddrMode::areg ? WalkResult::interrupt() :
+                                                                             WalkResult::advance();
+                 })
+                 .wasInterrupted())
+        results = boundAddrRegTrips(newFor);
     // Only remap for *results*. Do not overwrite valueMap entries for yield
     // operands: those SSA values often exist outside the loop (e.g. ``b`` in
     // ``a = b``), and remapping them to for-results corrupts post-loop users
@@ -6093,7 +6223,8 @@ static LogicalResult lowerScfFor(
 /// carrier types to physical builtin vectors. Each branch is lowered with an
 /// independent value map, and its old scf.yield operands feed the new op.
 static LogicalResult lowerScfIf(
-    scf::IfOp ifOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks)
+    scf::IfOp ifOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks,
+    AddrRegPlan& addrPlan)
 {
     Location loc = ifOp.getLoc();
     Value cond = lookupOrCloneScalarValue(b, ifOp.getCondition(), valueMap);
@@ -6121,7 +6252,7 @@ static LogicalResult lowerScfIf(
         if (!newBlock->empty() && newBlock->back().hasTrait<OpTrait::IsTerminator>())
             newBlock->back().erase();
         OpBuilder branchBuilder = OpBuilder::atBlockEnd(newBlock);
-        if (failed(lowerNestedVectorBlock(oldBlock, branchBuilder, module, branchMap, fullMasks)))
+        if (failed(lowerNestedVectorBlock(oldBlock, branchBuilder, module, branchMap, fullMasks, addrPlan)))
             return failure();
 
         auto oldYield = dyn_cast<scf::YieldOp>(oldBlock->getTerminator());
@@ -6340,7 +6471,8 @@ static LogicalResult lowerMulsCast(
 }
 
 static LogicalResult lowerNestedVectorOp(
-    Operation& op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks)
+    Operation& op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks,
+    AddrRegPlan& addrPlan)
 {
     Location loc = op.getLoc();
     auto isComplexVector = [](Type type) {
@@ -6461,7 +6593,7 @@ static LogicalResult lowerNestedVectorOp(
     // tla.tensor_desc: materialize it as a subview of the helper's base memref
     // argument (see materializeTensorDescSubview).
     if (auto descOp = dyn_cast<::tla::TensorDescOp>(op))
-        return materializeTensorDescSubview(descOp, b, valueMap);
+        return materializeTensorDescSubview(descOp, b, valueMap, addrPlan);
 
     if (auto load = dyn_cast<::tla::LoadX2Op>(op))
         return lowerLoadX2(load, b, load.getSource(), load.getResult(), valueMap);
@@ -6824,10 +6956,10 @@ static LogicalResult lowerNestedVectorOp(
         return lowerStoreUpdate(storeUpdateOp, b, module, valueMap, fullMasks);
 
     if (auto forOp = dyn_cast<scf::ForOp>(op))
-        return lowerScfFor(forOp, b, module, valueMap, fullMasks);
+        return lowerScfFor(forOp, b, module, valueMap, fullMasks, addrPlan);
 
     if (auto ifOp = dyn_cast<scf::IfOp>(op))
-        return lowerScfIf(ifOp, b, module, valueMap, fullMasks);
+        return lowerScfIf(ifOp, b, module, valueMap, fullMasks, addrPlan);
 
     // Index/scalar arithmetic (arith.*): clone with mapped operands. This covers
     // both the arithmetic feeding offsets and conditions, and the coord/origin
@@ -6926,14 +7058,33 @@ static LogicalResult lowerNestedVectorOp(
 
 static LogicalResult lowerNestedVectorBlock(
     Block* sourceBlock, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
-    AutoFullPredicateCache& fullMasks)
+    AutoFullPredicateCache& fullMasks, AddrRegPlan& addrPlan)
 {
     for (Operation& op : sourceBlock->getOperations()) {
         // Terminators are reproduced by the enclosing op (scf.for/scf.if) or by
         // buildHelperFunc's func.return.
         if (op.hasTrait<OpTrait::IsTerminator>())
             continue;
-        if (failed(lowerNestedVectorOp(op, b, module, valueMap, fullMasks))) {
+        // A descriptor can be shared with NORMAL or a different stream. Scope
+        // the replacement to this consumer, keeping the original valid lanes.
+        Value key, original;
+        if (auto desc = addrPlan.windows.lookup(&op)) {
+            key = isa<LoadUnalignPreOp, LoadUnalignUpdateOp, StoreUnalignUpdateOp>(op) ? desc.getBase() :
+                                                                                         desc.getResult();
+            original = valueMap.lookup(key);
+            if (failed(emitAddrRegAccess(op, desc, b, addrPlan, valueMap)))
+                return failure();
+        }
+        auto status = lowerNestedVectorOp(op, b, module, valueMap, fullMasks, addrPlan);
+        for (Value result : op.getResults())
+            addrPlan.bindAddress(result, valueMap.lookup(result));
+        if (key) {
+            if (original)
+                valueMap[key] = original;
+            else
+                valueMap.erase(key);
+        }
+        if (failed(status)) {
             // Avoid emitOpError: printing a half-rewritten op can assert in AsmPrinter.
             return op.emitError("unsupported op while outlining tla.vec.func into vector helper: ") << op.getName(),
                    failure();
@@ -7346,6 +7497,9 @@ static FailureOr<func::FuncOp> buildHelperFunc(
             return vectorOp->emitError("unsupported element width for vector helper tile: ") << tileElementType;
     }
 
+    AddrRegPlan addrPlan;
+    if (failed(addrPlan.build(vecFuncOp)))
+        return failure();
     std::string helperName = buildUniqueVectorHelperName(module, nextVectorRegionId);
     auto helper = moduleBuilder.create<func::FuncOp>(vectorOp->getLoc(), helperName, funcType);
     helper.setPrivate();
@@ -7367,8 +7521,10 @@ static FailureOr<func::FuncOp> buildHelperFunc(
         if (Value argument = valueMap.lookup(representative))
             valueMap[source] = argument;
     // Captured scalars map to their trailing block arguments.
-    for (auto [j, scalar] : llvm::enumerate(scalarOperands))
+    for (auto [j, scalar] : llvm::enumerate(scalarOperands)) {
         valueMap[scalar] = entry->getArgument(helperOperands.size() + j);
+        addrPlan.bindAddress(scalar, valueMap[scalar]);
+    }
     // helperOperands holds one representative tensor_desc per unique base (see
     // addVectorHelperOperand). Every other vec.func-internal tensor_desc sharing
     // that base must resolve to the same helper memref arg so the TensorDescOp arm
@@ -7414,7 +7570,7 @@ static FailureOr<func::FuncOp> buildHelperFunc(
         // A non-constant coord or stride cannot be reached from here (it is not a
         // helper argument), so this reports the unsupported descriptor instead of
         // falling back to offset 0.
-        if (failed(materializeTensorDescSubview(desc, b, valueMap))) {
+        if (failed(materializeTensorDescSubview(desc, b, valueMap, addrPlan))) {
             vecFuncOp.emitOpError("failed to materialize external tensor_desc into vector helper");
             helper.erase();
             return failure();
@@ -7422,13 +7578,14 @@ static FailureOr<func::FuncOp> buildHelperFunc(
     }
 
     AutoFullPredicateCache fullMasks(&helper.getBody().front());
-    if (failed(lowerNestedVectorBlock(body, b, module, valueMap, fullMasks))) {
+    if (failed(lowerNestedVectorBlock(body, b, module, valueMap, fullMasks, addrPlan))) {
         // Discard the partially-built helper so an unsupported construct fails
         // cleanly (the vec.func is left intact) instead of leaking malformed IR.
         vecFuncOp.emitOpError("failed to lower nested vector body into helper");
         helper.erase();
         return failure();
     }
+    addrPlan.hoistOffsets();
     b.create<func::ReturnOp>(vectorOp->getLoc());
     return helper;
 }
@@ -7879,7 +8036,16 @@ public:
             invalidScalarAccessBase = true;
             return failure();
         }
-        if (helperOperands.empty() && !hasDebugPrint && !hasExtern && !hasCompressedStore)
+        // All windows may be built from scalar byte addresses inside this
+        // region. Their offsets cannot be passed as call-site memrefs.
+        bool localWindows = helperOperands.empty() && vecFuncOp
+                                                          .walk([](TensorDescOp desc) {
+                                                              return desc.getBase().getDefiningOp<IntToPtrOp>() ?
+                                                                         WalkResult::interrupt() :
+                                                                         WalkResult::advance();
+                                                          })
+                                                          .wasInterrupted();
+        if (helperOperands.empty() && !localWindows && !hasDebugPrint && !hasExtern && !hasCompressedStore)
             return rewriter.notifyMatchFailure(vecFuncOp, "expected vector region tensor operands");
         // Scalars captured from outside the region (e.g. a sub_block_idx computed at
         // the top of the kernel) are passed as trailing scalar arguments.

@@ -363,6 +363,29 @@ def _make_update_tile_from_ptr(
     return make_tensor(ptr, layout, make_coord(as_numeric(0), loc=loc), loc=loc)
 
 
+def _transfer_addr_mode(params: Any, op: str) -> mlir_ir.Attribute | None:
+    from ..execution_lowering import TlaLoweringError
+    from ..params import AddrMode, PostMode, UnalignLoadParams, UnalignStoreParams
+
+    mode = getattr(params, "addr_mode", AddrMode.NORMAL)
+    if not isinstance(mode, str) or mode not in (AddrMode.NORMAL, AddrMode.AREG):
+        raise TlaLoweringError(f"unsupported addr_mode={mode!r}, expected 'normal' or 'areg'")
+    if mode == AddrMode.NORMAL:
+        return None
+
+    _runtime._require_kernel_simd_region(op)
+    if isinstance(params, (UnalignLoadParams, UnalignStoreParams)):
+        if params.post_mode not in (PostMode.POST_MODE_NORMAL, PostMode.POST_MODE_UPDATE):
+            raise TlaLoweringError("AddrMode.AREG requires POST_MODE_NORMAL or POST_MODE_UPDATE")
+        if params.post_mode == PostMode.POST_MODE_NORMAL:
+            _require_zero_post_update_stride(params)
+    elif params.post_mode != PostMode.POST_MODE_NORMAL:
+        raise TlaLoweringError("aligned AddrMode.AREG transfers require POST_MODE_NORMAL")
+    else:
+        _require_zero_post_update_stride(params)
+    return mlir_ir.Attribute.parse("#tla.addr_mode<areg>")
+
+
 def _emit_store_unalign_update(
     window: _Tensor,
     value: mlir_ir.Value,
@@ -372,6 +395,7 @@ def _emit_store_unalign_update(
     loc: mlir_ir.Location | None,
     source2: mlir_ir.Value | None = None,
     compressed: bool = False,
+    addr_mode: mlir_ir.Attribute | None = None,
 ) -> _Tensor:
     from ..core_api import _as_value
 
@@ -385,6 +409,7 @@ def _emit_store_unalign_update(
         stride,
         source2=source2,
         compressed=True if compressed else None,
+        addr_mode=addr_mode,
         loc=loc,
     )
     if compressed:
@@ -417,6 +442,7 @@ _UPDATE_SUPPORTED_DTYPES = frozenset(
         "f8e8m0",
         "f4e2m1x2",
         "f4e1m2x2",
+        "i4x2",
         "i16",
         "u16",
         "f16",
@@ -431,17 +457,17 @@ _UPDATE_SUPPORTED_DTYPES = frozenset(
 )
 
 
-def _require_update_supported_dtype(element_type: Any, *, aligned: bool = False) -> None:
+def _require_update_supported_dtype(element_type: Any) -> None:
     """Reject UPDATE tiles whose element type is not wired for `.post` emit."""
     from ..execution_lowering import TlaLoweringError
     from ..types import normalize_element_type_token
 
     dtype = normalize_element_type_token(element_type)
-    if dtype not in _UPDATE_SUPPORTED_DTYPES and not (aligned and dtype == "i4x2"):
+    if dtype not in _UPDATE_SUPPORTED_DTYPES:
         raise TlaLoweringError(
             "post_mode=update currently supports element types "
             "b8/b16/b32/b64 (Bool/i1, i/u integers, f8e4m3fn/f8e5m2/hif8/"
-            "f8e8m0/f4e2m1x2/f4e1m2x2, f16/bf16/f32, and f64) only, "
+            "f8e8m0/f4e2m1x2/f4e1m2x2/i4x2, f16/bf16/f32, and f64) only, "
             f"got {element_type}"
         )
 
@@ -871,6 +897,7 @@ class _Tensor(TensorABC):
         loc = _normalize_user_loc(loc)
         _require_frontend_state("load")
         _runtime._require_enclosing_region("load", "vec.func")
+        addr_mode = _transfer_addr_mode(params, "load")
 
         source = _as_value(self)
         source_desc = _tla_tensor_type_for_mlir_value(source)
@@ -894,7 +921,7 @@ class _Tensor(TensorABC):
             _require_zero_post_update_stride(params)
             result_type = _vector_x2_tile_type("load", source_desc)
             source = _as_value(_complex_component_view(source, source_desc, loc))
-            return VectorSSA(_tla_ops_gen.load_x2(result_type, source, loc=loc))
+            return VectorSSA(_tla_ops_gen.load_x2(result_type, source, addr_mode=addr_mode, loc=loc))
         if source_desc.element_type in _COMPLEX_COMPONENT_TYPES:
             if mask is not None or (
                 params is not None
@@ -989,7 +1016,7 @@ class _Tensor(TensorABC):
                     **load_kwargs,
                 )
                 return MaskSSA(reg), _make_update_tile_from_ptr(next_ptr, window, loc=loc)
-            return MaskSSA(_tla_ops_gen.load(mask_ty, None, source, **load_kwargs))
+            return MaskSSA(_tla_ops_gen.load(mask_ty, None, source, addr_mode=addr_mode, **load_kwargs))
 
         if params is None:
             params = NormalLoadParams()
@@ -1011,7 +1038,7 @@ class _Tensor(TensorABC):
                 ptr_type = _tla_type_bridge.tensor_ptr_type_get(source.type)
                 result, next_ptr = _tla_ops_gen.load_update(result_type, None, ptr_type, source, stride, loc=loc)
                 return VectorSSA(result), _make_update_tile_from_ptr(next_ptr, window, loc=loc)
-            return VectorSSA(_tla_ops_gen.load_x2(result_type, source, loc=loc))
+            return VectorSSA(_tla_ops_gen.load_x2(result_type, source, addr_mode=addr_mode, loc=loc))
 
         if isinstance(params, UnalignLoadParams) and _is_double_vl(params.length, op_name="load"):
             _runtime._require_kernel_simd_region("load")
@@ -1020,7 +1047,9 @@ class _Tensor(TensorABC):
             expected = _vector_x2_tile_type("load", source_desc)
             if params.post_mode == PostMode.POST_MODE_NORMAL:
                 _require_zero_post_update_stride(params)
-                return VectorSSA(_tla_ops_gen.load(expected, None, source, unaligned_ub_access=True, loc=loc))
+                return VectorSSA(
+                    _tla_ops_gen.load(expected, None, source, unaligned_ub_access=True, addr_mode=addr_mode, loc=loc)
+                )
             if params.post_mode != PostMode.POST_MODE_UPDATE:
                 _op_error("load", "unsupported post mode for this double-VL unaligned load")
             window = _require_update_origin_window(self, loc=loc)
@@ -1029,7 +1058,7 @@ class _Tensor(TensorABC):
             ptr_type = _tla_type_bridge.tensor_ptr_type_get(source.type)
             ureg_type = mlir_ir.Type.parse("!tla.ureg", context=source.type.context)
             result, next_ptr, _ = _tla_ops_gen.load_unalign_update(
-                expected, None, ptr_type, ureg_type, source, count, loc=loc
+                expected, None, ptr_type, ureg_type, source, count, addr_mode=addr_mode, loc=loc
             )
             return VectorSSA(result), _make_update_tile_from_ptr(next_ptr, window, loc=loc)
 
@@ -1065,6 +1094,7 @@ class _Tensor(TensorABC):
                     ureg_type,
                     source,
                     stride_val,
+                    addr_mode=addr_mode,
                     loc=loc,
                 )
                 next_tile = _make_update_tile_from_ptr(next_ptr, window, loc=loc)
@@ -1085,12 +1115,12 @@ class _Tensor(TensorABC):
             if dual_width is not None or (not is_block and params.load_dist in _SINGLE_LOAD_BYTES):
                 widths = (dual_width,) if dual_width else _SINGLE_LOAD_BYTES[params.load_dist]
                 _require_load_distribution(params.load_dist, elem, widths)
-                _require_update_supported_dtype(elem, aligned=True)
+                _require_update_supported_dtype(elem)
                 result_desc = _full_vector_ssa_descriptor(elem)
             elif is_block:
                 result_desc = _full_vector_ssa_descriptor(elem)
             else:
-                _require_update_supported_dtype(elem, aligned=True)
+                _require_update_supported_dtype(elem)
                 result_desc = _vector_ssa_type_from_tensor_descriptor(source_desc)
             result_type = _coerce_type(result_desc)
             ptr_type = _tla_type_bridge.tensor_ptr_type_get(source.type)
@@ -1135,7 +1165,7 @@ class _Tensor(TensorABC):
                         "(16-bit immediate field), got "
                         f"{stride_value}"
                     )
-        load_kwargs: dict[str, Any] = {"loc": loc}
+        load_kwargs: dict[str, Any] = {"loc": loc, "addr_mode": addr_mode}
         if isinstance(params, UnalignLoadParams):
             load_kwargs["unaligned_ub_access"] = True
         elif isinstance(params, BlockLoadParams):
@@ -1238,6 +1268,7 @@ class _Tensor(TensorABC):
         loc = _normalize_user_loc(loc)
         _require_frontend_state("store")
         _runtime._require_enclosing_region("store", "vec.func")
+        addr_mode = _transfer_addr_mode(params, "store")
 
         if isinstance(params, UnalignStoreParams) and mask is not None:
             raise TlaLoweringError("UnalignStoreParams does not accept mask=")
@@ -1287,7 +1318,7 @@ class _Tensor(TensorABC):
                 window = _require_update_origin_window(self, loc=loc)
                 count = _unalign_update_stride_value(params, window, element_type=dest_desc.element_type, dual=True)
                 ptr_type = _tla_type_bridge.tensor_ptr_type_get(_as_value(window).type)
-                return _emit_store_unalign_update(window, source, count, ptr_type, loc=loc)
+                return _emit_store_unalign_update(window, source, count, ptr_type, addr_mode=addr_mode, loc=loc)
             if params.post_mode != PostMode.POST_MODE_NORMAL:
                 _op_error("store", "unsupported post mode for this double-VL unaligned store")
             from ..core_api import _const_int_value
@@ -1297,7 +1328,7 @@ class _Tensor(TensorABC):
             const_extent = _const_int_value(extent)
             if const_extent is not None and not 0 < const_extent <= 64:
                 _op_error("store", "double-VL unaligned store requires a destination extent in [1, 64]")
-            _tla_ops_gen.store(dest, source, unaligned_ub_access=True, loc=loc)
+            _tla_ops_gen.store(dest, source, unaligned_ub_access=True, addr_mode=addr_mode, loc=loc)
             return None
 
         if _category(value) == "vector_ssa_x2":
@@ -1336,7 +1367,9 @@ class _Tensor(TensorABC):
                 ptr_type = _tla_type_bridge.tensor_ptr_type_get(dest.type)
                 next_ptr = _tla_ops_gen.store_update(ptr_type, dest, source, stride, mask=mask_value, loc=loc)
                 return _make_update_tile_from_ptr(next_ptr, window, loc=loc)
-            _tla_ops_gen.store_x2(dest, source, mask_value, packed=True if packed else None, loc=loc)
+            _tla_ops_gen.store_x2(
+                dest, source, mask_value, packed=True if packed else None, addr_mode=addr_mode, loc=loc
+            )
             return None
 
         # Dual-source INTLV: ``tile.store((v0, v1), NormalStoreParams(...))``.
@@ -1415,7 +1448,7 @@ class _Tensor(TensorABC):
                     **store_kwargs,
                 )
                 return _make_update_tile_from_ptr(next_ptr, window, loc=loc)
-            _tla_ops_gen.store(dest, value_val, **store_kwargs)
+            _tla_ops_gen.store(dest, value_val, addr_mode=addr_mode, **store_kwargs)
             return None
 
         if value2_val is None and _tla_type_bridge.type_is_mask_ssa(value_val.type):
@@ -1545,6 +1578,7 @@ class _Tensor(TensorABC):
                     source2=value2_val,
                     loc=loc,
                     compressed=compressed,
+                    addr_mode=addr_mode,
                 )
             is_block = isinstance(params, BlockStoreParams)
             if not is_block and not isinstance(params, NormalStoreParams):
@@ -1563,7 +1597,7 @@ class _Tensor(TensorABC):
                     f"source and destination element types must match (got source {src_elem}, dest {dst_elem})",
                 )
             if not is_block and not is_intlv:
-                _require_update_supported_dtype(dest_desc.element_type, aligned=True)
+                _require_update_supported_dtype(dest_desc.element_type)
             ptr_type = _tla_type_bridge.tensor_ptr_type_get(dest.type)
             store_kwargs: dict[str, Any] = {"mask": mask_val, "loc": loc}
             if is_block:
@@ -1606,6 +1640,7 @@ class _Tensor(TensorABC):
             source2=value2_val,
             mask=mask_val,
             block_stride=block_stride_value,
+            addr_mode=addr_mode,
             **store_kwargs,
         )
         return None

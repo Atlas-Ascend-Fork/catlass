@@ -215,6 +215,13 @@ class CopyParams:
     pass
 
 
+class AddrMode:
+    """Address selection for SIMD transfers between UB and registers."""
+
+    NORMAL = "normal"
+    AREG = "areg"
+
+
 class PostMode:
     POST_MODE_NORMAL = "norm"
     POST_MODE_UPDATE = "update"
@@ -307,6 +314,7 @@ class NormalStoreParams(StoreParams):
     store_dist: str = StoreDist.DIST_NORM
     post_mode: str = PostMode.POST_MODE_NORMAL
     post_update_stride: Any = None
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
@@ -339,6 +347,7 @@ class UnalignStoreParams(StoreParams):
     post_mode: str = PostMode.POST_MODE_NORMAL
     post_update_stride: Any = None
     store_dist: str = StoreDist.DIST_NORM
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
@@ -370,6 +379,7 @@ class MaskStoreParams(StoreParams):
     store_dist: str = MaskStoreDist.DIST_NORM
     post_mode: str = PostMode.POST_MODE_NORMAL
     post_update_stride: Any = 0
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
@@ -408,6 +418,7 @@ class NormalLoadParams(LoadParams):
     post_mode: str = PostMode.POST_MODE_NORMAL
     post_update_stride: Any = None
     length: Any = None
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
@@ -428,6 +439,7 @@ class UnalignLoadParams(LoadParams):
     post_update_stride: Any = None
     load_dist: str = LoadDist.DIST_NORM
     length: Any = None
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
@@ -478,6 +490,7 @@ class MaskLoadParams(LoadParams):
     load_dist: str = MaskLoadDist.DIST_NORM
     post_mode: str = PostMode.POST_MODE_NORMAL
     post_update_stride: Any = 0
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass

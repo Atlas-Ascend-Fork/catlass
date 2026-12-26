@@ -37,6 +37,7 @@ Table: `tla.params.UnalignLoadParams`
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL` or `POST_MODE_UPDATE`. |
 | `post_update_stride` | `Any` | `None` | Meaningful only when `post_mode` is `POST_MODE_UPDATE`. Omitting it, or passing `None`, advances by `origin_shape`. An explicit `0` stays at the current address and has zero valid lanes. A valid stride is counted in elements: `[0, VL]` for one path, and `[0, 2 * VL]` for two paths. `VL` is the number of elements one 256-byte register can hold. |
 | `length` | `_Sentinel \| None` | `None` | `None` selects one VL. `tla.arch.VLx2` is only used with `DIST_NORM` and loads a register pair from a contiguous 64-element `Int64` or `UInt64` window. |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` supports `POST_MODE_NORMAL` and `POST_MODE_UPDATE`. See [addressing rules](index.md#addr-mode). |
 
 ## Constraints
 

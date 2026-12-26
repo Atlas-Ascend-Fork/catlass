@@ -39,6 +39,7 @@ Table: `tla.params.NormalStoreParams`
 | `store_dist` | `tla.params.StoreDist` | `DIST_NORM` | Values are in the table "store_dist" below. |
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL` or `POST_MODE_UPDATE`. |
 | `post_update_stride` | `Any` | `None` | Meaningful only when `post_mode` is `POST_MODE_UPDATE`. Element stride. Omitting it, or passing `None`, advances by `tile_extent` (`origin_shape`). An explicit `0` still performs this store, and the returned next window stays at the current address. An explicit value is independent of padding. |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` requires `POST_MODE_NORMAL`. See [addressing rules](index.md#addr-mode). |
 
 Table: store_dist
 

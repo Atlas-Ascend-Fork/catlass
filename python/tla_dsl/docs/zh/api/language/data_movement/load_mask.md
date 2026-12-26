@@ -36,6 +36,7 @@ tla.Tensor.load(params: LoadParams | None = None, *, mask: MaskSSA | None = None
 | `load_dist` | `tla.params.MaskLoadDist` | `DIST_NORM` | 取值见下表「MaskLoadDist」。 |
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL` 或 `POST_MODE_UPDATE`。 |
 | `post_update_stride` | `Any` | `0` | 仅当 `post_mode` 为 `POST_MODE_UPDATE` 时有效。单位为字节，须非负。`0` 载入后返回同一地址的 tile。非零步长只有在 `POST_MODE_UPDATE` 下才能传。 |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` 仅支持 `POST_MODE_NORMAL`。详见[寻址规则](index.md#addr-mode)。 |
 
 表：MaskLoadDist
 

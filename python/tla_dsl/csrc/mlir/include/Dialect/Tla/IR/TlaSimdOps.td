@@ -892,7 +892,8 @@ def Tla_NegOp : Tla_VectorUnaryOp<"neg",
 
 def Tla_LoadX2Op : Tla_Op<"load_x2", []> {
   let summary = "Load a full register pair from a contiguous UB tile.";
-  let arguments = (ins Tla_TensorType:$source);
+  let arguments = (ins Tla_TensorType:$source,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let results = (outs Tla_VectorSSAx2Type:$result);
   let assemblyFormat = "$source attr-dict `:` type($source) `->` qualified(type($result))";
   let hasVerifier = 1;
@@ -914,7 +915,8 @@ def Tla_AddX2Op : Tla_Op<"add_x2", [Pure]> {
 def Tla_StoreX2Op : Tla_Op<"store_x2", []> {
   let summary = "Store a masked register pair to a contiguous UB tile.";
   let arguments = (ins Tla_TensorType:$dest, Tla_VectorSSAx2Type:$source, Tla_MaskSSAType:$mask,
-                       UnitAttr:$packed);
+                       UnitAttr:$packed,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let assemblyFormat = [{
     $dest `,` $source `mask` $mask attr-dict `:`
     type($dest) `,` qualified(type($source)) `mask` qualified(type($mask))
@@ -974,7 +976,8 @@ def Tla_LoadOp : Tla_Op<"load", []> {
                        OptionalAttr<I32Attr>:$block_stride,
                        OptionalAttr<I32Attr>:$repeat_stride,
                        OptionalAttr<Tla_LoadDistAttr>:$load_dist,
-                       OptionalAttr<UnitAttr>:$unaligned_ub_access);
+                       OptionalAttr<UnitAttr>:$unaligned_ub_access,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   // Second result: dintlv even/odd vector only.
   let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result,
                       Optional<Tla_VectorSSAType>:$result2);
@@ -1017,7 +1020,8 @@ def Tla_StoreOp : Tla_Op<"store", [AttrSizedOperandSegments]> {
                        Optional<Tla_MaskSSAType>:$mask,
                        Optional<Tla_IntegerOrIndexType>:$block_stride,
                        OptionalAttr<Tla_StoreDistAttr>:$store_dist,
-                       OptionalAttr<UnitAttr>:$unaligned_ub_access);
+                       OptionalAttr<UnitAttr>:$unaligned_ub_access,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let results = (outs);
   let assemblyFormat = [{
     $dest `,` $source (`,` $source2^)? (`mask` $mask^)? (`stride` $block_stride^)?
@@ -1216,7 +1220,8 @@ def Tla_LoadUnalignUpdateOp : Tla_Op<"load_unalign_update", []> {
   // !tla.vector_x2 uses the same UPDATE state with one register-pair value.
   let arguments = (ins Tla_TensorType:$source,
                        Tla_IntegerOrIndexType:$post_update_stride,
-                       Optional<Tla_UregType>:$ureg_in);
+                       Optional<Tla_UregType>:$ureg_in,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result,
                       Optional<Tla_VectorSSAType>:$result2,
                       Tla_PtrType:$next_ptr,
@@ -1263,7 +1268,8 @@ def Tla_StoreUnalignUpdateOp : Tla_Op<"store_unalign_update",
                        Tla_IntegerOrIndexType:$post_update_stride,
                        Optional<Tla_UregType>:$ureg_in,
                        Optional<Tla_VectorSSAType>:$source2,
-                       DefaultValuedAttr<BoolAttr, "false">:$compressed);
+                       DefaultValuedAttr<BoolAttr, "false">:$compressed,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let results = (outs Tla_PtrType:$next_ptr,
                       Tla_UregType:$ureg_out);
   let assemblyFormat = [{

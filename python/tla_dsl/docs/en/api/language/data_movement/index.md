@@ -20,6 +20,7 @@ Open an API from the contents below, then open its page from the route overview.
   - [Description](#s2-2)
   - [Parameters](#s2-3)
   - [Constraints](#s2-4)
+- [Addressing for register loads and stores](#addr-mode)
 - [`tla.Tensor.load`](#tla-tensor-load)
   - [Prototype](#s3-1)
   - [Description](#s3-2)
@@ -146,6 +147,16 @@ Table: params class for each route
 - Register-level UB access whose address need not be aligned does not use `tla.copy`. Use `tensor.load` or `tensor.store`.
 
 Quantization enums, atomic-writeback enums, and 32-byte alignment are written on the routes that use them.
+
+<a id="addr-mode"></a>
+
+## Addressing for register loads and stores
+
+Set `addr_mode=tla.params.AddrMode.AREG` on a load or store to request affine byte addressing for a linear UB view in SIMD mode. The default `AddrMode.NORMAL` keeps the existing addressing path. Both modes preserve valid lengths and masks. AREG does not guarantee a particular machine instruction.
+
+Up to four loop indices may contribute to the address. AREG rejects indirect addresses and products of loop indices. Dynamic strides must preserve the alignment required by the distribution. Only unaligned transfers support `POST_MODE_UPDATE` with AREG. Use the same address mode throughout an UPDATE stream.
+
+The 16-bit hardware loop counter allows at most 65535 trips per chunk. For i32 loops containing AREG transfers, the compiler adds chunk control if it cannot prove that the trip count fits, even for fixed addresses. For example, it splits 65536 trips into 65535 trips and one final trip. This can add overhead to dynamic loops. The protection does not apply to handwritten IR with index or i64 counters.
 
 <a id="tlatensorload"></a>
 

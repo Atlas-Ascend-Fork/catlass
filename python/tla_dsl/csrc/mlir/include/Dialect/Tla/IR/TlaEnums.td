@@ -189,6 +189,15 @@ def Tla_L12UBModeAttr : Tla_EnumAttr<"L12UBMode", "l12ub_mode"> {
   let assemblyFormat = "`<` params `>`";
 }
 
+def Tla_AddrModeEnum : Tla_I32Enum<"AddrMode", "SIMD UB addressing mode", [
+  I32EnumAttrCase<"normal", 0>,
+  I32EnumAttrCase<"areg", 1>
+]>;
+def Tla_AddrModeAttr : Tla_EnumAttr<"AddrMode", "addr_mode"> {
+  let parameters = (ins EnumParameter<Tla_AddrModeEnum>:$addr_mode);
+  let assemblyFormat = "`<` params `>`";
+}
+
 // LoadDist Enum Attr
 def Tla_LoadDist_Norm : I32EnumAttrCase<"norm", 0>;
 def Tla_LoadDist_BrcB32 : I32EnumAttrCase<"brc_b32", 1>;

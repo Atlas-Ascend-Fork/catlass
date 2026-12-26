@@ -37,6 +37,7 @@ Table: `tla.params.MaskStoreParams`
 | `store_dist` | `tla.params.MaskStoreDist` | `DIST_NORM` | Only `DIST_NORM` and `DIST_PACK` are supported. `DIST_NORM` writes 32 contiguous bytes. `DIST_PACK` keeps only the bits at even positions and writes 16 bytes. |
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL` or `POST_MODE_UPDATE`. |
 | `post_update_stride` | `Any` | `0` | Meaningful only when `post_mode` is `POST_MODE_UPDATE`. The unit is bytes, and the value must be nonnegative. `0` still returns a tile at the same address after the write. A nonzero stride can be passed only under `POST_MODE_UPDATE`. |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` requires `POST_MODE_NORMAL`. See [addressing rules](index.md#addr-mode). |
 
 ## Constraints
 

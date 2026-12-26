@@ -37,6 +37,7 @@ Table: `tla.params.UnalignStoreParams`
 | `store_dist` | `tla.params.StoreDist` | `DIST_NORM` | Only `DIST_NORM`, `DIST_INTLV_B8`, `DIST_INTLV_B16`, and `DIST_INTLV_B32` are supported. `DIST_NORM` is a single register. `DIST_INTLV_B8` / `B16` / `B32` is a two-path interleave; see Description. It requires `POST_MODE_UPDATE`. |
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL`, `POST_MODE_UPDATE`, or `POST_MODE_UPDATE_NBYTES`. Only this class's `post_mode` accepts `POST_MODE_UPDATE_NBYTES`. It appends by the byte count recorded by `squeeze`. |
 | `post_update_stride` | `Any` | `None` | Meaningful only when `post_mode` is `POST_MODE_UPDATE`. Omitting it, or passing `None`, advances by `origin_shape`. An explicit `0` writes zero elements and stays at the current address. A valid stride is `[0, VL]` for one path and `[0, 2 * VL]` for two paths. Under `POST_MODE_UPDATE_NBYTES`, omit the field or pass the compile-time constant `0`. |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` supports `POST_MODE_NORMAL` and `POST_MODE_UPDATE`. See [addressing rules](index.md#addr-mode). |
 
 ## Constraints
 

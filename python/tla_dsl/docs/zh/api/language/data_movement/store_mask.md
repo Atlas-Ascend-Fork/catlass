@@ -37,6 +37,7 @@ tla.Tensor.store(value: VectorSSA | MaskSSA | tuple[VectorSSA, VectorSSA], param
 | `store_dist` | `tla.params.MaskStoreDist` | `DIST_NORM` | 仅支持 `DIST_NORM`、`DIST_PACK`。`DIST_NORM` 连续写出 32 字节。`DIST_PACK` 只保留偶数位置的位，写出 16 字节。 |
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL` 或 `POST_MODE_UPDATE`。 |
 | `post_update_stride` | `Any` | `0` | 仅当 `post_mode` 为 `POST_MODE_UPDATE` 时有效。单位字节，须非负。`0` 写完仍返回同一地址的 tile。非零步长只有在 `POST_MODE_UPDATE` 下才能传。 |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` 仅支持 `POST_MODE_NORMAL`。详见[寻址规则](index.md#addr-mode)。 |
 
 ## 约束
 

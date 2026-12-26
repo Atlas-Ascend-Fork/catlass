@@ -37,6 +37,7 @@ tla.Tensor.store(value: VectorSSA | MaskSSA | tuple[VectorSSA, VectorSSA], param
 | `store_dist` | `tla.params.StoreDist` | `DIST_NORM` | 仅支持 `DIST_NORM`、`DIST_INTLV_B8`、`DIST_INTLV_B16`、`DIST_INTLV_B32`。`DIST_NORM` 为单寄存器。`DIST_INTLV_B8` / `B16` / `B32` 为双路交织，见「功能说明」，且要求 `POST_MODE_UPDATE`。 |
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL`、`POST_MODE_UPDATE`，或 `POST_MODE_UPDATE_NBYTES`。`POST_MODE_UPDATE_NBYTES` 仅本类的 `post_mode` 接受该取值，按 `squeeze` 记下的字节数追加。 |
 | `post_update_stride` | `Any` | `None` | 仅当 `post_mode` 为 `POST_MODE_UPDATE` 时有效。省略或 `None` 按 `origin_shape` 推进。显式 `0` 写出 0 个元素，并停在当前地址。有效步长：单路 `[0, VL]`，双路 `[0, 2 * VL]`。`POST_MODE_UPDATE_NBYTES` 时省略该字段，或传入编译期常量 `0`。 |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` 支持 `POST_MODE_NORMAL` 和 `POST_MODE_UPDATE`。详见[寻址规则](index.md#addr-mode)。 |
 
 ## 约束
 

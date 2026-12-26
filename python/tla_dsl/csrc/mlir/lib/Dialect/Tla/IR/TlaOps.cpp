@@ -2041,8 +2041,34 @@ static bool isFirstElementStore(::StoreDist dist)
            dist == ::StoreDist::first_element_b32;
 }
 
+static mlir::LogicalResult verifyAddrMode(mlir::Operation* op, mlir::Value window)
+{
+    auto mode = op->getAttrOfType<AddrModeAttr>("addr_mode");
+    if (!mode || mode.getAddrMode() == ::AddrMode::normal)
+        return mlir::success();
+    auto vf = op->getParentOfType<VecFuncOp>();
+    if ((!vf && !isInLoweredFunc(op)) || (vf && !hasSimdMode(vf)))
+        return op->emitOpError("addr_mode=areg requires a SIMD vector function");
+    auto type = mlir::dyn_cast<TlaTensorType>(window.getType());
+    if (!type)
+        return op->emitOpError("window must be !tla.tensor");
+    auto tag = type.getLayout().getLayoutTag();
+    if (!isLinearLayout(tag))
+        return op->emitOpError("addr_mode=areg requires a linear UB layout, got ") << stringifyLayoutTag(tag);
+    if (op->hasAttr("block_stride") || op->hasAttr("repeat_stride"))
+        return op->emitOpError("addr_mode=areg does not support block transfers");
+    if (auto store = mlir::dyn_cast<StoreOp>(op); store && store.getBlockStride())
+        return op->emitOpError("addr_mode=areg does not support block transfers");
+    if (auto store = mlir::dyn_cast<StoreUnalignUpdateOp>(op);
+        store && (store.getCompressed() || mlir::isa<MaskSSAType>(store.getSource().getType())))
+        return op->emitOpError("addr_mode=areg does not support compressed or unaligned mask stores");
+    return mlir::success();
+}
+
 mlir::LogicalResult StoreOp::verify()
 {
+    if (failed(verifyAddrMode(getOperation(), getDest())))
+        return mlir::failure();
     if (!hasEnclosingRegion<VecFuncOp>(getOperation()))
         return emitOpError("must be nested inside a tla.vec.func region");
     auto destType = mlir::dyn_cast<TlaTensorType>(getDest().getType());
@@ -2211,6 +2237,8 @@ static mlir::LogicalResult verifyVectorX2Tile(mlir::Operation* op, mlir::Value t
 
 mlir::LogicalResult LoadX2Op::verify()
 {
+    if (failed(verifyAddrMode(getOperation(), getSource())))
+        return mlir::failure();
     return verifyVectorX2Tile(getOperation(), getSource(), getResult().getType());
 }
 
@@ -2223,6 +2251,8 @@ mlir::LogicalResult AddX2Op::verify()
 
 mlir::LogicalResult StoreX2Op::verify()
 {
+    if (failed(verifyAddrMode(getOperation(), getDest())))
+        return mlir::failure();
     auto type = getSource().getType();
     if (getPacked() && !type.getElementType().isInteger(64))
         return emitOpError("double-VL DIST_PACK_B64 requires 64-bit integer elements");
@@ -3049,6 +3079,8 @@ static bool isLoadDistElementSupported(::LoadDist dist, mlir::Type elem, int64_t
 
 mlir::LogicalResult LoadOp::verify()
 {
+    if (failed(verifyAddrMode(getOperation(), getSource())))
+        return mlir::failure();
     if (!hasEnclosingRegion<VecFuncOp>(getOperation()))
         return emitOpError("must be nested inside a tla.vec.func region");
 
@@ -3568,6 +3600,8 @@ static mlir::LogicalResult verifyUnalignDualVectors(mlir::Operation* op, VectorS
 
 mlir::LogicalResult LoadUnalignUpdateOp::verify()
 {
+    if (failed(verifyAddrMode(getOperation(), getSource())))
+        return mlir::failure();
     if (failed(verifyUnalignUbTensor(getOperation(), getSource(), "source")))
         return mlir::failure();
     if (auto wide = mlir::dyn_cast<VectorSSAx2Type>(getResult().getType())) {
@@ -3669,6 +3703,8 @@ static std::optional<uint64_t> getStaticMaskStoreAddressRemainder(mlir::Value va
 
 mlir::LogicalResult StoreUnalignUpdateOp::verify()
 {
+    if (failed(verifyAddrMode(getOperation(), getDest())))
+        return mlir::failure();
     if (failed(verifyUnalignUbTensor(getOperation(), getDest(), "dest")))
         return mlir::failure();
     auto destType = mlir::cast<TlaTensorType>(getDest().getType());

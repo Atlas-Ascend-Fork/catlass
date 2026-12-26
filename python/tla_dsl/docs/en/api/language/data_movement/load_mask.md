@@ -36,6 +36,7 @@ Table: `tla.params.MaskLoadParams`
 | `load_dist` | `tla.params.MaskLoadDist` | `DIST_NORM` | Values are in the table "MaskLoadDist" below. |
 | `post_mode` | `tla.params.PostMode` | `POST_MODE_NORMAL` | `POST_MODE_NORMAL` or `POST_MODE_UPDATE`. |
 | `post_update_stride` | `Any` | `0` | Meaningful only when `post_mode` is `POST_MODE_UPDATE`. The unit is bytes, and the value must be nonnegative. `0` returns a tile at the same address after the load. A nonzero stride can be passed only under `POST_MODE_UPDATE`. |
+| `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` requires `POST_MODE_NORMAL`. See [addressing rules](index.md#addr-mode). |
 
 Table: MaskLoadDist
 

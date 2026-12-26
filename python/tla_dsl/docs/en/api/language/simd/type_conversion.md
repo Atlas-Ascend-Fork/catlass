@@ -149,7 +149,7 @@ infinity as `0xfe`, the largest finite scale. It encodes NaN as `0xff`.
 | Conversion | Allowed `reg_slot` | Position |
 | --- | --- | --- |
 | Packed 4-bit conversions<br>Integer conversions where one type is four times as wide as the other<br>`UInt8` → `Float32`<br>`Float32` ↔ `Float8E4M3FN`, `Float8E5M2`, `HiFloat8` | `ZERO`, `ONE`, `TWO`, `THREE` | Positions 0 through 3 on the narrower side of the conversion. |
-| Single-VL `Int32` → double-VL `Int64`<br>Double-VL `Int64` → single-VL `Float32` | `ZERO` | All 64 lanes map one-to-one. Unselected destination lanes are zero. |
+| Single-VL `Int32` or `Float32` → double-VL `Int64`<br>Double-VL `Int64` → single-VL `Int32` or `Float32` | `ZERO` | All 64 lanes map one-to-one. Unselected destination lanes are zero. |
 | Other supported single-VL conversions | `ZERO`, `ONE` | When a conversion uses two slots, `ZERO` selects even positions and `ONE` selects odd positions on the narrower side. |
 
 Prototype:
@@ -174,7 +174,7 @@ Parameters:
   for 128 source elements select the pairs. You can also create a mask with
   `dtype=tla.UInt32`. Each of its 64 positions selects one pair.
 - `length` (`_Sentinel | None`): Optional keyword-only parameter. Use
-  `tla.arch.VLx2` to widen one full `Int32` register. Defaults to `None`.
+  `tla.arch.VLx2` to convert one full `Int32` or `Float32` register to double-VL `Int64`. Defaults to `None`.
 
 Constraints:
 
@@ -184,8 +184,9 @@ Constraints:
   returns a single-VL `Float32` result with 64 lanes. Supported rounding
   modes are `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`,
   `CAST_CEIL`, and `CAST_TRUNC`.
-- Both double-VL conversions require `RegSlot.ZERO` and `SatMode.UNKNOWN`.
-  An explicit mask must have 64 lanes.
+- `Float32` to double-VL `Int64` and double-VL `Int64` to `Int32` require `SAT` or
+  `NOSAT`. The other double-VL conversions use `SatMode.UNKNOWN`. All double-VL
+  conversions require `RegSlot.ZERO` and an explicit mask must have 64 lanes.
 - Avoid widening `Int32` to double-VL `Int64` inside a runtime loop
   with CANN 9.2.0. BiSheng can report `Unsupported Inst must be hoisted`
   when compiling this pattern.

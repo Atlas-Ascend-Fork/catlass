@@ -1,0 +1,42 @@
+// RUN: split-file %s %t
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_transfer.py gather Int64 | %tla_compile - -o - | %filecheck %s --check-prefix=GATHER
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_transfer.py gather UInt64 | %tla_compile - -o - | %filecheck %s --check-prefix=GATHER
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_transfer.py pack Int64 | %tla_compile - -o - | %filecheck %s --check-prefix=PACK
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_transfer.py pack UInt64 | %tla_compile - -o - | %filecheck %s --check-prefix=PACK
+
+// GATHER: [[BOUND:%[0-9]+]] = "hivm_regbaseintrins.intr.hivm.plt.b32.v300"
+// GATHER: [[PREFIX:%[0-9]+]] = llvm.extractvalue [[BOUND]][0]
+// GATHER: [[MASK:%[0-9]+]] = "hivm_regbaseintrins.intr.hivm.punpack"([[PREFIX]],
+// GATHER: [[INDEX:%[0-9]+]] = call @_mlir_ciface_cast_int64_t_to_int32_t
+// GATHER: call @_mlir_ciface_gather_b64({{.*}}, [[INDEX]], [[MASK]]) : (!llvm.ptr<6>, vector<64xi32>, vector<256xi1>) -> vector<32xi64>
+// PACK: [[NEXT:%[0-9]+]] = call @_mlir_ciface_store_align_update_pack_b64_x2({{.*}}) : (!llvm.ptr<6>, !llvm.ptr, i32, vector<256xi1>) -> !llvm.ptr<6>
+// PACK: [[ADDRESS:%[0-9]+]] = llvm.ptrtoint [[NEXT]] : !llvm.ptr<6> to i64
+// PACK: [[WINDOW:%[0-9]+]] = hivm.hir.pointer_cast([[ADDRESS]])
+// PACK: "hivm_regbaseintrins.intr.hivm.mem.bar.vst.vst"
+// PACK: [[INDEXED:%[a-zA-Z0-9_]+]] = memref.extract_aligned_pointer_as_index [[WINDOW]]
+// PACK: [[WORD:%[0-9]+]] = builtin.unrealized_conversion_cast [[INDEXED]] : index to i64
+// PACK: [[REUSED:%[0-9]+]] = llvm.inttoptr [[WORD]] : i64 to !llvm.ptr<6>
+// PACK: call @_mlir_ciface_store_align_update_pack_b64_x2([[REUSED]],
+
+//--- emit.py
+import runpy
+import sys
+
+from catlass import tla
+
+module = runpy.run_path(sys.argv[1])
+
+
+def gm(dtype, size=64):
+    return tla.make_fake_tensor(dtype, (size,), (1,), layout_tag=tla.arch.RowMajor)
+
+
+mode, name = sys.argv[2:]
+dtype = getattr(tla, name)
+if mode == "gather":
+    args = (gm(dtype, 32), gm(tla.UInt64), gm(dtype, 32), tla.Int32(17), True)
+    kernel = module["gather_mixed"]
+else:
+    args = (gm(dtype, 128), gm(dtype, 160), tla.Int32(43), tla.Int32(64))
+    kernel = module["packed_update"]
+print(kernel.dump_mlir(type_args=args))

@@ -175,9 +175,9 @@ class Tla_BitwiseUnaryOp<string mnemonic, string opSummary, string opDescription
     The ``mask`` operand predicates which lanes are computed; masked-out lanes
     are undefined/zeroed. When omitted, all lanes are active.
   }];
-  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$operand,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$operand,
                        Optional<Tla_MaskSSAType>:$mask);
-  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result);
   let assemblyFormat = [{
     $operand (`mask` $mask^)? attr-dict `:`
     qualified(type($operand)) (`mask` qualified(type($mask))^)?
@@ -194,10 +194,10 @@ class Tla_BitwiseBinaryOp<string mnemonic, string opSummary, string opDescriptio
     The ``mask`` operand predicates which lanes are computed; masked-out lanes
     are undefined/zeroed. When omitted, all lanes are active.
   }];
-  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$lhs,
-                       AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$rhs,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$lhs,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$rhs,
                        Optional<Tla_MaskSSAType>:$mask);
-  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs (`mask` $mask^)? attr-dict `:`
     qualified(type($lhs)) `,` qualified(type($rhs))
@@ -271,9 +271,9 @@ class Tla_VectorShiftOp<string mnemonic, string opSummary, string opDescription>
     required mask controls which lanes are computed; masked-out lanes are
     zeroed.
   }];
-  let arguments = (ins Tla_VectorSSAType:$lhs, Tla_VectorSSAType:$rhs,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$lhs, Tla_VectorSSAType:$rhs,
                        Tla_MaskSSAType:$mask);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs `mask` $mask attr-dict `:`
     qualified(type($lhs)) `,` qualified(type($rhs)) `mask`
@@ -657,9 +657,9 @@ class Tla_VectorScalarShiftOp<string mnemonic, string opSummary, string opDescri
     The rhs is a signed i16 scalar shift amount. The required mask controls
     which lanes are computed; masked-out lanes are zeroed.
   }];
-  let arguments = (ins Tla_VectorSSAType:$lhs, I16:$rhs,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$lhs, I16:$rhs,
                        Tla_MaskSSAType:$mask);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs `mask` $mask attr-dict `:`
     qualified(type($lhs)) `,` type($rhs) `mask`

@@ -34,8 +34,8 @@ the reduction scope:
 - `ReduceMode.INTER_BLOCK` (default): reduce across all lanes.
   A single-VL input supports `ADD`, `MAX`, and `MIN` and returns
   a one-lane fragment. Use `tla.full(fragment, dtype=...)` to
-  broadcast it to one VL. A double-VL input supports `ADD` and
-  `MAX` and returns a double-VL vector of the same type with the
+  broadcast it to one VL. A double-VL input supports `ADD`, `MAX`,
+  and `MIN` and returns a double-VL vector of the same type with the
   reduction in lane 0. Use
   `tla.full(result, dtype=..., length=tla.arch.VLx2)` with the
   input dtype to broadcast lane 0 to both VLs.
@@ -178,6 +178,8 @@ Constraints:
   source tile. The result always has 64 lanes of the source dtype,
   and the source tile may contain more than 64 elements. An explicit
   execution mask must have 64 lanes.
+- A single-VL `Int64` or `UInt64` result from UB accepts a double-VL `UInt64` index pair.
+  It uses the low 32 bits of the first 32 index lanes and a 32-lane mask when supplied.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - Tensor source must reside in UB.

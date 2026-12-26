@@ -594,10 +594,11 @@ tla.abs(operand: VectorSSA | Numeric, *, mask: MaskSSA | None = None) -> VectorS
 
 约束说明：
 
+- 支持双 VL `Int64`，显式传入的执行掩码须包含 64 个 lane。
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - vector 形态须在 `tla.vec.func()` 内调用。
 - vector 形态支持 `f16/f32` 和 8、16、32、64 位有符号整数。
-- 64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
+- 单 VL Int64 向量占用一个 256 字节寄存器，最多有 32 个有效通道。双 VL Int64 向量使用 64 lane 掩码。
 - vector 形态将掩码未启用的通道置零。
 - 在 `tla.vec.func(mode="simt")` 区域内，标量操作数生成逐线程
   `tla.simt_abs`；区域外对标量调用 `tla.abs` 会被拒绝。Python 内建 `abs(x)`
@@ -1039,14 +1040,15 @@ tla.neg(operand: VectorSSA, *, mask: MaskSSA | None = None) -> VectorSSA
 参数说明：
 
 - `operand`（`VectorSSA`）：源 vector 寄存器。必填。
-- `mask`（`MaskSSA | None`）：可选执行掩码；`None` 表示全有效。可选，默认 `None`。
+- `mask`（`MaskSSA | None`）：可选执行掩码；`None` 表示全有效，未启用的 lane 返回零。可选，默认 `None`。
 
 约束说明：
 
+- 支持双 VL `Int64`，显式传入的执行掩码须包含 64 个 lane。
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用。
 - 支持 `f16/f32` 和 8、16、32、64 位有符号整数。
-- 64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
+- 单 VL Int64 向量占用一个 256 字节寄存器，最多有 32 个有效通道。双 VL Int64 向量使用 64 lane 掩码。
 
 调用示例：
 
@@ -1366,10 +1368,11 @@ tla.arch.axpy(x: VectorSSA, y: VectorSSA, alpha: Numeric | float | int, *, mask:
 参数说明：
 
 - `alpha` 为共享标量。带类型的标量须与输入元素类型一致。浮点寄存器接受 Python `float` 字面量，整数寄存器接受 Python `int` 字面量。
-- `mask` 按输入位置生效。FP16、FP32 和 64 位整数分别使用 128、64 和 32 个 lane 的掩码。默认值 `None` 启用已知有效输入范围内的所有位置。被掩码屏蔽或超出已知有效前缀的位置输出零。
+- `mask` 按输入位置生效。FP16、FP32 和单 VL 64 位整数分别使用 128、64 和 32 个 lane 的掩码。默认值 `None` 启用已知有效输入范围内的所有位置。被掩码屏蔽或超出已知有效前缀的位置输出零。
 
 约束说明：
 
+- 双 VL `Int64` 或 `UInt64` 输入返回寄存器对。显式掩码须包含 64 个 lane。
 - `x` 和 `y` 的元素类型须相同，支持 FP16、FP32、Int64 和 UInt64。
 - 须在 `@tla.kernel` 内的 `tla.vec.func(mode="simd")` 中调用。
 
@@ -1398,10 +1401,11 @@ tla.arch.sub_abs(lhs: VectorSSA, rhs: VectorSSA, *, mask: MaskSSA | None = None)
 
 参数说明：
 
-- `mask` 按输入位置生效，分别使用 128、64 和 32 个 lane 的掩码。默认值 `None` 启用已知有效输入范围内的所有位置。被掩码屏蔽或超出已知有效前缀的位置输出零。
+- `mask` 按输入位置生效，单 VL FP16、FP32 和 Int64 分别使用 128、64 和 32 个 lane 的掩码。默认值 `None` 启用已知有效输入范围内的所有位置。被掩码屏蔽或超出已知有效前缀的位置输出零。
 
 约束说明：
 
+- 双 VL `Int64` 输入返回寄存器对。显式掩码须包含 64 个 lane。
 - `lhs` 和 `rhs` 的元素类型须相同，支持 FP16、FP32 和 Int64。
 - 须在 `@tla.kernel` 内的 `tla.vec.func(mode="simd")` 中调用。
 
@@ -1515,7 +1519,7 @@ tla.relu(src: VectorSSA, *, mask: MaskSSA | None = None) -> VectorSSA
 约束：
 
 - 在 `@tla.kernel` 的 `tla.vec.func(mode="simd")` 作用域中调用。
-- FP16 对应 128 个掩码位置，FP32 和 Int32 对应 64 个，Int64 对应 32 个。Int64 的输入向量需占满一个 32 元素寄存器。输入只含部分有效元素时，通过掩码限制参与计算的位置。
+- FP16 对应 128 个掩码位置，FP32 和 Int32 对应 64 个，单 VL Int64 对应 32 个，双 VL Int64 对应 64 个。单 VL Int64 的输入向量需占满一个 32 元素寄存器。输入只含部分有效元素时，通过掩码限制参与计算的位置。
 
 示例：
 
@@ -1612,13 +1616,14 @@ tla.max(lhs: VectorSSA | Numeric | bool | int | float, rhs: VectorSSA | Numeric 
 
 - `lhs`（`VectorSSA | Numeric | bool | int | float`）：左操作数。必填。
 - `rhs`（`VectorSSA | Numeric | bool | int | float`）：右操作数。必填。
-- `mask`（`MaskSSA | None`）：可选执行掩码；`None` 表示全有效。仅 SIMD。可选，默认 `None`。
+- `mask`（`MaskSSA | None`）：可选执行掩码；`None` 表示全有效，未启用的 lane 返回零。仅 SIMD。可选，默认 `None`。
 
 约束说明：
 
+- 双 VL `Int64` 和 `UInt64` 支持同类型寄存器对或标量。显式掩码须包含 64 个 lane。
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用。
-- SIMD（`mode="simd"`）：至少一侧须为 `VectorSSA`（vector–vector 或 vector–scalar）；两个裸标量会被拒绝。支持 `f16/bf16/f32` 和 8、16、32、64 位有符号或无符号整数。vector–scalar 要求带类型的标量与向量元素类型一致；Python 字面量按向量元素类型生成。64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
+- SIMD（`mode="simd"`）：至少一侧须为 `VectorSSA`（vector–vector 或 vector–scalar）；两个裸标量会被拒绝。支持 `f16/bf16/f32` 和 8、16、32、64 位有符号或无符号整数。vector–scalar 要求带类型的标量与向量元素类型一致；Python 字面量按向量元素类型生成。双 VL 整数向量接受同类型整数标量或该类型范围内的 Python 整数字面量，不接受浮点字面量。单 VL 64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
 - SIMT（`mode="simt"`）：两个标量操作数生成 `tla.simt_max`（同类型有符号整数或浮点；拒绝无符号 / `Bool`）。
 - 内核里做运行期标量上下界时请用 Python `max` / `min`（转换为 `Numeric` 后须同类型），不要用 `tla.max`。
 
@@ -1649,13 +1654,14 @@ tla.min(lhs: VectorSSA | Numeric | bool | int | float, rhs: VectorSSA | Numeric 
 
 - `lhs`（`VectorSSA | Numeric | bool | int | float`）：左操作数。必填。
 - `rhs`（`VectorSSA | Numeric | bool | int | float`）：右操作数。必填。
-- `mask`（`MaskSSA | None`）：可选执行掩码；`None` 表示全有效。仅 SIMD。可选，默认 `None`。
+- `mask`（`MaskSSA | None`）：可选执行掩码；`None` 表示全有效，未启用的 lane 返回零。仅 SIMD。可选，默认 `None`。
 
 约束说明：
 
+- 双 VL `Int64` 和 `UInt64` 支持同类型寄存器对或标量。显式掩码须包含 64 个 lane。
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用。
-- SIMD（`mode="simd"`）：至少一侧须为 `VectorSSA`（vector–vector 或 vector–scalar）；两个裸标量会被拒绝。支持 `f16/bf16/f32` 和 8、16、32、64 位有符号或无符号整数。vector–scalar 要求带类型的标量与向量元素类型一致；Python 字面量按向量元素类型生成。64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
+- SIMD（`mode="simd"`）：至少一侧须为 `VectorSSA`（vector–vector 或 vector–scalar）；两个裸标量会被拒绝。支持 `f16/bf16/f32` 和 8、16、32、64 位有符号或无符号整数。vector–scalar 要求带类型的标量与向量元素类型一致；Python 字面量按向量元素类型生成。双 VL 整数向量接受同类型整数标量或该类型范围内的 Python 整数字面量，不接受浮点字面量。单 VL 64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
 - SIMT（`mode="simt"`）：两个标量操作数生成 `tla.simt_min`（同类型有符号整数或浮点；拒绝无符号 / `Bool`）。
 - 内核里做运行期标量上下界时请用 Python `min` / `max`（转换为 `Numeric` 后须同类型），不要用 `tla.min`。
 

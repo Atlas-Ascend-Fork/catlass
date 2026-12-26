@@ -1931,18 +1931,27 @@ static mlir::LogicalResult verifyVectorShiftOp(OpTy op)
 {
     if (!hasEnclosingRegion<VecFuncOp>(op.getOperation()))
         return op.emitOpError("must be nested inside a tla.vec.func region");
-    if (mlir::failed(verifyShiftSourceAndResult(
-            op.getOperation(), op.getLhs().getType(), op.getResult().getType(), op.getMask())))
+    if (auto wide = mlir::dyn_cast<VectorSSAx2Type>(op.getLhs().getType())) {
+        auto amount = op.getRhs().getType();
+        if (op.getResult().getType() != wide || !amount.getElementType().isSignlessInteger(32) ||
+            amount.getValidLanes() != 64)
+            return op.emitOpError("double-VL shifts require a matching result and a full Int32 shift vector");
+        return verifyIntegerVectorX2Mask(op.getOperation(), op.getMask(), wide);
+    }
+    auto source = mlir::dyn_cast<VectorSSAType>(op.getLhs().getType());
+    auto result = mlir::dyn_cast<VectorSSAType>(op.getResult().getType());
+    if (!source || !result)
+        return op.emitOpError("requires source and result to have identical VectorSSA types");
+    if (mlir::failed(verifyShiftSourceAndResult(op.getOperation(), source, result, op.getMask())))
         return mlir::failure();
 
-    VectorSSAType sourceType = op.getLhs().getType();
     VectorSSAType shiftType = op.getRhs().getType();
-    auto sourceElement = mlir::cast<mlir::IntegerType>(sourceType.getElementType());
+    auto sourceElement = mlir::cast<mlir::IntegerType>(source.getElementType());
     auto shiftElement = mlir::dyn_cast<mlir::IntegerType>(shiftType.getElementType());
     if (!shiftElement || !shiftElement.isSignless() || shiftElement.getWidth() != sourceElement.getWidth())
         return op.emitOpError() << "requires a signed shift vector with the source element width ("
                                 << sourceElement.getWidth() << " bits)";
-    if (shiftType.getValidLanes() != sourceType.getValidLanes())
+    if (shiftType.getValidLanes() != source.getValidLanes())
         return op.emitOpError("requires source and shift vectors to have the same valid lane count");
     return mlir::success();
 }
@@ -1952,8 +1961,16 @@ static mlir::LogicalResult verifyScalarShiftOp(OpTy op)
 {
     if (!hasEnclosingRegion<VecFuncOp>(op.getOperation()))
         return op.emitOpError("must be nested inside a tla.vec.func region");
-    if (mlir::failed(verifyShiftSourceAndResult(
-            op.getOperation(), op.getLhs().getType(), op.getResult().getType(), op.getMask())))
+    if (auto wide = mlir::dyn_cast<VectorSSAx2Type>(op.getLhs().getType())) {
+        if (op.getResult().getType() != wide)
+            return op.emitOpError("double-VL shifts require a matching result");
+        return verifyIntegerVectorX2Mask(op.getOperation(), op.getMask(), wide);
+    }
+    auto source = mlir::dyn_cast<VectorSSAType>(op.getLhs().getType());
+    auto result = mlir::dyn_cast<VectorSSAType>(op.getResult().getType());
+    if (!source || !result)
+        return op.emitOpError("requires source and result to have identical VectorSSA types");
+    if (mlir::failed(verifyShiftSourceAndResult(op.getOperation(), source, result, op.getMask())))
         return mlir::failure();
     if (!op.getRhs().getType().isSignlessInteger(16))
         return op.emitOpError("requires an i16 scalar shift amount");
@@ -2749,21 +2766,23 @@ mlir::LogicalResult CastOp::verify()
     auto wideDest = mlir::dyn_cast<VectorSSAx2Type>(destType);
     if (wideSource || wideDest) {
         auto trait = getTrait();
-        if (trait.size() != 3 || trait[0] != static_cast<int32_t>(RegSlot::zero) ||
-            trait[1] != static_cast<int32_t>(SatMode::unknown) || !symbolizeRoundMode(trait[2]))
-            return emitOpError("double-VL cast requires slot ZERO, SatMode.UNKNOWN, and a valid rounding mode");
+        if (trait.size() != 3 || trait[0] != static_cast<int32_t>(RegSlot::zero) || !symbolizeSatMode(trait[1]) ||
+            !symbolizeRoundMode(trait[2]))
+            return emitOpError("double-VL cast requires slot ZERO and valid saturation and rounding modes");
+        auto sat = static_cast<SatMode>(trait[1]);
         auto round = static_cast<RoundMode>(trait[2]);
-        if (wideDest) {
-            auto single = mlir::dyn_cast<VectorSSAType>(sourceType);
-            if (!single || single.getValidLanes() != 64 || !single.getElementType().isSignlessInteger(32) ||
-                !wideDest.getElementType().isSignlessInteger(64) || round != RoundMode::cast_none)
-                return emitOpError("double-VL widening requires full Int32 to Int64 with CAST_NONE");
-        } else {
-            auto single = mlir::cast<VectorSSAType>(destType);
-            if (!wideSource.getElementType().isSignlessInteger(64) || !single.getElementType().isF32() ||
-                single.getValidLanes() != 64 || round == RoundMode::cast_odd || round == RoundMode::cast_hybrid)
-                return emitOpError("double-VL narrowing requires Int64 to full Float32 with supported rounding");
-        }
+        auto single = mlir::dyn_cast<VectorSSAType>(wideDest ? sourceType : destType);
+        auto wide = wideDest ? wideDest : wideSource;
+        if (!single || single.getValidLanes() != 64 || !wide.getElementType().isSignlessInteger(64) ||
+            (!single.getElementType().isSignlessInteger(32) && !single.getElementType().isF32()))
+            return emitOpError("requires full Int32 or Float32 paired with double-VL Int64");
+        bool isFloat = single.getElementType().isF32();
+        bool hasSaturation = static_cast<bool>(wideDest) == isFloat;
+        if (hasSaturation == (sat == SatMode::unknown))
+            return emitOpError("invalid saturation mode for double-VL cast type pair");
+        if ((!isFloat && round != RoundMode::cast_none) || round == RoundMode::cast_odd ||
+            round == RoundMode::cast_hybrid)
+            return emitOpError("unsupported double-VL cast rounding mode");
         return verifyVectorX2Mask(getOperation(), getMask(), wideDest ? wideDest : wideSource);
     }
     auto source = mlir::cast<VectorSSAType>(sourceType).getElementType();
@@ -2929,8 +2948,8 @@ mlir::LogicalResult ReduceOp::verify()
     if (auto wide = mlir::dyn_cast<VectorSSAx2Type>(getOperand().getType())) {
         if (getResult().getType() != wide)
             return emitOpError("double-VL reduction requires a matching input and result");
-        if (getKind() != "add" && getKind() != "max")
-            return emitOpError("double-VL reduction supports add and max");
+        if (getKind() != "add" && getKind() != "max" && getKind() != "min")
+            return emitOpError("double-VL reduction supports add, max, and min");
         if (!getMask())
             return emitOpError("double-VL reduction requires a mask");
         return verifyIntegerVectorX2Mask(getOperation(), getMask(), wide);
@@ -3526,8 +3545,10 @@ mlir::LogicalResult StoreUpdateOp::verify()
     mlir::Type destElem = destType.getPtr().getPointee();
     auto dist = getStoreDist() ? getStoreDist()->getStoreDist() : ::StoreDist::norm;
     if (auto wide = mlir::dyn_cast<VectorSSAx2Type>(getSource().getType())) {
-        if (getSource2() || getBlockStride() || !getMask() || dist != ::StoreDist::norm)
-            return emitOpError("double-VL aligned UPDATE store requires DIST_NORM, one register pair and a mask");
+        if (getSource2() || getBlockStride() || !getMask() ||
+            (dist != ::StoreDist::norm && dist != ::StoreDist::pack_b64))
+            return emitOpError(
+                "double-VL aligned UPDATE store requires DIST_NORM or DIST_PACK_B64, one pair and a mask");
         if (failed(verifyVectorX2Mask(getOperation(), getMask(), wide)))
             return mlir::failure();
         return verifyVectorX2Update(getOperation(), getDest(), wide, getPostUpdateStride(), getNextPtr());
@@ -3933,6 +3954,13 @@ mlir::LogicalResult BitwiseNotOp::verify()
     if (!hasEnclosingRegion<VecFuncOp>(getOperation()))
         return emitOpError("must be nested inside a tla.vec.func region");
 
+    if (auto wide = mlir::dyn_cast<VectorSSAx2Type>(getOperand().getType())) {
+        if (getResult().getType() != wide)
+            return emitOpError("double-VL bitwise not requires a matching result");
+        return verifyIntegerVectorX2Mask(getOperation(), getMask(), wide);
+    }
+    if (mlir::isa<VectorSSAx2Type>(getResult().getType()))
+        return emitOpError("double-VL result requires a double-VL operand");
     auto operandVector = mlir::dyn_cast<VectorSSAType>(getOperand().getType());
     auto resultVector = mlir::dyn_cast<VectorSSAType>(getResult().getType());
     bool operandIsVector = static_cast<bool>(operandVector);
@@ -3961,6 +3989,13 @@ static mlir::LogicalResult verifyBitwiseBinaryOp(OpTy op)
     if (!hasEnclosingRegion<VecFuncOp>(op.getOperation()))
         return op.emitOpError("must be nested inside a tla.vec.func region");
 
+    if (auto wide = mlir::dyn_cast<VectorSSAx2Type>(op.getLhs().getType())) {
+        if (op.getRhs().getType() != wide || op.getResult().getType() != wide)
+            return op.emitOpError("double-VL bitwise operations require matching operands and result");
+        return verifyIntegerVectorX2Mask(op.getOperation(), op.getMask(), wide);
+    }
+    if (mlir::isa<VectorSSAx2Type>(op.getRhs().getType()) || mlir::isa<VectorSSAx2Type>(op.getResult().getType()))
+        return op.emitOpError("double-VL bitwise operations require matching operands and result");
     auto lhsVector = mlir::dyn_cast<VectorSSAType>(op.getLhs().getType());
     auto rhsVector = mlir::dyn_cast<VectorSSAType>(op.getRhs().getType());
     auto resultVector = mlir::dyn_cast<VectorSSAType>(op.getResult().getType());

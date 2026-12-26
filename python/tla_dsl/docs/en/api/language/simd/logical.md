@@ -42,9 +42,9 @@ tla.shift_left(source: VectorSSA, shift: Any, *, mask: MaskSSA | None = None) ->
 Parameters:
 
 - `source` (`VectorSSA`): Source vector to shift. Required.
-- `shift` (`VectorSSA | Numeric | int`): Shift amount per lane. A signed
-  `VectorSSA` with the same element width as `source`, or an integer
-  scalar convertible to i16. Required.
+- `shift` (`VectorSSA | Numeric | int`): Required. A signed vector of
+  shift amounts or an integer scalar convertible to `Int16`. For a
+  single-VL source, use a shift vector of the same element width.
 - `mask` (`MaskSSA | None`): Execution mask. Optional, default `None`
   (all lanes enabled); masked-out lanes are zeroed.
 
@@ -53,7 +53,10 @@ Constraints:
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - Source elements may be signed or unsigned 8/16/32/64-bit integers.
-  Each 64-bit vector operand must fill one 256-byte register (32 lanes).
+  Single-VL 64-bit operands must fill one register (32 lanes).
+- Double-VL `Int64` and `UInt64` accept a full single-VL `Int32` shift vector,
+  a double-VL `Int64` shift vector (low 32 bits per lane), or an `Int16` scalar.
+  An explicit execution mask must have 64 lanes.
 - Shift amounts must be non-negative.
 
 Example:
@@ -85,9 +88,9 @@ tla.shift_right(source: VectorSSA, shift: Any, *, mask: MaskSSA | None = None) -
 Parameters:
 
 - `source` (`VectorSSA`): Source vector to shift. Required.
-- `shift` (`VectorSSA | Numeric | int`): Shift amount per lane. A signed
-  `VectorSSA` with the same element width as `source`, or an integer
-  scalar convertible to i16. Required.
+- `shift` (`VectorSSA | Numeric | int`): Required. A signed vector of
+  shift amounts or an integer scalar convertible to `Int16`. For a
+  single-VL source, use a shift vector of the same element width.
 - `mask` (`MaskSSA | None`): Execution mask. Optional, default `None`
   (all lanes enabled); masked-out lanes are zeroed.
 
@@ -96,7 +99,10 @@ Constraints:
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - Source elements may be signed or unsigned 8/16/32/64-bit integers.
-  Each 64-bit vector operand must fill one 256-byte register (32 lanes).
+  Single-VL 64-bit operands must fill one register (32 lanes).
+- Double-VL `Int64` and `UInt64` accept a full single-VL `Int32` shift vector,
+  a double-VL `Int64` shift vector (low 32 bits per lane), or an `Int16` scalar.
+  An explicit execution mask must have 64 lanes.
 - Shift amounts must be non-negative.
 
 Example:
@@ -134,7 +140,8 @@ Constraints:
 - Vector operands accept signed or unsigned 8/16/32/64-bit integers,
   `f16/f32`, and packed FP4 pairs.
 - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
 Example:
 
@@ -172,7 +179,8 @@ Constraints:
 - Vector operands accept `Bool`, signed or unsigned 8/16/32/64-bit integers,
   `f16/bf16/f32`, and packed FP4 pairs.
 - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
 Example:
 
@@ -210,7 +218,8 @@ Constraints:
 - Vector operands accept `Bool`, signed or unsigned 8/16/32/64-bit integers,
   `f16/bf16/f32`, and packed FP4 pairs.
 - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
 Example:
 
@@ -248,7 +257,8 @@ Constraints:
 - Vector operands accept `Bool`, signed or unsigned 8/16/32/64-bit integers,
   `f16/bf16/f32`, and packed FP4 pairs.
 - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
 Example:
 

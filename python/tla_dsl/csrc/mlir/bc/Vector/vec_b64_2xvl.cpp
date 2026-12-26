@@ -135,6 +135,17 @@ __simd_callee__ inline void divRegX2(
     fromRegTensorX2(result, out);
 }
 
+template <StoreDist dist>
+__simd_callee__ inline __ubuf__ int64_t* storeAlignUpdateX2(
+    __ubuf__ int64_t* dest, const vector_2xvl_s64& input, int32_t stride, ave_preg preg)
+{
+    RegTensorX2<int64_t> values;
+    toRegTensorX2(values, input);
+    MaskReg mask = convertAVEPregToVecBool(preg);
+    StoreAlign<int64_t, PostLiteral::POST_MODE_UPDATE, dist>(dest, values, stride, mask);
+    return dest;
+}
+
 template <typename T, ReduceType op>
 __simd_callee__ inline void reduceRegX2(vector_2xvl_s64& result, const vector_2xvl_s64& src, ave_preg preg)
 {
@@ -147,6 +158,46 @@ __simd_callee__ inline void reduceRegX2(vector_2xvl_s64& result, const vector_2x
 }
 
 using AscendC::RoundMode;
+
+template <SatMode saturation, RoundMode rounding>
+__simd_callee__ inline void castFloatToRegX2(vector_2xvl_s64& bits, vector_f32 input, MaskReg mask)
+{
+    constexpr static CastTrait trait{RegLayout::ZERO, saturation, MaskMergeMode::ZEROING, rounding};
+    RegTensor<float> source;
+    source.reg[0] = input;
+    RegTensorX2<int64_t> result;
+    Cast<DefaultType, DefaultType, trait>(result, source, mask);
+    fromRegTensorX2(bits, result);
+}
+
+template <SatMode saturation>
+__simd_callee__ inline void castFloatToRegX2(vector_2xvl_s64& bits, vector_f32 input, MaskReg mask, int32_t rounding)
+{
+    // These are the TLA CastParams rounding codes.
+    switch (rounding) {
+        case 0:
+            return castFloatToRegX2<saturation, RoundMode::CAST_ROUND>(bits, input, mask);
+        case 1:
+            return castFloatToRegX2<saturation, RoundMode::CAST_FLOOR>(bits, input, mask);
+        case 2:
+            return castFloatToRegX2<saturation, RoundMode::CAST_CEIL>(bits, input, mask);
+        case 3:
+            return castFloatToRegX2<saturation, RoundMode::CAST_TRUNC>(bits, input, mask);
+        default:
+            return castFloatToRegX2<saturation, RoundMode::CAST_RINT>(bits, input, mask);
+    }
+}
+
+template <SatMode saturation>
+__simd_callee__ inline vector_s32 castRegX2ToInt32(const vector_2xvl_s64& bits, MaskReg mask)
+{
+    constexpr static CastTrait trait{RegLayout::ZERO, saturation, MaskMergeMode::ZEROING, RoundMode::CAST_NONE};
+    RegTensorX2<int64_t> source;
+    toRegTensorX2(source, bits);
+    RegTensor<int32_t> result;
+    Cast<DefaultType, DefaultType, trait>(result, source, mask);
+    return result;
+}
 
 template <RoundMode roundMode>
 __simd_callee__ inline vector_f32 castRegX2ToFloat(const vector_2xvl_s64& bits, ave_preg preg)
@@ -266,12 +317,13 @@ __aiv__ __attribute__((always_inline)) void _mlir_ciface_masked_store_NORM_B64_i
 __aiv__ __attribute__((always_inline)) __ubuf__ int64_t* _mlir_ciface_store_align_update_x2(
     __ubuf__ int64_t* dest, vector_2xvl_s64* input, int32_t stride, ave_preg preg)
 {
-    using namespace AscendC::Reg;
-    RegTensorX2<int64_t> values;
-    toRegTensorX2(values, *input);
-    MaskReg mask = convertAVEPregToVecBool(preg);
-    StoreAlign<int64_t, PostLiteral::POST_MODE_UPDATE>(dest, values, stride, mask);
-    return dest;
+    return storeAlignUpdateX2<StoreDist::DIST_NORM>(dest, *input, stride, preg);
+}
+
+__aiv__ __attribute__((always_inline)) __ubuf__ int64_t* _mlir_ciface_store_align_update_pack_b64_x2(
+    __ubuf__ int64_t* dest, vector_2xvl_s64* input, int32_t stride, ave_preg preg)
+{
+    return storeAlignUpdateX2<StoreDist::DIST_PACK_B64>(dest, *input, stride, preg);
 }
 
 __aiv__ __attribute__((always_inline)) void _mlir_ciface_load_unalign_normal_x2(
@@ -307,6 +359,64 @@ __aiv__ __attribute__((always_inline)) void _mlir_ciface_store_x2_pack_b64(
     MaskReg mask = convertAVEPregToVecBool(preg);
     StoreAlign<int64_t, StoreDist::DIST_PACK_B64>(reinterpret_cast<__ubuf__ int64_t*>(dest), values, mask);
 }
+
+__aiv__ __attribute__((always_inline)) void _mlir_ciface_bitwise_not_x2(
+    vector_2xvl_s64* result, vector_2xvl_s64* input, ave_preg preg)
+{
+    RegTensorX2<uint64_t> source, out;
+    toRegTensorX2(source, *input);
+    MaskReg mask = convertAVEPregToVecBool(preg);
+    Not(out, source, mask);
+    fromRegTensorX2(*result, out);
+}
+
+#define DEFINE_BITWISE_X2(name, op)                                                         \
+    __aiv__ __attribute__((always_inline)) void _mlir_ciface_bitwise_##name##_x2(           \
+        vector_2xvl_s64* result, vector_2xvl_s64* lhs, vector_2xvl_s64* rhs, ave_preg preg) \
+    {                                                                                       \
+        RegTensorX2<uint64_t> left, right, out;                                             \
+        toRegTensorX2(left, *lhs);                                                          \
+        toRegTensorX2(right, *rhs);                                                         \
+        MaskReg mask = convertAVEPregToVecBool(preg);                                       \
+        op(out, left, right, mask);                                                         \
+        fromRegTensorX2(*result, out);                                                      \
+    }
+
+DEFINE_BITWISE_X2(and, And)
+DEFINE_BITWISE_X2(or, Or)
+DEFINE_BITWISE_X2(xor, Xor)
+#undef DEFINE_BITWISE_X2
+
+// Both 64-bit shift helpers combine 32-bit shifts using amount + 32.
+// Clamp oversized amounts before that addition can wrap the signed carrier.
+#define DEFINE_SHIFT_X2(name, op, opScalar, dtype, suffix)                                 \
+    __aiv__ __attribute__((always_inline)) void _mlir_ciface_shift_##name##suffix##_x2(    \
+        vector_2xvl_s64* result, vector_2xvl_s64* input, vector_s32 amount, ave_preg preg) \
+    {                                                                                      \
+        RegTensorX2<dtype> source, out;                                                    \
+        RegTensor<int32_t> shifts;                                                         \
+        shifts.reg[0] = amount;                                                            \
+        toRegTensorX2(source, *input);                                                     \
+        MaskReg mask = convertAVEPregToVecBool(preg);                                      \
+        Mins(shifts, shifts, int32_t{64}, mask);                                           \
+        op(out, source, shifts, mask);                                                     \
+        fromRegTensorX2(*result, out);                                                     \
+    }                                                                                      \
+    __aiv__ __attribute__((always_inline)) void _mlir_ciface_shift_##name##s##suffix##_x2( \
+        vector_2xvl_s64* result, vector_2xvl_s64* input, int16_t amount, ave_preg preg)    \
+    {                                                                                      \
+        RegTensorX2<dtype> source, out;                                                    \
+        toRegTensorX2(source, *input);                                                     \
+        MaskReg mask = convertAVEPregToVecBool(preg);                                      \
+        opScalar(out, source, amount > 64 ? int16_t{64} : amount, mask);                   \
+        fromRegTensorX2(*result, out);                                                     \
+    }
+
+DEFINE_SHIFT_X2(left, ShiftLeft, ShiftLefts, int64_t, )
+DEFINE_SHIFT_X2(left, ShiftLeft, ShiftLefts, uint64_t, _unsigned)
+DEFINE_SHIFT_X2(right, ShiftRight, ShiftRights, int64_t, )
+DEFINE_SHIFT_X2(right, ShiftRight, ShiftRights, uint64_t, _unsigned)
+#undef DEFINE_SHIFT_X2
 
 __aiv__ __attribute__((always_inline)) void _mlir_ciface_vdups_int64_t(
     vector_2xvl_s64* result, int64_t src, ave_preg preg)
@@ -344,6 +454,29 @@ __aiv__ __attribute__((always_inline)) void _mlir_ciface_vcmax_uint64_t(
     reduceRegX2<uint64_t, ReduceType::MAX>(*result, *src, preg);
 }
 
+__aiv__ __attribute__((always_inline)) void _mlir_ciface_vcmin_int64_t(
+    vector_2xvl_s64* result, vector_2xvl_s64* src, ave_preg preg)
+{
+    reduceRegX2<int64_t, ReduceType::MIN>(*result, *src, preg);
+}
+
+__aiv__ __attribute__((always_inline)) void _mlir_ciface_vcmin_uint64_t(
+    vector_2xvl_s64* result, vector_2xvl_s64* src, ave_preg preg)
+{
+    reduceRegX2<uint64_t, ReduceType::MIN>(*result, *src, preg);
+}
+
+__aiv__ __attribute__((always_inline)) vector_s64
+_mlir_ciface_gather_b64(__ubuf__ int64_t* base, vector_u32 offsets, ave_preg preg)
+{
+    RegTensor<uint32_t> indices;
+    indices.reg[0] = offsets;
+    RegTensor<int64_t> result;
+    MaskReg mask = convertAVEPregToVecBool(preg);
+    Gather(result, base, indices, mask);
+    return result;
+}
+
 __aiv__ __attribute__((always_inline)) void _mlir_ciface_gather_x2_u32(
     vector_2xvl_s64* result, __ubuf__ int64_t* base, vector_u32 indices, ave_preg predicate)
 {
@@ -366,6 +499,25 @@ __aiv__ __attribute__((always_inline)) void _mlir_ciface_cast_i32_to_i64_reg_x2(
     RegTensorX2<int64_t> wide;
     Cast<DefaultType, DefaultType, trait>(wide, source, mask);
     fromRegTensorX2(*result, wide);
+}
+
+__aiv__ __attribute__((always_inline)) void _mlir_ciface_cast_f32_to_i64_reg_x2(
+    vector_2xvl_s64* result, vector_f32 input, ave_preg preg, int32_t saturation, int32_t rounding)
+{
+    MaskReg mask = convertAVEPregToVecBool(preg);
+    if (saturation == 1)
+        castFloatToRegX2<SatMode::SAT>(*result, input, mask, rounding);
+    else
+        castFloatToRegX2<SatMode::NO_SAT>(*result, input, mask, rounding);
+}
+
+__aiv__ __attribute__((always_inline)) vector_s32
+_mlir_ciface_cast_i64_to_i32_reg_x2(vector_2xvl_s64* input, ave_preg preg, int32_t saturation)
+{
+    MaskReg mask = convertAVEPregToVecBool(preg);
+    if (saturation == 1)
+        return castRegX2ToInt32<SatMode::SAT>(*input, mask);
+    return castRegX2ToInt32<SatMode::NO_SAT>(*input, mask);
 }
 
 __aiv__ __attribute__((always_inline)) vector_f32

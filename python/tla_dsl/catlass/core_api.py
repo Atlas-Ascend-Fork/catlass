@@ -1111,8 +1111,8 @@ class VectorSSA(_RegisterSSA):
             - `ReduceMode.INTER_BLOCK` (default): reduce across all lanes.
               A single-VL input supports `ADD`, `MAX`, and `MIN` and returns
               a one-lane fragment. Use `tla.full(fragment, dtype=...)` to
-              broadcast it to one VL. A double-VL input supports `ADD` and
-              `MAX` and returns a double-VL vector of the same type with the
+              broadcast it to one VL. A double-VL input supports `ADD`, `MAX`,
+              and `MIN` and returns a double-VL vector of the same type with the
               reduction in lane 0. Use
               `tla.full(result, dtype=..., length=tla.arch.VLx2)` with the
               input dtype to broadcast lane 0 to both VLs.
@@ -1323,7 +1323,7 @@ class VectorSSA(_RegisterSSA):
             | Conversion | Allowed `reg_slot` | Position |
             | --- | --- | --- |
             | Packed 4-bit conversions<br>Integer conversions where one type is four times as wide as the other<br>`UInt8` → `Float32`<br>`Float32` ↔ `Float8E4M3FN`, `Float8E5M2`, `HiFloat8` | `ZERO`, `ONE`, `TWO`, `THREE` | Positions 0 through 3 on the narrower side of the conversion. |
-            | Single-VL `Int32` → double-VL `Int64`<br>Double-VL `Int64` → single-VL `Float32` | `ZERO` | All 64 lanes map one-to-one. Unselected destination lanes are zero. |
+            | Single-VL `Int32` or `Float32` → double-VL `Int64`<br>Double-VL `Int64` → single-VL `Int32` or `Float32` | `ZERO` | All 64 lanes map one-to-one. Unselected destination lanes are zero. |
             | Other supported single-VL conversions | `ZERO`, `ONE` | When a conversion uses two slots, `ZERO` selects even positions and `ONE` selects odd positions on the narrower side. |
 
         Parameters:
@@ -1341,7 +1341,7 @@ class VectorSSA(_RegisterSSA):
               for 128 source elements select the pairs. You can also create a mask with
               `dtype=tla.UInt32`. Each of its 64 positions selects one pair.
             - `length` (`_Sentinel | None`): Optional keyword-only parameter. Use
-              `tla.arch.VLx2` to widen one full `Int32` register. Defaults to `None`.
+              `tla.arch.VLx2` to convert one full `Int32` or `Float32` register to double-VL `Int64`. Defaults to `None`.
 
         Constraints:
             - With a full `Int32` source, `to(tla.Int64, params, length=tla.arch.VLx2)`
@@ -1350,8 +1350,9 @@ class VectorSSA(_RegisterSSA):
               returns a single-VL `Float32` result with 64 lanes. Supported rounding
               modes are `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`,
               `CAST_CEIL`, and `CAST_TRUNC`.
-            - Both double-VL conversions require `RegSlot.ZERO` and `SatMode.UNKNOWN`.
-              An explicit mask must have 64 lanes.
+            - `Float32` to double-VL `Int64` and double-VL `Int64` to `Int32` require `SAT` or
+              `NOSAT`. The other double-VL conversions use `SatMode.UNKNOWN`. All double-VL
+              conversions require `RegSlot.ZERO` and an explicit mask must have 64 lanes.
             - Avoid widening `Int32` to double-VL `Int64` inside a runtime loop
               with CANN 9.2.0. BiSheng can report `Unsupported Inst must be hoisted`
               when compiling this pattern.
@@ -1409,25 +1410,29 @@ class VectorSSA(_RegisterSSA):
             if wide_source and wide_dest:
                 _op_error("cast", "omit length or pass None when casting from a double-VL source")
             wide_type = TlaVectorSSAx2TypeDescriptor("i64").to_mlir_type(context)
-            if params.reg_slot is not RegSlot.ZERO or params.sat_mode is not SatMode.UNKNOWN:
-                _op_error("cast", "double-VL cast requires RegSlot.ZERO and SatMode.UNKNOWN")
+            if params.reg_slot is not RegSlot.ZERO:
+                _op_error("cast", "double-VL cast requires RegSlot.ZERO")
             if wide_dest:
-                full_int32 = _full_vector_ssa_descriptor("i32").to_mlir_type(context)
-                if (
-                    dst_type is not Int64
-                    or operand_value.type != full_int32
-                    or params.round_mode is not RoundMode.CAST_NONE
-                ):
-                    _op_error(
-                        "cast", "double-VL widening requires a full Int32 register, Int64 destination, and CAST_NONE"
-                    )
+                src = _vector_ssa_type_for_mlir_value(operand_value)
+                if dst_type is not Int64 or src.valid_lanes != 64 or src.element_type not in ("i32", "f32"):
+                    _op_error("cast", "double-VL widening requires full Int32 or Float32 to Int64")
+                has_saturation = src.element_type == "f32"
+                has_rounding = has_saturation
                 result = wide_type
             else:
-                if operand_value.type != wide_type or dst_type is not Float32:
-                    _op_error("cast", "double-VL narrowing requires Int64 source and Float32 destination")
-                if params.round_mode in (RoundMode.CAST_ODD, RoundMode.CAST_HYBRID):
-                    _op_error("cast", "unsupported double-VL Int64 to Float32 rounding mode")
-                result = _full_vector_ssa_descriptor("f32").to_mlir_type(context)
+                if operand_value.type != wide_type or dst_type not in (Int32, Float32):
+                    _op_error("cast", "double-VL narrowing requires Int64 to Int32 or Float32")
+                has_saturation = dst_type is Int32
+                has_rounding = dst_type is Float32
+                result = _full_vector_ssa_descriptor(dst_type.dtype).to_mlir_type(context)
+            if has_saturation and params.sat_mode not in (SatMode.SAT, SatMode.NOSAT):
+                _op_error("cast", "double-VL cast on this type pair requires SatMode.SAT or SatMode.NOSAT")
+            if not has_saturation and params.sat_mode is not SatMode.UNKNOWN:
+                _op_error("cast", "double-VL cast on this type pair requires SatMode.UNKNOWN")
+            if not has_rounding and params.round_mode is not RoundMode.CAST_NONE:
+                _op_error("cast", "double-VL cast on this type pair requires CAST_NONE")
+            if params.round_mode in (RoundMode.CAST_ODD, RoundMode.CAST_HYBRID):
+                _op_error("cast", "unsupported double-VL cast rounding mode")
             with context:
                 trait = mlir_ir.DenseI32ArrayAttr.get(params.codes())
             mask_value = _vector_x2_mask_value("cast", mask, wide_type) if mask is not None else None
@@ -10434,11 +10439,15 @@ def full(
             source = _numeric_ir_value_for_element_type(
                 "full", resolved, element_type, normalize_unsigned=True, loc=loc
             )
+        elif isinstance(resolved, Numeric):
+            element_type = _full_vector_ssa_descriptor(dtype_token).element_mlir_type(context)
+            source = _numeric_ir_value_for_element_type(
+                "full", resolved, element_type, normalize_unsigned=True, loc=loc
+            )
         else:
-            scalar = resolved.value if isinstance(resolved, Numeric) else resolved
-            if not isinstance(scalar, int):
+            if not isinstance(resolved, int) or isinstance(resolved, bool):
                 _op_error("full", "double-VL broadcast requires an integer literal or a matching integer value")
-            source = _full_scalar_literal("full", dtype_token, scalar, context, loc=loc)
+            source = _full_scalar_literal("full", dtype_token, resolved, context, loc=loc)
         if mask_value is not None:
             _require_vector_x2_mask_width("full", mask_value)
         return VectorSSA(_tla_ops_gen.full(result_type, source, mask=mask_value, loc=loc))
@@ -11109,9 +11118,11 @@ def _emit_vector_binary_or_scalar(
     commutative: bool = False,
     vector_x2_emitter: Any | None = None,
     double_vl_scalar: bool = False,
+    lhs_category: str | None = None,
+    rhs_category: str | None = None,
 ) -> VectorSSA:
-    lhs_category = _category(lhs)
-    rhs_category = _category(rhs)
+    lhs_category = _category(lhs) if lhs_category is None else lhs_category
+    rhs_category = _category(rhs) if rhs_category is None else rhs_category
     if vector_x2_emitter is not None and "vector_ssa_x2" in (lhs_category, rhs_category):
         if double_vl_scalar and (lhs_category == "vector_ssa_x2" or commutative):
             vector, scalar_operand = (lhs, rhs) if lhs_category == "vector_ssa_x2" else (rhs, lhs)
@@ -11173,6 +11184,49 @@ def _materialize_full_shift_mask(
     )
 
 
+def _vector_shift_scalar_value(op_name: str, shift: Any, loc: mlir_ir.Location | None) -> mlir_ir.Value:
+    shift_num = _as_vector_scalar_numeric(shift)
+    if not isinstance(shift_num, _Integer) or isinstance(shift_num, Bool):
+        _op_error(
+            op_name,
+            f"invalid argument 'shift' (position 1): expected integer scalar "
+            f"or signed VectorSSA, got {_type_name(shift)}",
+        )
+    resolved_shift = _resolve_bound_value(shift_num)
+    literal = resolved_shift.value if isinstance(resolved_shift, Numeric) else resolved_shift
+    if isinstance(literal, int) and literal < 0:
+        _op_error(op_name, "shift amount must be non-negative")
+    return _numeric_ir_value_for_element_type(op_name, shift_num, Int16.mlir_type(), loc=loc)
+
+
+def _emit_vector_x2_shift(
+    op_name: str, source: VectorSSA, shift: Any, *, mask: MaskSSA | None, loc: mlir_ir.Location | None
+) -> VectorSSA:
+    _require_frontend_state(op_name)
+    _runtime._require_kernel_simd_region(op_name)
+    source_value = _as_value(source)
+    _require_integer_vector_x2(op_name, source_value.type)
+    dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(source_value.type))
+    if mask is None:
+        mask = create_mask(pattern="ALL", dtype=Numeric.from_dtype_token(dtype), length=arch.VLx2, loc=loc)
+    mask_value = _vector_x2_mask_value(op_name, mask, source_value.type)
+    category = _category(shift)
+    if category == "vector_ssa_x2":
+        expected = TlaVectorSSAx2TypeDescriptor("i64").to_mlir_type(source_value.type.context)
+        if _as_value(shift).type != expected:
+            _op_error(op_name, "double-VL shift amounts must have dtype Int64")
+        shift = pack(shift, part=RegPart.LOW, loc=loc).bitcast(Int32, loc=loc)
+    if category in ("vector_ssa", "vector_ssa_x2"):
+        shift_value = _as_value(shift)
+        if shift_value.type != _full_vector_ssa_descriptor("i32").to_mlir_type(source_value.type.context):
+            _op_error(op_name, "double-VL shifts require a full 64-lane Int32 shift vector")
+        emitter = getattr(_tla_ops_gen, op_name)
+    else:
+        shift_value = _vector_shift_scalar_value(op_name, shift, loc)
+        emitter = getattr(_tla_ops_gen, f"{op_name}s")
+    return VectorSSA(emitter(source_value.type, source_value, shift_value, mask_value, loc=loc))
+
+
 def _emit_vector_shift(
     op_name: str,
     source: VectorSSA,
@@ -11182,6 +11236,8 @@ def _emit_vector_shift(
     loc: mlir_ir.Location | None = None,
 ) -> VectorSSA:
     """Emit a masked register shift, dispatching vector and scalar amounts."""
+    if _category(source) == "vector_ssa_x2":
+        return _emit_vector_x2_shift(op_name, source, shift, mask=mask, loc=loc)
     _require_category(op_name, "source", source, "vector_ssa", 0)
     _require_frontend_state(op_name)
     _runtime._require_enclosing_region(op_name, "vec.func")
@@ -11223,18 +11279,7 @@ def _emit_vector_shift(
             )
         emitter = getattr(_tla_ops_gen, op_name)
     else:
-        shift_num = _as_vector_scalar_numeric(shift)
-        if not isinstance(shift_num, _Integer) or isinstance(shift_num, Bool):
-            _op_error(
-                op_name,
-                f"invalid argument 'shift' (position 1): expected integer scalar "
-                f"or signed VectorSSA, got {_type_name(shift)}",
-            )
-        resolved_shift = _resolve_bound_value(shift_num)
-        literal = resolved_shift.value if isinstance(resolved_shift, Numeric) else resolved_shift
-        if isinstance(literal, int) and literal < 0:
-            _op_error(op_name, "shift amount must be non-negative")
-        shift_value = _numeric_ir_value_for_element_type(op_name, shift_num, Int16.mlir_type(), loc=loc)
+        shift_value = _vector_shift_scalar_value(op_name, shift, loc)
         emitter = getattr(_tla_ops_gen, f"{op_name}s")
 
     result = emitter(
@@ -11258,6 +11303,26 @@ _ABS_ELEMENT_TYPES = _FLOAT_UNARY_ELEMENT_TYPES | _INTEGER_ABS_ELEMENT_TYPES
 _BITWISE_UNARY_TYPES = _ABS_ELEMENT_TYPES | _FP4_PAIR_DTYPES | {"u8", "u16", "u32", "u64"}
 
 
+def _emit_signed_x2_unary(
+    op_name: str, operand: VectorSSA, *, mask: MaskSSA | None, loc: mlir_ir.Location | None
+) -> VectorSSA:
+    _require_frontend_state(op_name)
+    _runtime._require_kernel_simd_region(op_name)
+    vector_type = _as_value(operand).type
+    if _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(vector_type)) != "i64":
+        _op_error(op_name, "double-VL operation requires Int64")
+    if mask is not None:
+        _vector_x2_mask_value(op_name, mask, vector_type, position=1)
+    zero = full(0, dtype=Int64, length=arch.VLx2, loc=loc)
+    if op_name == "relu":
+        return where(cmp(operand, 0, "gt", mask=mask, loc=loc), operand, zero, loc=loc)
+    negative = sub(zero, operand, mask=mask, loc=loc)
+    if op_name == "neg":
+        return negative
+    magnitude = where(cmp(operand, 0, "lt", mask=mask, loc=loc), negative, operand, loc=loc)
+    return where(mask, magnitude, zero, loc=loc) if mask is not None else magnitude
+
+
 def _emit_vector_unary(
     op_name: str,
     emitter: Any,
@@ -11267,6 +11332,8 @@ def _emit_vector_unary(
     extra_attrs: dict[str, Any] | None = None,
     loc: mlir_ir.Location | None = None,
 ) -> VectorSSA:
+    if op_name in {"abs", "neg", "relu"} and _category(operand) == "vector_ssa_x2":
+        return _emit_signed_x2_unary(op_name, operand, mask=mask, loc=loc)
     _require_category(op_name, "operand", operand, "vector_ssa", 0)
     if mask is not None:
         _require_category(op_name, "mask", mask, "mask_ssa", 1)
@@ -12256,7 +12323,8 @@ Description:
     - Must be called inside a `@tla.kernel`-decorated kernel function.
     - Must be called inside `tla.vec.func()`.
     - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
-    - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+    - A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
+      supports an optional 64-lane execution mask.
     - The vector form zeros masked-off lanes.
     - Inside a `tla.vec.func(mode="simt")` region a scalar operand emits the
       per-thread `tla.simt_abs`; outside one `tla.abs` on a scalar is
@@ -12803,13 +12871,14 @@ Description:
 
     Parameters:
     - `operand` (`VectorSSA`): Source vector register. Required.
-    - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
+    - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. Optional, default `None`.
 
     Constraints:
     - Must be called inside a `@tla.kernel`-decorated kernel function.
     - Must be called inside `tla.vec.func()`.
     - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
-    - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+    - A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
+      supports an optional 64-lane execution mask.
 
     Example:
     ```python
@@ -13512,9 +13581,9 @@ def shift_left(
 
         Parameters:
         - `source` (`VectorSSA`): Source vector to shift. Required.
-        - `shift` (`VectorSSA | Numeric | int`): Shift amount per lane. A signed
-          `VectorSSA` with the same element width as `source`, or an integer
-          scalar convertible to i16. Required.
+        - `shift` (`VectorSSA | Numeric | int`): Required. A signed vector of
+          shift amounts or an integer scalar convertible to `Int16`. For a
+          single-VL source, use a shift vector of the same element width.
         - `mask` (`MaskSSA | None`): Execution mask. Optional, default `None`
           (all lanes enabled); masked-out lanes are zeroed.
 
@@ -13522,7 +13591,10 @@ def shift_left(
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
         - Source elements may be signed or unsigned 8/16/32/64-bit integers.
-          Each 64-bit vector operand must fill one 256-byte register (32 lanes).
+          Single-VL 64-bit operands must fill one register (32 lanes).
+        - Double-VL `Int64` and `UInt64` accept a full single-VL `Int32` shift vector,
+          a double-VL `Int64` shift vector (low 32 bits per lane), or an `Int16` scalar.
+          An explicit execution mask must have 64 lanes.
         - Shift amounts must be non-negative.
 
         Example:
@@ -13551,9 +13623,9 @@ def shift_right(
 
         Parameters:
         - `source` (`VectorSSA`): Source vector to shift. Required.
-        - `shift` (`VectorSSA | Numeric | int`): Shift amount per lane. A signed
-          `VectorSSA` with the same element width as `source`, or an integer
-          scalar convertible to i16. Required.
+        - `shift` (`VectorSSA | Numeric | int`): Required. A signed vector of
+          shift amounts or an integer scalar convertible to `Int16`. For a
+          single-VL source, use a shift vector of the same element width.
         - `mask` (`MaskSSA | None`): Execution mask. Optional, default `None`
           (all lanes enabled); masked-out lanes are zeroed.
 
@@ -13561,7 +13633,10 @@ def shift_right(
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
         - Source elements may be signed or unsigned 8/16/32/64-bit integers.
-          Each 64-bit vector operand must fill one 256-byte register (32 lanes).
+          Single-VL 64-bit operands must fill one register (32 lanes).
+        - Double-VL `Int64` and `UInt64` accept a full single-VL `Int32` shift vector,
+          a double-VL `Int64` shift vector (low 32 bits per lane), or an `Int16` scalar.
+          An explicit execution mask must have 64 lanes.
         - Shift amounts must be non-negative.
 
         Example:
@@ -13594,7 +13669,8 @@ def bitwise_not(
         - Vector operands accept signed or unsigned 8/16/32/64-bit integers,
           `f16/f32`, and packed FP4 pairs.
         - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
         Example:
         ```python
@@ -13903,8 +13979,8 @@ def arch_axpy(
 
         Constraints:
         - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
-        - Supports matching FP16, FP32, Int64, and UInt64 inputs, with 128, 64,
-          32, and 32 mask lanes, respectively.
+        - Single-VL FP16, FP32, Int64, and UInt64 inputs use 128, 64, 32, and 32 mask
+          lanes respectively. Double-VL Int64 and UInt64 inputs use 64 mask lanes.
 
         Example:
         ```python
@@ -13914,6 +13990,21 @@ def arch_axpy(
     """
     op_name = "arch.axpy"
     _runtime._require_kernel_simd_region(op_name)
+    if "vector_ssa_x2" in (_category(x), _category(y)):
+        _require_category(op_name, "x", x, "vector_ssa_x2", 0)
+        _require_category(op_name, "y", y, "vector_ssa_x2", 1)
+        vector_type = _as_value(x).type
+        _require_integer_vector_x2(op_name, vector_type)
+        if vector_type != _as_value(y).type:
+            _op_error(op_name, "double-VL inputs must have identical types")
+        dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(vector_type))
+        resolved = _resolve_bound_value(alpha)
+        numeric = _as_vector_scalar_numeric(resolved)
+        if numeric is None or isinstance(resolved, bool) or (not isinstance(resolved, int) and numeric.dtype != dtype):
+            _op_error(op_name, f"scalar must match the input element type {dtype}")
+        if mask is not None:
+            _vector_x2_mask_value(op_name, mask, vector_type, position=3)
+        return add(mul(x, alpha, mask=mask, loc=loc), y, mask=mask, loc=loc)
     _require_category(op_name, "x", x, "vector_ssa", 0)
     _require_category(op_name, "y", y, "vector_ssa", 1)
     x_value, y_value = _as_value(x), _as_value(y)
@@ -13966,8 +14057,8 @@ def arch_sub_abs(
 
         Constraints:
         - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
-        - Supports matching FP16, FP32, and Int64 inputs, with 128, 64, and 32
-          mask lanes, respectively.
+        - Single-VL FP16, FP32, and Int64 inputs use 128, 64, and 32 mask lanes
+          respectively. Double-VL Int64 inputs use 64 mask lanes.
 
         Example:
         ```python
@@ -13977,6 +14068,20 @@ def arch_sub_abs(
     """
     op_name = "arch.sub_abs"
     _runtime._require_kernel_simd_region(op_name)
+    if "vector_ssa_x2" in (_category(lhs), _category(rhs)):
+        _require_category(op_name, "lhs", lhs, "vector_ssa_x2", 0)
+        _require_category(op_name, "rhs", rhs, "vector_ssa_x2", 1)
+        vector_type = _as_value(lhs).type
+        if vector_type != _as_value(rhs).type or vector_type != TlaVectorSSAx2TypeDescriptor("i64").to_mlir_type(
+            vector_type.context
+        ):
+            _op_error(op_name, "double-VL inputs must both have Int64 elements")
+        if mask is not None:
+            _vector_x2_mask_value(op_name, mask, vector_type)
+        diff = sub(lhs, rhs, mask=mask, loc=loc)
+        zero = full(0, dtype=Int64, length=arch.VLx2, loc=loc)
+        negative = cmp(diff, 0, "lt", mask=mask, loc=loc)
+        return where(negative, sub(zero, diff, mask=mask, loc=loc), diff, loc=loc)
     _require_category(op_name, "lhs", lhs, "vector_ssa", 0)
     _require_category(op_name, "rhs", rhs, "vector_ssa", 1)
     lhs_value, rhs_value = _as_value(lhs), _as_value(rhs)
@@ -14169,8 +14274,9 @@ def relu(
         Constraints:
         - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
         - Use a 128-lane mask for FP16, a 64-lane mask for FP32 or Int32,
-          or a 32-lane mask for Int64. Int64 requires a full 32-lane
-          source register. Use a mask to limit execution on partial inputs.
+          or a 32-lane mask for single-VL Int64. Single-VL Int64 requires a full 32-lane
+          source register. Double-VL Int64 uses a 64-lane mask. Use a mask
+          to limit execution on partial inputs.
 
         Example:
         ```python
@@ -14280,6 +14386,42 @@ def leaky_relu(
     return _emit_vector_scalar_binary("leaky_relu", _tla_ops_gen.leaky_relu, src, slope_num, mask=mask, loc=loc)
 
 
+def _emit_x2_extremum(
+    op_name: str,
+    lhs: Any,
+    rhs: Any,
+    *,
+    lhs_category: str,
+    rhs_category: str,
+    mask: MaskSSA | None,
+    loc: mlir_ir.Location | None,
+) -> VectorSSA:
+    _require_frontend_state(op_name)
+    _runtime._require_kernel_simd_region(op_name)
+    if lhs_category != "vector_ssa_x2":
+        lhs, rhs = rhs, lhs
+        lhs_category, rhs_category = rhs_category, lhs_category
+    vector_type = _as_value(lhs).type
+    _require_integer_vector_x2(op_name, vector_type)
+    dtype_token = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(vector_type))
+    dtype = Int64 if dtype_token == "i64" else UInt64
+    if rhs_category == "vector_ssa_x2":
+        if _as_value(rhs).type != vector_type:
+            _op_error(op_name, "double-VL operands must have identical types")
+    else:
+        scalar = _as_vector_scalar_numeric(rhs)
+        if scalar is None or (scalar.dtype != dtype_token and not isinstance(_resolve_bound_value(rhs), int)):
+            _op_error(op_name, "double-VL operation requires a scalar matching the vector element type")
+        rhs = full(_resolve_bound_value(rhs), dtype=dtype, length=arch.VLx2, loc=loc)
+    if mask is not None:
+        _vector_x2_mask_value(op_name, mask, vector_type)
+    take_lhs = cmp(lhs, rhs, "gt" if op_name == "max" else "lt", mask=mask, loc=loc)
+    result = where(take_lhs, lhs, rhs, loc=loc)
+    if mask is None:
+        return result
+    return where(mask, result, full(0, dtype=dtype, length=arch.VLx2, loc=loc), loc=loc)
+
+
 @dsl_user_op
 def _vector_max(
     lhs: VectorSSA | Numeric | bool | int | float,
@@ -14296,7 +14438,7 @@ def _vector_max(
         Parameters:
         - `lhs` (`VectorSSA | Numeric | bool | int | float`): Left-hand operand. Required.
         - `rhs` (`VectorSSA | Numeric | bool | int | float`): Right-hand operand. Required.
-        - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. SIMD only. Optional, default `None`.
+        - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. SIMD only. Optional, default `None`.
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
@@ -14305,8 +14447,11 @@ def _vector_max(
           (vector–vector or vector–scalar); two bare scalars are rejected.
           Accepts `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
           In vector–scalar, a typed scalar must match the vector element type;
-          Python literals are materialized in the vector element type.
-          A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+          Python literals are materialized in the vector element type. Double-VL
+          integer vectors accept a matching integer scalar or an in-range Python
+          integer literal. Floating-point literals are not accepted for this path.
+          A single-VL 64-bit vector has at most 32 valid lanes. Double-VL `Int64` and
+          `UInt64` accept a matching register pair or scalar and use a 64-lane mask.
         - SIMT (`mode="simt"`): two scalar operands emit `tla.simt_max`
           (same typed signed integers or floats; unsigned / `Bool` rejected).
         - For runtime scalar bounds in the kernel body, use Python `max` /
@@ -14319,6 +14464,18 @@ def _vector_max(
             z = tla.max(x_reg, y_reg)
         ```
     """
+    lhs_category = _category(lhs)
+    rhs_category = _category(rhs)
+    if "vector_ssa_x2" in (lhs_category, rhs_category):
+        return _emit_x2_extremum(
+            "max",
+            lhs,
+            rhs,
+            lhs_category=lhs_category,
+            rhs_category=rhs_category,
+            mask=mask,
+            loc=loc,
+        )
     return _emit_vector_binary_or_scalar(
         "max",
         _tla_ops_gen.max,
@@ -14328,6 +14485,8 @@ def _vector_max(
         mask=mask,
         loc=loc,
         commutative=True,
+        lhs_category=lhs_category,
+        rhs_category=rhs_category,
     )
 
 
@@ -14347,7 +14506,7 @@ def _vector_min(
         Parameters:
         - `lhs` (`VectorSSA | Numeric | bool | int | float`): Left-hand operand. Required.
         - `rhs` (`VectorSSA | Numeric | bool | int | float`): Right-hand operand. Required.
-        - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. SIMD only. Optional, default `None`.
+        - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. SIMD only. Optional, default `None`.
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
@@ -14356,8 +14515,11 @@ def _vector_min(
           (vector–vector or vector–scalar); two bare scalars are rejected.
           Accepts `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
           In vector–scalar, a typed scalar must match the vector element type;
-          Python literals are materialized in the vector element type.
-          A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+          Python literals are materialized in the vector element type. Double-VL
+          integer vectors accept a matching integer scalar or an in-range Python
+          integer literal. Floating-point literals are not accepted for this path.
+          A single-VL 64-bit vector has at most 32 valid lanes. Double-VL `Int64` and
+          `UInt64` accept a matching register pair or scalar and use a 64-lane mask.
         - SIMT (`mode="simt"`): two scalar operands emit `tla.simt_min`
           (same typed signed integers or floats; unsigned / `Bool` rejected).
         - For runtime scalar bounds in the kernel body, use Python `min` /
@@ -14370,6 +14532,18 @@ def _vector_min(
             z = tla.min(x_reg, y_reg)
         ```
     """
+    lhs_category = _category(lhs)
+    rhs_category = _category(rhs)
+    if "vector_ssa_x2" in (lhs_category, rhs_category):
+        return _emit_x2_extremum(
+            "min",
+            lhs,
+            rhs,
+            lhs_category=lhs_category,
+            rhs_category=rhs_category,
+            mask=mask,
+            loc=loc,
+        )
     return _emit_vector_binary_or_scalar(
         "min",
         _tla_ops_gen.min,
@@ -14379,6 +14553,8 @@ def _vector_min(
         mask=mask,
         loc=loc,
         commutative=True,
+        lhs_category=lhs_category,
+        rhs_category=rhs_category,
     )
 
 
@@ -14467,8 +14643,8 @@ def _emit_vector_reduce(
     operand_value = _as_value(operand)
     if _category(operand) == "vector_ssa_x2":
         _runtime._require_kernel_simd_region(op_name)
-        if mode is not ReduceMode.INTER_BLOCK or kind not in (ReductionOp.ADD, ReductionOp.MAX):
-            _op_error(op_name, "double-VL reduction supports ADD and MAX in INTER_BLOCK mode")
+        if mode is not ReduceMode.INTER_BLOCK:
+            _op_error(op_name, "double-VL reduction requires INTER_BLOCK mode")
         _require_integer_vector_x2(op_name, operand_value.type)
         mask_value = _vector_x2_mask_value(op_name, mask, operand_value.type)
         return VectorSSA(_tla_ops_gen.reduce(operand_value.type, operand_value, kind.value, mask=mask_value, loc=loc))
@@ -15007,6 +15183,13 @@ def _emit_bitwise_unary(
     loc: mlir_ir.Location | None = None,
 ) -> MaskSSA | VectorSSA:
     operand_category = _category(operand)
+    if operand_category == "vector_ssa_x2":
+        _require_frontend_state(op_name)
+        _runtime._require_kernel_simd_region(op_name)
+        value = _as_value(operand)
+        _require_integer_vector_x2(op_name, value.type)
+        predicate = _vector_x2_mask_value(op_name, mask, value.type, position=1) if mask is not None else None
+        return VectorSSA(emitter(value.type, value, mask=predicate, loc=loc))
     expected = ("mask_ssa", "vector_ssa")
     if operand_category not in expected:
         _require_categories(op_name, "operand", operand, expected, 0)
@@ -15058,6 +15241,17 @@ def _emit_bitwise_binary(
 ) -> MaskSSA | VectorSSA:
     src0_category = _category(src0_reg)
     src1_category = _category(src1_reg)
+    if "vector_ssa_x2" in (src0_category, src1_category):
+        _require_frontend_state(op_name)
+        _runtime._require_kernel_simd_region(op_name)
+        _require_category(op_name, "src0_reg", src0_reg, "vector_ssa_x2", 0)
+        _require_category(op_name, "src1_reg", src1_reg, "vector_ssa_x2", 1)
+        lhs, rhs = _as_value(src0_reg), _as_value(src1_reg)
+        _require_integer_vector_x2(op_name, lhs.type)
+        if lhs.type != rhs.type:
+            _op_error(op_name, "double-VL operands must have identical types")
+        predicate = _vector_x2_mask_value(op_name, mask, lhs.type) if mask is not None else None
+        return VectorSSA(emitter(lhs.type, lhs, rhs, mask=predicate, loc=loc))
     expected = ("mask_ssa", "vector_ssa")
     if src0_category not in expected:
         _require_categories(op_name, "src0_reg", src0_reg, expected, 0)
@@ -15261,7 +15455,8 @@ def bitwise_and(
         - Vector operands accept `Bool`, signed or unsigned 8/16/32/64-bit integers,
           `f16/bf16/f32`, and packed FP4 pairs.
         - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
         Example:
         ```python
@@ -15303,7 +15498,8 @@ def bitwise_or(
         - Vector operands accept `Bool`, signed or unsigned 8/16/32/64-bit integers,
           `f16/bf16/f32`, and packed FP4 pairs.
         - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
         Example:
         ```python
@@ -15345,7 +15541,8 @@ def bitwise_xor(
         - Vector operands accept `Bool`, signed or unsigned 8/16/32/64-bit integers,
           `f16/bf16/f32`, and packed FP4 pairs.
         - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
         Example:
         ```python
@@ -15487,6 +15684,8 @@ def gather(
           source tile. The result always has 64 lanes of the source dtype,
           and the source tile may contain more than 64 elements. An explicit
           execution mask must have 64 lanes.
+        - A single-VL `Int64` or `UInt64` result from UB accepts a double-VL `UInt64` index pair.
+          It uses the low 32 bits of the first 32 index lanes and a 32-lane mask when supplied.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
         - Tensor source must reside in UB.
@@ -15553,8 +15752,16 @@ def gather(
         _require_categories("gather", "x", x, ("tensor", "vector_ssa"), 0)
         _require_frontend_state("gather")
         _runtime._require_enclosing_region("gather", "vec.func")
-    _require_category("gather", "y", y, "vector_ssa", 1)
     x_value = _as_value(x)
+    if not block and _category(x) == "tensor" and _category(y) == "vector_ssa_x2":
+        source = _tla_tensor_descriptor_from_type_or_value(x_value)
+        wide_indices = TlaVectorSSAx2TypeDescriptor("u64").to_mlir_type(x_value.type.context)
+        if source.addrspace.lower() != "ub" or source.element_type not in ("i64", "u64"):
+            _op_error("gather", "double-VL indices require a 64-bit integer UB source")
+        if _as_value(y).type != wide_indices:
+            _op_error("gather", "double-VL indices must have dtype UInt64")
+        y = pack(y, part=RegPart.LOW, loc=loc).bitcast(Int32, loc=loc)
+    _require_category("gather", "y", y, "vector_ssa", 1)
     y_value = _as_value(y)
     y_desc = _vector_ssa_type_for_mlir_value(y_value)
     if y_desc is None:

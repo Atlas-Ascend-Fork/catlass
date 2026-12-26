@@ -35,7 +35,7 @@ Do not regenerate this file from a glossary.
 - `ReduceMode.INTER_BLOCK`（默认）对所有 lane 归约。单 VL 输入支持
   `ADD`、`MAX` 和 `MIN`，返回单 lane 片段。可用
   `tla.full(fragment, dtype=...)` 广播到一个 VL。双 VL 输入支持
-  `ADD` 和 `MAX`，返回同类型的双 VL 向量，归约结果位于 lane 0。
+  `ADD`、`MAX` 和 `MIN`，返回同类型的双 VL 向量，归约结果位于 lane 0。
   将输入的元素类型传给
   `tla.full(result, dtype=..., length=tla.arch.VLx2)`，可将 lane 0
   广播到两个 VL。
@@ -136,6 +136,9 @@ tla.gather(x: Tensor | VectorSSA, y: VectorSSA, *, mode: GatherMode = GatherMode
 - `mode`（`GatherMode`）：收集粒度。可选，默认 `GatherMode.ELEMENT`。
 - `mask`（`MaskSSA | None`）：仅适用于 UB 读取。可选，默认 `None` 启用所有元素或数据块。按块时，`mask<64>` 的前 8 个谓词各控制一个数据块。单 VL 按元素读取时，掩码按结果元素类型的**物理**掩码 lane 数校验（例如 `f32` 对应 64 个 lane），与 `origin_shape` 的乘积无关。当 `origin_shape=(16,)` 时，可用 `tla.create_mask(pattern=tla.mask.VL16, dtype=tla.Float32)` 启用这 64 个物理 lane 中的前 16 个。
 - `length`（`None | tla.arch.VLx2`）：可选，默认 `None`。在 `GatherMode.ELEMENT` 下使用 `tla.arch.VLx2` 进行双 VL 收集。
+
+从 UB 搬入单 VL `Int64` 或 `UInt64` 时，支持双 VL `UInt64` 索引对。
+前 32 个索引 lane 参与，每个目标 lane 使用对应索引的低 32 位。显式掩码须包含 32 个 lane。
 
 约束说明：
 

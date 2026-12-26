@@ -22,6 +22,7 @@
 
 #include "mlir/Bindings/Python/PybindAdaptors.h"
 #include "mlir/CAPI/IR.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
@@ -823,9 +824,15 @@ py::dict collectPrintTensorMetadata(ModuleOp module)
             auto ptr = op.getValue().getType().getPtr();
             py::dict tensor;
             tensor["shape"] = std::vector<int64_t>(op.getShape().begin(), op.getShape().end());
-            APInt length;
-            bool constant = matchPattern(op.getLength(), m_ConstantInt(&length));
-            tensor["count"] = constant ? py::cast(length.getSExtValue()) : py::none();
+            bool constant = false;
+            if (auto lengthOp = op.getLength().getDefiningOp<arith::ConstantOp>()) {
+                if (auto lengthAttr = dyn_cast<IntegerAttr>(lengthOp.getValue())) {
+                    tensor["count"] = py::cast(lengthAttr.getInt());
+                    constant = true;
+                }
+            }
+            if (!constant)
+                tensor["count"] = py::none();
             tensor["dtype"] = printType(ptr.getPointee());
             tensor["position"] = stringifyAddressSpace(ptr.getAddrspace()).str();
             tensor["call"] = py::len(tensors);

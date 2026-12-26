@@ -71,7 +71,7 @@ module {
 // AVE: IR Dump After TlaVectorRegionSimd
 // AVE: ave.hir.vload <NORM>
 // AVE-SAME: into vector<64xi64>
-// AVE: ave.hir.vadd {{.*}} : vector<64xi64>
+// AVE: call @_mlir_ciface_vadd_int64_t
 // AVE: ave.hir.masked_store <NORM_B64>
 
 // VL2-LABEL: func.func @vl2_load_add_store

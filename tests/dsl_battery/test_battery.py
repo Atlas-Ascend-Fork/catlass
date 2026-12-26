@@ -2121,6 +2121,12 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         ],
     )
 
+    yield ("simd-b64-extrema", [["end_to_end/test_simd_b64_extrema.py", *dev]])
+    yield ("simd-b64-transfer", [["end_to_end/test_simd_b64_transfer.py", *dev]])
+    yield ("simd-b64-logical", [["end_to_end/test_simd_b64_logical.py", *dev]])
+    yield ("simd-b64-compound", [["end_to_end/test_simd_b64_compound.py", *dev]])
+    yield ("simd-b64-cast", [["end_to_end/test_simd_b64_cast.py", *dev]])
+    yield ("simd-b64-reduce-min", [["end_to_end/test_simd_b64_reduce_min.py", *dev]])
     yield ("simt-fma", [["end_to_end/simt_fma.py", *dev]])
     yield ("simt-rem", [["end_to_end/simt_rem.py", *dev]])
 

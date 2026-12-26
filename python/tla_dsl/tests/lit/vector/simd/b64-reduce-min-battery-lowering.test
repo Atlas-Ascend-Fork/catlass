@@ -1,0 +1,22 @@
+// RUN: split-file %s %t
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_reduce_min.py Int64 | %tla_compile - -o - | %filecheck %s -DSUFFIX=int64_t
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_reduce_min.py UInt64 | %tla_compile - -o - | %filecheck %s -DSUFFIX=uint64_t
+
+// CHECK: call @_mlir_ciface_vcmin_[[SUFFIX]]([[MINIMUM:%[0-9]+]], {{.*}}) : (!llvm.ptr, !llvm.ptr, vector<256xi1>) -> ()
+// CHECK: call @_mlir_ciface_vdup_int64_t({{.*}}, [[MINIMUM]], {{.*}}) : (!llvm.ptr, !llvm.ptr, vector<256xi1>, i32) -> ()
+
+//--- emit.py
+import runpy
+import sys
+
+from catlass import tla
+
+module = runpy.run_path(sys.argv[1])
+
+
+def gm(dtype, size=64):
+    return tla.make_fake_tensor(dtype, (size,), (1,), layout_tag=tla.arch.RowMajor)
+
+
+dtype = getattr(tla, sys.argv[2])
+print(module["reduce_min"].dump_mlir(type_args=(gm(dtype), gm(dtype), tla.Int32(43))))

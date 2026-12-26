@@ -650,7 +650,8 @@ Constraints:
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
+  supports an optional 64-lane execution mask.
 - The vector form zeros masked-off lanes.
 - Inside a `tla.vec.func(mode="simt")` region a scalar operand emits the
   per-thread `tla.simt_abs`; outside one `tla.abs` on a scalar is
@@ -1117,14 +1118,15 @@ tla.neg(operand: VectorSSA, *, mask: MaskSSA | None = None) -> VectorSSA
 Parameters:
 
 - `operand` (`VectorSSA`): Source vector register. Required.
-- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. Optional, default `None`.
 
 Constraints:
 
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
+  supports an optional 64-lane execution mask.
 
 Example:
 
@@ -1475,8 +1477,8 @@ Parameters:
 Constraints:
 
 - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
-- Supports matching FP16, FP32, Int64, and UInt64 inputs, with 128, 64,
-  32, and 32 mask lanes, respectively.
+- Single-VL FP16, FP32, Int64, and UInt64 inputs use 128, 64, 32, and 32 mask
+  lanes respectively. Double-VL Int64 and UInt64 inputs use 64 mask lanes.
 
 Example:
 
@@ -1513,8 +1515,8 @@ Parameters:
 Constraints:
 
 - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
-- Supports matching FP16, FP32, and Int64 inputs, with 128, 64, and 32
-  mask lanes, respectively.
+- Single-VL FP16, FP32, and Int64 inputs use 128, 64, and 32 mask lanes
+  respectively. Double-VL Int64 inputs use 64 mask lanes.
 
 Example:
 
@@ -1642,8 +1644,9 @@ Constraints:
 
 - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
 - Use a 128-lane mask for FP16, a 64-lane mask for FP32 or Int32,
-  or a 32-lane mask for Int64. Int64 requires a full 32-lane
-  source register. Use a mask to limit execution on partial inputs.
+  or a 32-lane mask for single-VL Int64. Single-VL Int64 requires a full 32-lane
+  source register. Double-VL Int64 uses a 64-lane mask. Use a mask
+  to limit execution on partial inputs.
 
 Example:
 
@@ -1757,7 +1760,7 @@ Parameters:
 
 - `lhs` (`VectorSSA | Numeric | bool | int | float`): Left-hand operand. Required.
 - `rhs` (`VectorSSA | Numeric | bool | int | float`): Right-hand operand. Required.
-- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. SIMD only. Optional, default `None`.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. SIMD only. Optional, default `None`.
 
 Constraints:
 
@@ -1767,8 +1770,11 @@ Constraints:
   (vector–vector or vector–scalar); two bare scalars are rejected.
   Accepts `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
   In vector–scalar, a typed scalar must match the vector element type;
-  Python literals are materialized in the vector element type.
-  A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+  Python literals are materialized in the vector element type. Double-VL
+  integer vectors accept a matching integer scalar or an in-range Python
+  integer literal. Floating-point literals are not accepted for this path.
+  A single-VL 64-bit vector has at most 32 valid lanes. Double-VL `Int64` and
+  `UInt64` accept a matching register pair or scalar and use a 64-lane mask.
 - SIMT (`mode="simt"`): two scalar operands emit `tla.simt_max`
   (same typed signed integers or floats; unsigned / `Bool` rejected).
 - For runtime scalar bounds in the kernel body, use Python `max` /
@@ -1802,7 +1808,7 @@ Parameters:
 
 - `lhs` (`VectorSSA | Numeric | bool | int | float`): Left-hand operand. Required.
 - `rhs` (`VectorSSA | Numeric | bool | int | float`): Right-hand operand. Required.
-- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. SIMD only. Optional, default `None`.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. SIMD only. Optional, default `None`.
 
 Constraints:
 
@@ -1812,8 +1818,11 @@ Constraints:
   (vector–vector or vector–scalar); two bare scalars are rejected.
   Accepts `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
   In vector–scalar, a typed scalar must match the vector element type;
-  Python literals are materialized in the vector element type.
-  A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+  Python literals are materialized in the vector element type. Double-VL
+  integer vectors accept a matching integer scalar or an in-range Python
+  integer literal. Floating-point literals are not accepted for this path.
+  A single-VL 64-bit vector has at most 32 valid lanes. Double-VL `Int64` and
+  `UInt64` accept a matching register pair or scalar and use a 64-lane mask.
 - SIMT (`mode="simt"`): two scalar operands emit `tla.simt_min`
   (same typed signed integers or floats; unsigned / `Bool` rejected).
 - For runtime scalar bounds in the kernel body, use Python `min` /

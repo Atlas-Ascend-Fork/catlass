@@ -1,0 +1,37 @@
+// RUN: split-file %s %t
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_extrema.py max Int64 | %tla_compile - -o - | %filecheck %s --check-prefixes=PAIR,EXTREMA -DCMP=vcmp_gt_int64_t
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_extrema.py min UInt64 | %tla_compile - -o - | %filecheck %s --check-prefixes=PAIR,EXTREMA -DCMP=vcmp_ult_uint64_t
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_extrema.py maxs UInt64 | %tla_compile - -o - | %filecheck %s --check-prefixes=PAIR,EXTREMA -DCMP=vcmp_ugt_uint64_t
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_extrema.py mins Int64 | %tla_compile - -o - | %filecheck %s --check-prefixes=PAIR,EXTREMA -DCMP=vcmp_lt_int64_t
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_extrema.py abs Int64 | %tla_compile - -o - | %filecheck %s --check-prefixes=PAIR,ABS
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_extrema.py neg Int64 | %tla_compile - -o - | %filecheck %s --check-prefixes=PAIR,NEG
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_extrema.py relu Int64 | %tla_compile - -o - | %filecheck %s --check-prefixes=PAIR,RELU
+
+// PAIR: call @vload_NORM_int64_t_rank1
+// EXTREMA: call @_mlir_ciface_[[CMP]]({{.*}}) : (!llvm.ptr, !llvm.ptr, vector<256xi1>) -> vector<256xi1>
+// EXTREMA-COUNT-2: call @_mlir_ciface_vsel_int64_t
+// ABS: call @_mlir_ciface_vsub_int64_t
+// ABS: call @_mlir_ciface_vcmps_lt_int64_t
+// ABS-COUNT-2: call @_mlir_ciface_vsel_int64_t
+// NEG: call @_mlir_ciface_vsub_int64_t
+// RELU: call @_mlir_ciface_vcmps_gt_int64_t
+// RELU: call @_mlir_ciface_vsel_int64_t
+// PAIR: call @masked_store_NORM_B64_int64_t_rank1
+
+//--- emit.py
+import runpy
+import sys
+
+from catlass import tla
+
+module = runpy.run_path(sys.argv[1])
+
+
+def gm(dtype, size=64):
+    return tla.make_fake_tensor(dtype, (size,), (1,), layout_tag=tla.arch.RowMajor)
+
+
+op, name = sys.argv[2:]
+dtype = getattr(tla, name)
+args = (gm(dtype), gm(dtype), gm(dtype), dtype(0), tla.Int32(43), op)
+print(module["extrema"].dump_mlir(type_args=args))

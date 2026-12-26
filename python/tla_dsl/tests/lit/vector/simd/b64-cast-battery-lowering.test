@@ -1,0 +1,26 @@
+// RUN: split-file %s %t
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_cast.py NOSAT CAST_FLOOR | %tla_compile - -o - | %filecheck %s -DSAT=2 -DROUND=1
+// RUN: %python %t/emit.py %S/../../../end_to_end/test_simd_b64_cast.py SAT CAST_NONE | %tla_compile - -o - | %filecheck %s -DSAT=1 -DROUND=4
+
+// CHECK-DAG: [[SATURATION:%[0-9]+]] = llvm.mlir.constant([[SAT]] : i32) : i32
+// CHECK-DAG: [[ROUNDING:%[0-9]+]] = llvm.mlir.constant([[ROUND]] : i32) : i32
+// CHECK-DAG: call @_mlir_ciface_cast_f32_to_i64_reg_x2({{.*}}, [[SATURATION]], [[ROUNDING]]) : (!llvm.ptr, vector<64xf32>, vector<256xi1>, i32, i32) -> ()
+// CHECK-DAG: call @_mlir_ciface_cast_i64_to_i32_reg_x2({{.*}}, [[SATURATION]]) : (!llvm.ptr, vector<256xi1>, i32) -> vector<64xi32>
+
+//--- emit.py
+import runpy
+import sys
+
+from catlass import tla
+
+module = runpy.run_path(sys.argv[1])
+
+
+def gm(dtype, size=64):
+    return tla.make_fake_tensor(dtype, (size,), (1,), layout_tag=tla.arch.RowMajor)
+
+
+sat = getattr(tla.params.SatMode, sys.argv[2])
+rounding = getattr(tla.params.RoundMode, sys.argv[3])
+args = (gm(tla.Float32), gm(tla.Int64), gm(tla.Int64), gm(tla.Int32), tla.Int32(43), sat, rounding)
+print(module["cast_pair"].dump_mlir(type_args=args))

@@ -44,8 +44,7 @@ tla.shift_left(source: VectorSSA, shift: Any, *, mask: MaskSSA | None = None) ->
 参数说明：
 
 - `source`（`VectorSSA`）：待移位的源 vector。必填。
-- `shift`（`VectorSSA | Numeric | int`）：每 lane 移位量。可为与 `source`
-  同元素位宽的有符号 `VectorSSA`，或可转为 i16 的整型标量。必填。
+- `shift`（`VectorSSA | Numeric | int`）：必填。有符号移位量向量，或可转换为 `Int16` 的整数标量。源是单 VL 时，移位量向量须与源的元素位宽一致。
 - `mask`（`MaskSSA | None`）：执行掩码。可选，默认 `None`（全 lane 有效）；
   被 mask 掉的 lane 写零。
 
@@ -53,7 +52,9 @@ tla.shift_left(source: VectorSSA, shift: Any, *, mask: MaskSSA | None = None) ->
 
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用。
-- 源元素可为有符号或无符号的 8/16/32/64 位整数。每个 64 位 vector 操作数须占满一个 256 字节寄存器（32 lanes）。
+- 源元素可为有符号或无符号的 8/16/32/64 位整数。单 VL 64 位操作数须占满一个寄存器（32 个 lane）。
+- 双 VL `Int64` 和 `UInt64` 源在显式传入掩码时须使用 64 lane 掩码。移位量可以是完整的单 VL
+  `Int32` 寄存器、双 VL `Int64` 寄存器对（每个 lane 的低 32 位按 `Int32` 解释），或 `Int16` 标量。
 - 移位量须为非负。
 
 调用示例：
@@ -84,8 +85,7 @@ tla.shift_right(source: VectorSSA, shift: Any, *, mask: MaskSSA | None = None) -
 参数说明：
 
 - `source`（`VectorSSA`）：待移位的源 vector。必填。
-- `shift`（`VectorSSA | Numeric | int`）：每 lane 移位量。可为与 `source`
-  同元素位宽的有符号 `VectorSSA`，或可转为 i16 的整型标量。必填。
+- `shift`（`VectorSSA | Numeric | int`）：必填。有符号移位量向量，或可转换为 `Int16` 的整数标量。源是单 VL 时，移位量向量须与源的元素位宽一致。
 - `mask`（`MaskSSA | None`）：执行掩码。可选，默认 `None`（全 lane 有效）；
   被 mask 掉的 lane 写零。
 
@@ -93,7 +93,9 @@ tla.shift_right(source: VectorSSA, shift: Any, *, mask: MaskSSA | None = None) -
 
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用。
-- 源元素可为有符号或无符号的 8/16/32/64 位整数。每个 64 位 vector 操作数须占满一个 256 字节寄存器（32 lanes）。
+- 源元素可为有符号或无符号的 8/16/32/64 位整数。单 VL 64 位操作数须占满一个寄存器（32 个 lane）。
+- 双 VL `Int64` 和 `UInt64` 源在显式传入掩码时须使用 64 lane 掩码。移位量可以是完整的单 VL
+  `Int32` 寄存器、双 VL `Int64` 寄存器对（每个 lane 的低 32 位按 `Int32` 解释），或 `Int16` 标量。
 - 移位量须为非负。
 
 调用示例：
@@ -130,7 +132,8 @@ tla.bitwise_not(operand: VectorSSA | MaskSSA, *, mask: MaskSSA | None = None) ->
 - 须在 `tla.vec.func()` 内调用。
 - vector 操作数支持 8、16、32、64 位有符号或无符号整数、`f16/f32` 和打包 FP4。
 - `f4e2m1x2` / `f4e1m2x2` 向量每个 lane 为一个字节、携带一对 FP4，`mask` 以数对为单位选择。
-- 64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
+- 单 VL 64 位向量最多有 32 个有效 lane。双 VL `Int64` 和 `UInt64` 操作数包含 64 个 lane，
+  显式传入的执行掩码须包含 64 个 lane。
 
 调用示例：
 
@@ -167,7 +170,8 @@ tla.bitwise_and(src0_reg: VectorSSA | MaskSSA, src1_reg: VectorSSA | MaskSSA, *,
 - 须在 `tla.vec.func()` 内调用。
 - vector 操作数支持 `Bool`、8、16、32、64 位有符号或无符号整数、`f16/bf16/f32` 和打包 FP4。
 - `f4e2m1x2` / `f4e1m2x2` 向量每个 lane 为一个字节、携带一对 FP4，`mask` 以数对为单位选择。
-- 64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
+- 单 VL 64 位向量最多有 32 个有效 lane。双 VL `Int64` 和 `UInt64` 操作数包含 64 个 lane，
+  显式传入的执行掩码须包含 64 个 lane。
 
 调用示例：
 
@@ -204,7 +208,8 @@ tla.bitwise_or(src0_reg: VectorSSA | MaskSSA, src1_reg: VectorSSA | MaskSSA, *, 
 - 须在 `tla.vec.func()` 内调用。
 - vector 操作数支持 `Bool`、8、16、32、64 位有符号或无符号整数、`f16/bf16/f32` 和打包 FP4。
 - `f4e2m1x2` / `f4e1m2x2` 向量每个 lane 为一个字节、携带一对 FP4，`mask` 以数对为单位选择。
-- 64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
+- 单 VL 64 位向量最多有 32 个有效 lane。双 VL `Int64` 和 `UInt64` 操作数包含 64 个 lane，
+  显式传入的执行掩码须包含 64 个 lane。
 
 调用示例：
 
@@ -241,7 +246,8 @@ tla.bitwise_xor(src0_reg: VectorSSA | MaskSSA, src1_reg: VectorSSA | MaskSSA, *,
 - 须在 `tla.vec.func()` 内调用。
 - vector 操作数支持 `Bool`、8、16、32、64 位有符号或无符号整数、`f16/bf16/f32` 和打包 FP4。
 - `f4e2m1x2` / `f4e1m2x2` 向量每个 lane 为一个字节、携带一对 FP4，`mask` 以数对为单位选择。
-- 64 位向量占用一个 256 字节寄存器，最多有 32 个有效通道。
+- 单 VL 64 位向量最多有 32 个有效 lane。双 VL `Int64` 和 `UInt64` 操作数包含 64 个 lane，
+  显式传入的执行掩码须包含 64 个 lane。
 
 调用示例：
 

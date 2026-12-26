@@ -1347,8 +1347,6 @@ class _Tensor(TensorABC):
             dtype = dest_desc.element_type
             if dtype in _COMPLEX_COMPONENT_TYPES and (packed or update):
                 _op_error("store", "complex double-VL store requires DIST_NORM in NORMAL mode")
-            if packed and update:
-                _op_error("store", "double-VL DIST_PACK_B64 requires POST_MODE_NORMAL")
             source = _as_value(value)
             expected = _vector_x2_tile_type("store", dest_desc)
             if source.type != expected:
@@ -1365,7 +1363,10 @@ class _Tensor(TensorABC):
                 stride = _aligned_update_stride_value(params, window, dual_element_type=dest_desc.element_type)
                 dest = _as_value(window)
                 ptr_type = _tla_type_bridge.tensor_ptr_type_get(dest.type)
-                next_ptr = _tla_ops_gen.store_update(ptr_type, dest, source, stride, mask=mask_value, loc=loc)
+                dist = mlir_ir.Attribute.parse(f"#tla.store_dist<{params.store_dist}>") if packed else None
+                next_ptr = _tla_ops_gen.store_update(
+                    ptr_type, dest, source, stride, mask=mask_value, store_dist=dist, loc=loc
+                )
                 return _make_update_tile_from_ptr(next_ptr, window, loc=loc)
             _tla_ops_gen.store_x2(
                 dest, source, mask_value, packed=True if packed else None, addr_mode=addr_mode, loc=loc

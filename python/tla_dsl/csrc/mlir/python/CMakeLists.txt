@@ -182,11 +182,6 @@ target_link_libraries(CatlassAggregateCAPI PRIVATE
 )
 add_dependencies(CatlassAggregateCAPI TlaCompilePipeline TlaPasses)
 
-# The typed bridge links CatlassAggregateCAPI by its versioned library file;
-# depend on the target so the -lCatlassAggregateCAPI symlink exists before the
-# bridge link step runs under parallel builds (same reason as _pipeline below).
-add_dependencies(_tla_type_bridge_native CatlassAggregateCAPI)
-
 add_mlir_python_modules(CatlassPythonModules
   ROOT_PREFIX "${CATLASS_DSL_PYTHON_PACKAGE_OUTPUT_DIR}/_mlir"
   INSTALL_PREFIX "catlass/_mlir"

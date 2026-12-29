@@ -41,7 +41,8 @@ RUN apt-get update && \
       ca-certificates \
       curl \
       git \
-      gnupg && \
+      gnupg \
+      patch && \
     install -d -m 0755 /etc/apt/keyrings
 
 # clang/LLVM (APT_LLVM_MIRROR overrides apt.llvm.org)

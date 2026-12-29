@@ -288,7 +288,6 @@ class CMakeBuild(build_ext):
                 os.environ.get("CXX", ""),
                 generator or "",
                 os.environ.get("CMAKE_TOOLCHAIN_FILE", ""),
-                os.environ.get("ASCEND_HOME_PATH", ""),
                 os.environ.get("CATLASS_DSL_ASCENDNPU_IR_ROOT", ""),
                 os.environ.get("CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR", ""),
                 os.environ.get("CATLASS_INCLUDE_DIR", ""),

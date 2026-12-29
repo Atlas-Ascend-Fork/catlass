@@ -17,7 +17,7 @@ cd /path/to/catlass/python/tla_dsl
 
 `build.sh` 默认执行 Development 模式构建，主要步骤为：
 
-1. 检查 `ASCEND_HOME_PATH` 和 AscendNPU-IR 构建产物。
+1. 检查 AscendNPU-IR 构建产物。
 2. 在 `csrc/mlir/build` 中构建编译器和 Python 扩展。
 3. 以 editable 模式安装 `ascend-catlass`，且不重复安装依赖。
 

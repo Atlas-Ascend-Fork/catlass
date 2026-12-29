@@ -69,8 +69,6 @@ Python3_add_library(_tla_op_profiling MODULE
   ${PROJECT_SOURCE_DIR}/../runtime/op_profiler.cpp WITH_SOABI
 )
 target_include_directories(_tla_op_profiling PRIVATE
-  ${ASCEND_HOME_PATH}/include
-  ${ASCEND_HOME_PATH}/pkg_inc
   ${CATLASS_DSL_PYBIND11_INCLUDE_DIRS}
 )
 if(pybind11_FOUND)

@@ -37,13 +37,6 @@ option(ENABLE_CPU_TRACE_INTRINSIC "If enable debug, use cpu compile." OFF)
 option(CATLASS_DSL_ENABLE_DIST "Build distributed support for CATLASS Python" OFF)
 message("-- ENABLE_CPU_TRACE_INTRINSIC Value: ${ENABLE_CPU_TRACE_INTRINSIC}")
 
-if(DEFINED ENV{ASCEND_HOME_PATH})
-  set(ASCEND_HOME_PATH $ENV{ASCEND_HOME_PATH})
-else()
-  message(FATAL_ERROR "ASCEND_HOME_PATH is not defined.")
-endif()
-message("-- ASCEND_HOME_PATH Value: ${ASCEND_HOME_PATH}")
-
 # Catlass public headers for bisheng template bitcode (see mlir/bc).
 if(DEFINED CATLASS_INCLUDE_DIR AND NOT "${CATLASS_INCLUDE_DIR}" STREQUAL "")
   set(CATLASS_DSL_CATLASS_INCLUDE_DIR "${CATLASS_INCLUDE_DIR}")

@@ -25,7 +25,6 @@ Options:
   (default)    CMAKE_BUILD_TYPE=Debug and editable installation
 
 Environment variables:
-  ASCEND_HOME_PATH                      CANN / ascend-toolkit root (REQUIRED)
   CATLASS_DSL_PREBUILT_ASCENDNPU_IR     Shared AscendNPU-IR source/build root
 EOF
 }
@@ -70,18 +69,7 @@ if [[ $do_clean -eq 1 ]]; then
 fi
 
 # ============================================================================
-# 1. Validate required environment variables
-# ============================================================================
-
-if [[ -z "${ASCEND_HOME_PATH:-}" ]]; then
-  echo "ERROR: ASCEND_HOME_PATH is not set." >&2
-  echo "  Source set_env.sh from your CANN installation, e.g.:" >&2
-  echo '    source /usr/local/Ascend/cann/set_env.sh' >&2
-  exit 1
-fi
-
-# ============================================================================
-# 2. Resolve AscendNPU-IR source and install trees
+# 1. Resolve AscendNPU-IR source and install trees
 # ============================================================================
 
 submodule_root="${repo_root}/3rdparty/AscendNPU-IR"
@@ -127,7 +115,6 @@ fi
 export CATLASS_DSL_ASCENDNPU_IR_ROOT="${npu_ir_source}"
 export CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR="${npu_ir_install}"
 
-echo "==> ASCEND_HOME_PATH=${ASCEND_HOME_PATH}"
 echo "==> AscendNPU-IR source=${CATLASS_DSL_ASCENDNPU_IR_ROOT}"
 echo "==> AscendNPU-IR install=${CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR}"
 

@@ -8,7 +8,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-ARG BASE_IMAGE
+ARG BASE_IMAGE=ubuntu:24.04
 FROM $BASE_IMAGE
 
 ARG LLVM_VERSION=19
@@ -41,8 +41,7 @@ RUN apt-get update && \
       ca-certificates \
       curl \
       git \
-      gnupg \
-      patch && \
+      gnupg && \
     install -d -m 0755 /etc/apt/keyrings
 
 # clang/LLVM (APT_LLVM_MIRROR overrides apt.llvm.org)
@@ -80,39 +79,16 @@ RUN pip3 install --no-cache-dir \
 # match TORCH_VERSION's base version, newest postN; bare torch_npu would pull a CUDA torch
 RUN pip3 install --no-cache-dir "torch_npu==${TORCH_VERSION}.*"
 
-# clone + patch + lit + build + prune in ONE layer (a separate prune layer frees nothing).
-# Keeps only build/install and third-party/llvm-project/mlir, needed by csrc/mlir/python.
-RUN --mount=type=bind,source=tools/patches,target=/opt/catlass-patches,ro \
-  git clone --branch stable https://gitcode.com/Ascend/AscendNPU-IR.git /opt/AscendNPU-IR && \
-  cd /opt/AscendNPU-IR && \
-  git reset --hard 693abf31f3d88d13d30d9578fcf6513b90c0ee33 && \
-  git submodule update --init && \
-  CATLASS_DSL_ASCENDNPU_IR_ROOT=/opt/AscendNPU-IR bash /opt/catlass-patches/apply_patch.sh && \
-  pip3 install --no-cache-dir /opt/AscendNPU-IR/third-party/llvm-project/llvm/utils/lit && \
-  ./build-tools/build.sh \
-    --c-compiler $(which clang-${LLVM_VERSION}) \
-    --cxx-compiler $(which clang++-${LLVM_VERSION}) \
-    '--add-cmake-options=-DCMAKE_SYSROOT=/' \
-    '--add-cmake-options=-DLLVM_ENABLE_ZSTD=OFF' \
-    '--add-cmake-options=-DLLVM_ENABLE_RTTI=ON' \
-    --build-type Release \
-    -j ${BUILD_JOBS} \
-    --enable-assertion \
-    --disable-werror \
-    --disable-mlir-werror \
-    --disable-bishengir-werror \
-    --build-triton \
-    --enable-lld \
-    --bishengir-publish OFF \
-    --build ./build && \
-  find /opt/AscendNPU-IR -name .git -prune -exec rm -rf '{}' + && \
-  find /opt/AscendNPU-IR/build -mindepth 1 -maxdepth 1 ! -name install -exec rm -rf {} + && \
-  find /opt/AscendNPU-IR/third-party/llvm-project -mindepth 1 -maxdepth 1 \
-    -type d ! -name mlir -exec rm -rf {} + && \
-  rm -rf /opt/AscendNPU-IR/third-party/torch-mlir \
-         /opt/AscendNPU-IR/third-party/shmem \
-         /opt/AscendNPU-IR/bishengir \
-         /opt/AscendNPU-IR/build-tools \
-         /opt/AscendNPU-IR/docs
+# The dependency checkout, patching, build and pruning are owned by the
+# lower-layer script mounted only for this build layer.
+RUN --mount=type=bind,source=tools,target=/opt/catlass-tools,ro \
+  CC="$(which clang-${LLVM_VERSION})" \
+  CXX="$(which clang++-${LLVM_VERSION})" \
+  CATLASS_DSL_PYTHON=python3 \
+  CATLASS_DSL_PATCH_ROOT=/opt/catlass-tools/patches \
+  bash /opt/catlass-tools/build_ascend_npu_ir.sh \
+    --source /opt/AscendNPU-IR \
+    --jobs "${BUILD_JOBS}" \
+    --prune
 
 ENV CATLASS_DSL_PREBUILT_ASCENDNPU_IR=/opt/AscendNPU-IR

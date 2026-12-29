@@ -12,11 +12,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DOCKERFILE="$SCRIPT_DIR/Dockerfile"
+DOCKERFILE="$SCRIPT_DIR/Dockerfile-Dev"
 
 usage() {
   cat <<'EOF'
-Usage: build_docker_image.sh <base_image> [options]
+Usage: build_docker_image_dev.sh <base_image> [options]
 
 Arguments:
   <base_image>       Base Docker image, e.g. cann:9.2.0-950-ubuntu22.04-py3.12
@@ -39,6 +39,11 @@ Build options:
   -h, --help            Show this help
 EOF
 }
+
+if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+  usage
+  exit 0
+fi
 
 # Parse positional argument and options
 BASE_IMAGE=""

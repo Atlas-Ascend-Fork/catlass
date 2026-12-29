@@ -1,0 +1,83 @@
+# -----------------------------------------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+# Build with the same manylinux family used by cibuildwheel. Override this for
+# the target architecture, for example:
+#   quay.io/pypa/manylinux_2_28_aarch64
+ARG BASE_IMAGE=quay.io/pypa/manylinux_2_28_x86_64
+FROM ${BASE_IMAGE}
+
+ARG CLANG_PACKAGE='clang-19.1.7-2.module_el8.10.0+3990+33d0d926'
+ARG LLD_PACKAGE='lld-19.1.7-2.module_el8.10.0+3990+33d0d926'
+ARG PIP_INDEX_URL=
+ARG PIP_TRUSTED_HOST=
+
+ENV PATH=/opt/python/cp312-cp312/bin:/usr/local/bin:${PATH} \
+    CC=/usr/bin/clang \
+    CXX=/usr/bin/clang++ \
+    LDFLAGS=-fuse-ld=lld \
+    CATLASS_DSL_PREBUILT_ASCENDNPU_IR=/opt/AscendNPU-IR \
+    CATLASS_DSL_ASCENDNPU_IR_ROOT=/opt/AscendNPU-IR \
+    CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR=/opt/AscendNPU-IR/build/install \
+    PIP_NO_BUILD_ISOLATION=0 \
+    PIP_CHECK_BUILD_DEPENDENCIES=1
+
+RUN rm -f /etc/yum.repos.d/epel*.repo \
+    && sed -i \
+         -e 's|^mirrorlist=|#mirrorlist=|g' \
+         -e 's|^# *baseurl=https://repo.almalinux.org/almalinux|baseurl=https://repo.huaweicloud.com/almalinux|g' \
+         -e 's|^baseurl=https://repo.almalinux.org/almalinux|baseurl=https://repo.huaweicloud.com/almalinux|g' \
+         /etc/yum.repos.d/*.repo \
+    && dnf install -y --setopt=install_weak_deps=False \
+         ca-certificates \
+         findutils \
+         git \
+         ${CLANG_PACKAGE} \
+         ${LLD_PACKAGE} \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+# Preinstall the pyproject build requirements for every Python interpreter
+# that cibuildwheel builds. The wheel build reuses these packages with
+# --no-isolation.
+COPY pyproject.toml /tmp/catlass-python/
+RUN /opt/python/cp312-cp312/bin/python - > /tmp/catlass-build-requires.txt <<'PY'
+import tomllib
+with open("/tmp/catlass-python/pyproject.toml", "rb") as f:
+    data = tomllib.load(f)
+print("\n".join(data["build-system"]["requires"]))
+PY
+RUN set -eu; \
+    for python_tag in cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313; do \
+      python_bin="/opt/python/${python_tag}/bin/python"; \
+      test -x "${python_bin}"; \
+      if [ -n "${PIP_INDEX_URL}" ]; then \
+        "${python_bin}" -m pip config set global.index-url "${PIP_INDEX_URL}"; \
+      fi; \
+      if [ -n "${PIP_TRUSTED_HOST}" ]; then \
+        "${python_bin}" -m pip config set global.trusted-host "${PIP_TRUSTED_HOST}"; \
+      fi; \
+      "${python_bin}" -m pip install --no-cache-dir --disable-pip-version-check -r /tmp/catlass-build-requires.txt; \
+    done
+
+# The dependency build, patching and artifact pruning live in the mounted
+# lower-layer script. Nothing from that script is copied into the image.
+RUN --mount=type=bind,source=tools,target=/tmp/catlass-tools,ro \
+    CATLASS_DSL_PATCH_ROOT=/tmp/catlass-tools/patches \
+    bash /tmp/catlass-tools/build_ascend_npu_ir.sh \
+      --source /opt/AscendNPU-IR \
+      --prune \
+    && rm -rf /tmp/catlass-python
+
+# All Python package installation is complete in the image. Any later pip
+# command must fail instead of going online.
+ENV PIP_NO_INDEX=1
+
+WORKDIR /workspace/catlass

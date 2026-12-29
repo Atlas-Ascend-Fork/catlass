@@ -14,7 +14,7 @@ Directory overview: [Environment Preparation and Build](build_guide/index.md)
 |----------|-------|
 | [Environment Preparation](build_guide/environment.md) | Overall environment requirements, dependency software, and environment checks. |
 | [Conda Installation](build_guide/conda.md) | Create a development environment with the repository `environment.yml` (does not include CANN or AscendNPU-IR). |
-| [Docker Installation](build_guide/docker.md) | Build a development image with the repository `Dockerfile`, including all development dependencies. |
+| [Docker Installation](build_guide/docker.md) | Build a development image with `docker/Dockerfile-Dev` and `docker/build_docker_image_dev.sh`, including all development dependencies. |
 | [Building AscendNPU-IR](build_guide/ascend_npu_ir.md) | Manually build the AscendNPU-IR that CATLASS Python depends on. |
 | [Building CATLASS Python](build_guide/build.md) | `./build.sh` build (Development / Release mode) and artifact checks. |
 | [Running Test Cases](build_guide/testing.md) | pytest, lit test, and end-to-end verification. |

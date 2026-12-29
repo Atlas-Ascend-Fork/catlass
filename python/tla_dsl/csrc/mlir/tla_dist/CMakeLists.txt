@@ -62,7 +62,7 @@ target_include_directories(TlaDistPasses
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
   PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/tblgen"
           "${METAPASSES_TBLGEN_OUTPUT_DIR}"
-          "${CATLASS_DSL_SHMEM_PACKAGE_ROOT}/include" "${ASCEND_HOME_PATH}/include"
+          "${CATLASS_DSL_SHMEM_PACKAGE_ROOT}/include"
 )
 add_dependencies(TlaDistPasses TlaTblgen)
 

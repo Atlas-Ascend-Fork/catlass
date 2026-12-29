@@ -56,10 +56,14 @@ python/tla_dsl/
 ├── csrc/mlir/              # TLA Dialect 与编译器实现
 ├── docs/                   # 文档
 ├── tests/                  # 单元、lit 与端到端测试
-├── tools/                  # API 文档生成工具
+├── tools/                  # API 文档与构建辅助工具
+│   └── build_ascend_npu_ir.sh # AscendNPU-IR 构建入口
 ├── environment.yml         # Conda 开发环境定义
-├── Dockerfile              # 开发环境镜像定义
-├── build_docker_image.sh   # 镜像构建入口
+├── docker/                 # Docker 镜像与构建脚本
+│   ├── Dockerfile-Dev      # 开发环境镜像
+│   ├── Dockerfile-Wheelbuild # wheel 构建镜像
+│   ├── build_docker_image_dev.sh       # 开发环境镜像构建入口
+│   └── build_docker_image_wheelbuild.sh # wheel 构建镜像入口
 ├── build.sh                # 项目构建入口
 └── requirements.txt        # 开发 Python 依赖
 ```

@@ -130,6 +130,11 @@ struct GemmParams : public MatmulParams {
     float beta = 0.0f;  ///< Beta scale in D = alpha * A * B + beta * C.
 };
 
+// Example 16 uses per-group coefficients supplied as device tensors.
+struct GroupGemmParams : public MatmulParams {
+    std::vector<int64_t> shapes;  // flattened (M, N, K) triples, owned across asynchronous dispatch
+};
+
 /**
  * @brief Runtime parameters for Ascend950 SYRK: D = alpha * X @ X^T + beta * Y.
  *
@@ -139,6 +144,17 @@ struct GemmParams : public MatmulParams {
 struct SyrkParams : public MatmulParams {
     float alpha = 1.0f; ///< Alpha scale in D = alpha * X @ X^T + beta * Y.
     float beta = 0.0f;  ///< Beta scale in D = alpha * X @ X^T + beta * Y.
+};
+
+/**
+ * @brief Runtime parameters for experimental/matmul/matmul_layer_norm_matmul.
+ *
+ * ``inputAddr`` = [A0, B0, B1, gamma, beta], ``outputAddr[0]`` = C1. ``m`` is M0, ``k`` is K0 and
+ * ``n`` is M1. ``n0`` is the LayerNorm row width, which is the N of the first Matmul and the K of
+ * the second; its intermediates stay in a kernel-private workspace and are not addressable here.
+ */
+struct MatmulLayerNormMatmulParams : public MatmulParams {
+    uint32_t n0 = 0; ///< LayerNorm row width: N of the first Matmul, K of the second.
 };
 
 /**
@@ -280,7 +296,7 @@ __attribute__((weak)) void Gemm(const uint32_t blockNum, aclrtStream stream, con
 /**
  * @brief Reserved JIT interface for example 16_group_gemm.
  */
-__attribute__((weak)) void GroupGemm(const uint32_t blockNum, aclrtStream stream, const TParams& tParams, const GemmParams& params);
+__attribute__((weak)) void GroupGemm(const uint32_t blockNum, aclrtStream stream, const TParams& tParams, const GroupGemmParams& params);
 
 /**
  * @brief Reserved JIT interface for example 17_gemv_aiv.
@@ -641,6 +657,15 @@ __attribute__((weak)) void Ascend950Fp8E4M3QuantMatmul(
  */
 __attribute__((weak)) void Ascend950MatmulGatherScatter(
     const uint32_t blockNum, aclrtStream stream, const TParams& tParams, const MatmulGatherScatterParams& params);
+
+/**
+ * @brief JIT interface for experimental/matmul/matmul_layer_norm_matmul.
+ *
+ * Single-launch fusion of C1 = LayerNorm(A0 @ B0, gamma, beta) @ B1 on Ascend 950.
+ */
+__attribute__((weak)) void MatmulLayerNormMatmul(
+    const uint32_t blockNum, aclrtStream stream, const TParams& tParams,
+    const MatmulLayerNormMatmulParams& params);
 
 /**
  * @brief JIT interface for example 88_ascend950_matmul_permute.

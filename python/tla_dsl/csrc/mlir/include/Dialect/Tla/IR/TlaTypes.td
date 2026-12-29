@@ -1,3 +1,13 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 //===----------------------------------------------------------------------===//
 // Type definitions and type constraints of the Tla dialect.
 //
@@ -74,7 +84,7 @@ def Tla_VectorSSAType : TypeDef<TlaDialect, "VectorSSA", []> {
 
 def Tla_VectorSSAx2Type : TypeDef<TlaDialect, "VectorSSAx2", []> {
   let mnemonic = "vector_x2";
-  let summary = "One b64 SSA value carried by two vector registers.";
+  let summary = "One integer or complex SSA value carried by two vector registers.";
   let parameters = (ins "::mlir::Type":$elementType);
   let assemblyFormat = "`<` $elementType `>`";
   let genVerifyDecl = 1;
@@ -191,6 +201,12 @@ def Tla_TensorType : TypeDef<TlaDialect, "TlaTensor", []> {
 def Tla_CopyL0C2DstParamsType : TypeDef<TlaDialect, "CopyL0C2DstParams", []> {
   let mnemonic = "copy_l0c2dst_params";
   let summary = "CopyL0C2DstParams for tla.copy.";
+  let assemblyFormat = "";
+}
+
+def Tla_CopyL12UBParamsType : TypeDef<TlaDialect, "CopyL12UBParams", []> {
+  let mnemonic = "copy_l12ub_params";
+  let summary = "L1-to-UB destination vector core for tla.copy.";
   let assemblyFormat = "";
 }
 

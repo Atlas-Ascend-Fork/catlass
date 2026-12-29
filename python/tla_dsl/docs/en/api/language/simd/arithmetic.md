@@ -14,6 +14,52 @@ Do not edit manually. Update docstrings/Examples in catlass/core_api.py
 
 Element-wise arithmetic and unary math ops. `VectorSSA` overloads `+` / `-` / `*` / `/` for `add` / `sub` / `mul` / `div` when no `mask=` is needed.
 
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.exp`](#tlaexp) | Exponential of a vector (requires f16/f32), or of a per-thread scalar. |
+| [`tla.arch.sub_exp`](#tlaarchsub_exp) | Use the native ExpSub instruction to subtract and then take the natural exponential. |
+| [`tla.math.log2`](#tlamathlog2) | Compute the base-2 logarithm of a vector or per-thread scalar. |
+| [`tla.math.log10`](#tlamathlog10) | Compute the base-10 logarithm of a vector or per-thread scalar. |
+| [`tla.log`](#tlalog) | Logarithm of a vector (requires f16/f32), or of a per-thread scalar. |
+| [`tla.math.ceil`](#tlamathceil) | Round each input element toward positive infinity and preserve its dtype. |
+| [`tla.sqrt`](#tlasqrt) | Square root of a vector or of a scalar. |
+| [`tla.math.floor`](#tlamathfloor) | Round toward negative infinity of a vector or of a scalar, i.e. the largest integer less than or equal to the input. |
+| [`tla.math.trunc`](#tlamathtrunc) | Round toward zero of a vector or of a scalar, returning a floating-point value of the same type. |
+| [`tla.math.roundeven`](#tlamathroundeven) | Round to the nearest integer, ties to even, of a vector or of a scalar. |
+| [`tla.math.round`](#tlamathround) | Round to the nearest integer, with midpoints rounded away from zero, of a vector or of a scalar. |
+| [`tla.abs`](#tlaabs) | Absolute value of a vector, or of a per-thread scalar. |
+| [`tla.math.fma`](#tlamathfma) | Compute `x * y + z` for each thread with a single rounding to the operand type. |
+| [`tla.math.rem`](#tlamathrem) | Compute the `tla.Float32` remainder of `x` divided by `y` using `fmodf`. |
+| [`tla.math.sin`](#tlamathsin) | Sine of a per-thread scalar, in radians. |
+| [`tla.math.cos`](#tlamathcos) | Cosine of a per-thread scalar, in radians. |
+| [`tla.math.tan`](#tlamathtan) | Tangent of a per-thread f32 scalar, in radians. |
+| [`tla.math.asin`](#tlamathasin) | Arcsine of a per-thread f32 scalar, in radians. |
+| [`tla.math.acos`](#tlamathacos) | Arccosine of a per-thread f32 scalar, in radians. |
+| [`tla.math.atan`](#tlamathatan) | Arctangent of a per-thread f32 scalar, in radians. |
+| [`tla.math.sinh`](#tlamathsinh) | Hyperbolic sine of a per-thread f32 scalar. |
+| [`tla.math.cosh`](#tlamathcosh) | Hyperbolic cosine of a per-thread f32 scalar. |
+| [`tla.math.tanh`](#tlamathtanh) | Hyperbolic tangent of a per-thread f32 scalar. |
+| [`tla.neg`](#tlaneg) | Element-wise negation on a vector. |
+| [`tla.addc`](#tlaaddc) | Add the operand bit patterns and the carry-in per active lane. |
+| [`tla.subc`](#tlasubc) | Compute `lhs - rhs - (1 - carry_in)` per active lane. |
+| [`tla.mull`](#tlamull) | Return the low and high 32-bit halves `(low, high)` of each active lane's product. |
+| [`tla.add`](#tlaadd) | Element-wise vector addition (supports vector–vector and vector–scalar). |
+| [`tla.sub`](#tlasub) | Element-wise vector subtraction. |
+| [`tla.arch.inplace_mul_add`](#tlaarchinplace_mul_add) | Return a new register containing `dst * multiplier + addend` in each active lane, with a single rounding to the input element type. |
+| [`tla.mul`](#tlamul) | Element-wise vector multiplication. |
+| [`tla.arch.axpy`](#tlaarchaxpy) | Compute `alpha * x + y` using Ascend C Reg Axpy and return a full register of the input element type. |
+| [`tla.arch.sub_abs`](#tlaarchsub_abs) | Compute `abs(lhs - rhs)` and return a full register of the input element type. |
+| [`tla.arch.muls_cast`](#tlaarchmuls_cast) | Multiply an FP32 register by an FP32 scalar using Ascend C Reg MulsCast and narrow each selected product to FP16 with `CAST_ROUND`. |
+| [`tla.arch.mul_inplace_add`](#tlaarchmul_inplace_add) | Return a new register containing `accumulator + lhs * rhs` in each active lane. |
+| [`tla.relu`](#tlarelu) | Compute ReLU per lane and return a vector of the same type as `src`. |
+| [`tla.prelu`](#tlaprelu) | Apply PReLU per lane using the native VPRELU instruction. |
+| [`tla.leaky_relu`](#tlaleaky_relu) | Apply Leaky ReLU per lane using the native VLRELU instruction. |
+| [`tla.max`](#tlamax) | SIMD vector maximum, or SIMT scalar maximum. |
+| [`tla.min`](#tlamin) | SIMD vector minimum, or SIMT scalar minimum. |
+| [`tla.div`](#tladiv) | Element-wise vector division. |
+
 ## `tla.exp`
 
 **Source:** [`catlass.core_api.exp`](../../../../../catlass/core_api.py)
@@ -118,6 +164,98 @@ with tla.vec.func(mode="simd"):
 
 ---
 
+## `tla.math.log2`
+
+**Source:** [`catlass.core_api.log2`](../../../../../catlass/core_api.py)
+
+Description:
+
+Compute the base-2 logarithm of a vector or per-thread scalar.
+
+`tla.math.log2` is the preferred name. The compatibility alias `tla.log2` refers to the same function.
+
+Prototype:
+
+```python
+tla.math.log2(operand: VectorSSA | Numeric, *, mask: MaskSSA | None = None, mode: LogAlgo = LogAlgo.FLUSH_TO_ZERO) -> VectorSSA | Numeric
+```
+
+Parameters:
+
+- `operand` (`VectorSSA | Numeric`): An f16/f32 SIMD vector or an f16/bf16/f32 SIMT scalar. Required.
+- `mask` (`MaskSSA | None`): Optional vector execution mask. Masked lanes are zero.
+- `mode` (`tla.params.LogAlgo`): SIMD subnormal handling. Use `FLUSH_TO_ZERO` (default) or `SUBNORMAL`.
+
+Constraints:
+
+- Use a vector in a SIMD region or a scalar in a SIMT region.
+- Scalars accept neither an execution mask nor the `SUBNORMAL` mode.
+- The result preserves the input type and, for vectors, the valid lane count.
+- On Ascend 950 with CANN 9.3.0 weekly (20261014), SIMD `SUBNORMAL` still returns
+  `-inf` for the largest positive f32 subnormal (bit pattern `0x007fffff`).
+- For SIMD f16, `FLUSH_TO_ZERO` uses the default overload with `--cce-ftz=true`.
+  Explicit `PRECISION_1ULP_FTZ_TRUE` fails to compile with CANN 9.2.1 and 9.3.0 weekly
+  (20261014 and 20261104). SDKs containing [fix ff208ccd](https://gitcode.com/cann/asc-devkit/commit/ff208ccd0168087c54bb88740b0e01f6d9b8f040) correct this error.
+
+Example:
+
+```python
+with tla.vec.func(mode="simd"):
+    y = tla.math.log2(x_reg, mask=mask)
+
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.log2(gm_in[tid])
+```
+
+---
+
+## `tla.math.log10`
+
+**Source:** [`catlass.core_api.log10`](../../../../../catlass/core_api.py)
+
+Description:
+
+Compute the base-10 logarithm of a vector or per-thread scalar.
+
+`tla.math.log10` is the preferred name. The compatibility alias `tla.log10` refers to the same function.
+
+Prototype:
+
+```python
+tla.math.log10(operand: VectorSSA | Numeric, *, mask: MaskSSA | None = None, mode: LogAlgo = LogAlgo.FLUSH_TO_ZERO) -> VectorSSA | Numeric
+```
+
+Parameters:
+
+- `operand` (`VectorSSA | Numeric`): An f16/f32 SIMD vector or an f16/bf16/f32 SIMT scalar. Required.
+- `mask` (`MaskSSA | None`): Optional vector execution mask. Masked lanes are zero.
+- `mode` (`tla.params.LogAlgo`): SIMD subnormal handling. Use `FLUSH_TO_ZERO` (default) or `SUBNORMAL`.
+
+Constraints:
+
+- Use a vector in a SIMD region or a scalar in a SIMT region.
+- Scalars accept neither an execution mask nor the `SUBNORMAL` mode.
+- The result preserves the input type and, for vectors, the valid lane count.
+- On Ascend 950 with CANN 9.3.0 weekly (20261014), SIMD `SUBNORMAL` still returns
+  `-inf` for the largest positive f32 subnormal (bit pattern `0x007fffff`).
+- For SIMD f16, `FLUSH_TO_ZERO` uses the default overload with `--cce-ftz=true`.
+  Explicit `PRECISION_1ULP_FTZ_TRUE` fails to compile with CANN 9.2.1 and 9.3.0 weekly
+  (20261014 and 20261104). SDKs containing [fix ff208ccd](https://gitcode.com/cann/asc-devkit/commit/ff208ccd0168087c54bb88740b0e01f6d9b8f040) correct this error.
+
+Example:
+
+```python
+with tla.vec.func(mode="simd"):
+    y = tla.math.log10(x_reg, mask=mask)
+
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.log10(gm_in[tid])
+```
+
+---
+
 ## `tla.log`
 
 **Source:** [`catlass.core_api.log`](../../../../../catlass/core_api.py)
@@ -164,6 +302,47 @@ Example:
 with tla.vec.func(mode="simd"):
     y = tla.log(x_reg)
     z = tla.log(x_reg, mode=tla.params.LogAlgo.SUBNORMAL)
+```
+
+---
+
+## `tla.math.ceil`
+
+**Source:** [`catlass.core_api.ceil`](../../../../../catlass/core_api.py)
+
+Description:
+
+Round each input element toward positive infinity and preserve its dtype.
+
+`tla.math.ceil` is the preferred name. The compatibility alias `tla.ceil` refers to the same function.
+
+Prototype:
+
+```python
+tla.math.ceil(x: VectorSSA | Float16 | BFloat16 | Float32 | float, *, mask: MaskSSA | None = None) -> VectorSSA | Float16 | BFloat16 | Float32
+```
+
+Parameters:
+
+- `x` (`VectorSSA | Float16 | BFloat16 | Float32 | float`): Input register vector
+  or per-thread scalar. Required.
+- `mask` (`MaskSSA | None`): Optional SIMD execution mask. The default
+  `None` selects all lanes. Unselected result lanes are zero.
+
+Constraints:
+
+- In a SIMD vector function, pass a `VectorSSA` with f16, bf16, or f32 elements.
+  The mask must have 128 lanes for f16 or bf16 and 64 lanes for f32.
+- In a SIMT vector function, pass a `Float16`, `BFloat16`, or `Float32` scalar.
+  A Python `float` is converted to `Float32`. Omit `mask` or pass `None`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simd"):
+    y = tla.math.ceil(x_f32)
+    m = tla.create_mask(pattern=tla.mask.VL8, dtype=tla.Float32)
+    z = tla.math.ceil(x_f32, mask=m)
 ```
 
 ---
@@ -215,6 +394,238 @@ with tla.cube():
 
 ---
 
+## `tla.math.floor`
+
+**Source:** [`catlass.core_api.floor`](../../../../../catlass/core_api.py)
+
+Description:
+
+Round toward negative infinity of a vector or of a scalar, i.e. the largest
+integer less than or equal to the input.
+
+You can call it as `tla.math.floor` or `tla.floor`; both are the same
+function object.
+
+Given a `VectorSSA` this is the element-wise AVE op (requires f16/f32/bf16).
+Given a float `Numeric` it is the per-thread scalar form and is only
+supported inside `tla.vec.func(mode="simt")` (f16/f32/bf16). `x.floor()`
+on a float `Numeric` is the same operation.
+
+Prototype:
+
+```python
+tla.math.floor(operand: VectorSSA | Numeric, *, mask: MaskSSA | None = None) -> VectorSSA | Numeric
+```
+
+Parameters:
+
+- `operand` (`VectorSSA | Numeric`): Source vector register, or a float scalar. Required.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Vector form only. Optional, default `None`.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- The vector form must be called inside `tla.vec.func()`; element type must be f16/f32/bf16.
+- The scalar form is only supported inside `tla.vec.func(mode="simt")`.
+- The scalar form is float-only and takes no `mask`.
+- Follows the `floorf` value contract for finite inputs: `1.7` rounds to
+  `1`, `-1.3` to `-2`; `-0.0` returns `+0.0` because the instruction does
+  not preserve the zero sign.
+- For f32, NaN, `+Inf`, and `-Inf` are returned unchanged. For f16/bf16,
+  NaN and `+/-Inf` follow the global floating saturation setting: in
+  non-saturating mode (the default) they are returned unchanged; in
+  saturating mode NaN returns `0`, `+Inf` returns the largest positive
+  finite value, and `-Inf` returns the smallest negative finite value.
+
+Example:
+
+```python
+with tla.vec.func(mode="simd"):
+    y = tla.math.floor(x_reg)
+
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.floor(gm_in[tid])
+```
+
+---
+
+## `tla.math.trunc`
+
+**Source:** [`catlass.core_api.trunc`](../../../../../catlass/core_api.py)
+
+Description:
+
+Round toward zero of a vector or of a scalar, returning a floating-point
+value of the same type.
+
+You can call it as `tla.math.trunc` or `tla.trunc`; both are the same
+function object.
+
+Given a `VectorSSA` this is the element-wise AVE op (requires f16/f32/bf16).
+Given a float `Numeric` it is the runtime scalar form and is available
+only inside `tla.vec.func(mode="simt")` (f16/f32/bf16). `x.trunc()` on
+a float `Numeric` is the same operation.
+
+Prototype:
+
+```python
+tla.math.trunc(operand: VectorSSA | Numeric, *, mask: MaskSSA | None = None) -> VectorSSA | Numeric
+```
+
+Parameters:
+
+- `operand` (`VectorSSA | Numeric`): Source vector register, or a float scalar. Required.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Vector form only. Optional, default `None`.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- The vector form must be called inside `tla.vec.func()`; element type must be f16/f32/bf16.
+- The scalar form is supported only inside `tla.vec.func(mode="simt")`.
+- The scalar form is float-only (f16/f32/bf16) and takes no `mask`.
+- For finite inputs, `1.7` rounds to `1`, `-1.3` to `-1`, `0.25` to `0`,
+  and `-0.25` to `0`.
+- A result that rounds to zero is `+0.0`, so `-0.0` and `-0.5` return `+0.0`.
+- f32 keeps NaN, `+Inf` and `-Inf` unchanged: NaN returns NaN, `+Inf`
+  returns `+Inf`, and `-Inf` returns `-Inf`. f16/bf16 follow the global
+  float saturation setting (`tla.arch.set_ctrl` with
+  `CTRLValue(float_saturation=True,
+  saturation_strategy=OverrideStrategy.USE_GLOBAL)`): with saturation
+  enabled, NaN returns `0`, `+Inf` returns the largest finite value, and
+  `-Inf` returns the most negative finite value; with saturation disabled
+  (the default), NaN returns NaN, `+Inf` returns `+Inf`, and `-Inf`
+  returns `-Inf`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simd"):
+    y = tla.math.trunc(x_reg)
+
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.trunc(gm_in[tid])
+```
+
+---
+
+## `tla.math.roundeven`
+
+**Source:** [`catlass.core_api.roundeven`](../../../../../catlass/core_api.py)
+
+Description:
+
+Round to the nearest integer, ties to even, of a vector or of a scalar.
+
+You can call it as `tla.math.roundeven` or `tla.roundeven`; both are the
+same function object.
+
+Given a `VectorSSA` this is the element-wise AVE op (f16/f32/bf16).
+Given a float `Numeric` it is the runtime scalar form and is available
+only inside `tla.vec.func(mode="simt")` (f16/f32/bf16). `x.roundeven()` on
+a float `Numeric` is the same operation.
+
+Prototype:
+
+```python
+tla.math.roundeven(operand: VectorSSA | Numeric, *, mask: MaskSSA | None = None) -> VectorSSA | Numeric
+```
+
+Parameters:
+
+- `operand` (`VectorSSA | Numeric`): Source vector register, or a float scalar. Required.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Vector form only. Optional, default `None`.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- The vector form must be called inside `tla.vec.func()`; element type must be f16/f32/bf16.
+- The scalar form is supported only inside `tla.vec.func(mode="simt")`.
+- The scalar form is float-only (f16/f32/bf16) and takes no `mask`.
+- A result that rounds to zero is `+0.0`, so `-0.0` and `-0.5` return `+0.0`.
+- f32 keeps NaN, `+Inf` and `-Inf` unchanged: NaN returns NaN, `+Inf`
+  returns `+Inf`, and `-Inf` returns `-Inf`. f16/bf16 follow the global
+  float saturation setting (`tla.arch.set_ctrl` with
+  `CTRLValue(float_saturation=True,
+  saturation_strategy=OverrideStrategy.USE_GLOBAL)`): with saturation
+  enabled, NaN returns `0`, `+Inf` returns the largest finite value, and
+  `-Inf` returns the most negative finite value; with saturation disabled
+  (the default), NaN returns NaN, `+Inf` returns `+Inf`, and `-Inf`
+  returns `-Inf`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simd"):
+    y = tla.math.roundeven(x_reg)
+
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.roundeven(gm_in[tid])
+```
+
+---
+
+## `tla.math.round`
+
+**Source:** [`catlass.core_api.round`](../../../../../catlass/core_api.py)
+
+Description:
+
+Round to the nearest integer, with midpoints rounded away from zero, of a
+vector or of a scalar.
+
+You can call it as `tla.math.round` or `tla.round`; both are the same
+function object.
+
+Given a `VectorSSA` this is the element-wise AVE op (requires f16/f32/bf16).
+Given a float `Numeric` it is the per-thread scalar form and is only
+supported inside `tla.vec.func(mode="simt")` (f16/f32/bf16). `x.round()`
+on a float `Numeric` is the same operation.
+
+Prototype:
+
+```python
+tla.math.round(operand: VectorSSA | Numeric, *, mask: MaskSSA | None = None) -> VectorSSA | Numeric
+```
+
+Parameters:
+
+- `operand` (`VectorSSA | Numeric`): Source vector register, or a float scalar. Required.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Vector form only. Optional, default `None`.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- The vector form must be called inside `tla.vec.func()`; element type must be f16/f32/bf16.
+- The scalar form is only supported inside `tla.vec.func(mode="simt")`.
+- The scalar form is float-only (f16/f32/bf16) and takes no `mask`.
+- Rounds to the nearest integer with midpoints away from zero: `0.5`
+  rounds to `1`, `-0.5` to `-1`, `2.5` to `3`, and `-2.5` to `-3`.
+- A result that rounds to zero is `+0.0`, so `-0.0` and `-0.4` return `+0.0`.
+- For f32, NaN returns NaN, `+Inf` returns `+Inf`, and `-Inf` returns `-Inf`.
+  For f16/bf16, NaN and `+/-Inf` follow the global floating saturation setting:
+  in non-saturating mode (the default) NaN returns NaN, `+Inf` returns
+  `+Inf`, and `-Inf` returns `-Inf`; in saturating mode
+  (`tla.arch.set_ctrl` with `CTRLValue(float_saturation=True,
+  saturation_strategy=OverrideStrategy.USE_GLOBAL)`), NaN returns `0`,
+  `+Inf` returns the largest positive finite value, and `-Inf` returns the
+  smallest negative finite value.
+
+Example:
+
+```python
+with tla.vec.func(mode="simd"):
+    y = tla.math.round(x_reg)
+
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.round(gm_in[tid])
+```
+
+---
+
 ## `tla.abs`
 
 **Source:** [`catlass.core_api.abs`](../../../../../catlass/core_api.py)
@@ -239,7 +650,13 @@ Constraints:
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
+- A `ComplexFloat16` or `ComplexFloat32` input at 1 VL or 2 VL yields
+  one real magnitude per complex element, in the component precision.
+  An explicit mask has one lane per complex element.
+  The intermediate squares and their sum use the component precision and can overflow even when the magnitude is representable.
 - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
+  supports an optional 64-lane execution mask.
 - The vector form zeros masked-off lanes.
 - Inside a `tla.vec.func(mode="simt")` region a scalar operand emits the
   per-thread `tla.simt_abs`; outside one `tla.abs` on a scalar is
@@ -252,6 +669,439 @@ Example:
 ```python
 with tla.vec.func(mode="simd"):
     y = tla.abs(x_reg)
+```
+
+---
+
+## `tla.math.fma`
+
+**Source:** [`catlass.core_api.fma`](../../../../../catlass/core_api.py)
+
+Description:
+
+Compute `x * y + z` for each thread with a single rounding to the operand type.
+The operation uses `__hfma` for f16 and bf16 and `fmaf` for f32.
+Rounding the product before addition can give a different result.
+
+`tla.math.fma` (preferred name) and `tla.fma` (alias) refer to the same function.
+
+Prototype:
+
+```python
+tla.math.fma(x: Float16 | BFloat16 | Float32 | float, y: Float16 | BFloat16 | Float32 | float, z: Float16 | BFloat16 | Float32 | float) -> Float16 | BFloat16 | Float32
+```
+
+Parameters:
+
+- `x`: First factor. Required.
+- `y`: Second factor. Required.
+- `z`: Addend. Required.
+
+Constraints:
+
+- Must be called inside a `tla.vec.func(mode="simt")` region in a `@tla.kernel` function.
+- All three operands must have the same type: `tla.Float16`, `tla.BFloat16` or `tla.Float32`.
+  The result has that type. Mixed types and integers are not supported.
+- A Python `float` maps to `tla.Float32`. Use explicitly typed constants for f16 or bf16.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.fma(gm_x[tid], gm_y[tid], gm_z[tid])
+```
+
+---
+
+## `tla.math.rem`
+
+**Source:** [`catlass.core_api.rem`](../../../../../catlass/core_api.py)
+
+Description:
+
+Compute the `tla.Float32` remainder of `x` divided by `y` using `fmodf`.
+The quotient is truncated toward zero. The remainder has the sign of `x`, including zero.
+For example, `tla.math.rem(-5.5, 2.0)` returns `-1.5`, whereas Python `-5.5 % 2.0` returns `0.5`.
+A zero divisor or an infinite dividend produces NaN.
+
+`tla.math.rem` (preferred name) and `tla.rem` (alias) refer to the same function.
+
+Prototype:
+
+```python
+tla.math.rem(x: Float32 | float, y: Float32 | float) -> Float32
+```
+
+Parameters:
+
+- `x` (`Float32 | float`): Dividend. Required.
+- `y` (`Float32 | float`): Divisor. Required.
+
+Constraints:
+
+- Must be called inside a `tla.vec.func(mode="simt")` region in a `@tla.kernel` function.
+- Each operand must be a `tla.Float32` scalar or a Python `float` converted to `tla.Float32`.
+  Integer, `tla.Float16` and `tla.BFloat16` operands are not supported.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.rem(gm_in[tid], 2.0)
+```
+
+---
+
+## `tla.math.sin`
+
+**Source:** [`catlass.core_api.sin`](../../../../../catlass/core_api.py)
+
+Description:
+
+Sine of a per-thread scalar, in radians.
+
+Two calling forms are available: `tla.math.sin` (preferred name) and
+`tla.sin` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.sin(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source float scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must be `tla.Float16`, `tla.BFloat16`, or `tla.Float32`;
+  the result has the same type.
+- Calls the underlying SIMT math function: `hsin` for
+  `tla.Float16`, `sinf` for `tla.Float32`, and `sinf` after promotion to
+  `tla.Float32` followed by rounding back for `tla.BFloat16`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.sin(x)
+```
+
+---
+
+## `tla.math.cos`
+
+**Source:** [`catlass.core_api.cos`](../../../../../catlass/core_api.py)
+
+Description:
+
+Cosine of a per-thread scalar, in radians.
+
+Two calling forms are available: `tla.math.cos` (preferred name) and
+`tla.cos` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.cos(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source float scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must be `tla.Float16`, `tla.BFloat16`, or `tla.Float32`;
+  the result has the same type.
+- Calls the underlying SIMT math function: `hcos` for
+  `tla.Float16`, `cosf` for `tla.Float32`, and `cosf` after promotion to
+  `tla.Float32` followed by rounding back for `tla.BFloat16`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.cos(x)
+```
+
+---
+
+## `tla.math.tan`
+
+**Source:** [`catlass.core_api.tan`](../../../../../catlass/core_api.py)
+
+Description:
+
+Tangent of a per-thread f32 scalar, in radians.
+
+Two calling forms are available: `tla.math.tan` (preferred name) and
+`tla.tan` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.tan(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must be `tla.Float32`.
+- Calls the underlying SIMT math function `tanf`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.tan(x)
+```
+
+---
+
+## `tla.math.asin`
+
+**Source:** [`catlass.core_api.asin`](../../../../../catlass/core_api.py)
+
+Description:
+
+Arcsine of a per-thread f32 scalar, in radians. The result is the principal
+value in [-pi/2, pi/2]; inputs outside [-1, 1] produce NaN.
+
+Two calling forms are available: `tla.math.asin` (preferred name) and
+`tla.asin` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.asin(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must be `tla.Float32`.
+- Calls the underlying SIMT math function `asinf`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.asin(x)
+```
+
+---
+
+## `tla.math.acos`
+
+**Source:** [`catlass.core_api.acos`](../../../../../catlass/core_api.py)
+
+Description:
+
+Arccosine of a per-thread f32 scalar, in radians. The result is the
+principal value in [0, pi]; inputs outside [-1, 1] produce NaN.
+
+Two calling forms are available: `tla.math.acos` (preferred name) and
+`tla.acos` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.acos(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must be `tla.Float32`.
+- Calls the underlying SIMT math function `acosf`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.acos(x)
+```
+
+---
+
+## `tla.math.atan`
+
+**Source:** [`catlass.core_api.atan`](../../../../../catlass/core_api.py)
+
+Description:
+
+Arctangent of a per-thread f32 scalar, in radians. The result is the
+principal value in [-pi/2, pi/2]; infinite inputs return +/-pi/2.
+
+Two calling forms are available: `tla.math.atan` (preferred name) and
+`tla.atan` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.atan(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must be `tla.Float32`.
+- Calls the underlying SIMT math function `atanf`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.atan(x)
+```
+
+---
+
+## `tla.math.sinh`
+
+**Source:** [`catlass.core_api.sinh`](../../../../../catlass/core_api.py)
+
+Description:
+
+Hyperbolic sine of a per-thread f32 scalar.
+
+Two calling forms are available: `tla.math.sinh` (preferred name) and
+`tla.sinh` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.sinh(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must be `tla.Float32`.
+- Calls the underlying SIMT math function `sinhf`.
+- Supported finite input range: `[-89.4, 89.4]`.
+- Special values: `sinh(+0.0)` returns `+0.0`, `sinh(-0.0)` returns
+  `-0.0`; `sinh(+Inf)` returns `+Inf`, `sinh(-Inf)` returns `-Inf`; NaN
+  returns NaN.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.sinh(x)
+```
+
+---
+
+## `tla.math.cosh`
+
+**Source:** [`catlass.core_api.cosh`](../../../../../catlass/core_api.py)
+
+Description:
+
+Hyperbolic cosine of a per-thread f32 scalar.
+
+Two calling forms are available: `tla.math.cosh` (preferred name) and
+`tla.cosh` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.cosh(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must be `tla.Float32`.
+- Calls the underlying SIMT math function `coshf`.
+- Supported finite input range: `[-89.4, 89.4]`.
+- Special values: `cosh(+0.0)` and `cosh(-0.0)` return `1.0`;
+  `cosh(+Inf)` and `cosh(-Inf)` return `+Inf`; NaN returns NaN.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.cosh(x)
+```
+
+---
+
+## `tla.math.tanh`
+
+**Source:** [`catlass.core_api.tanh`](../../../../../catlass/core_api.py)
+
+Description:
+
+Hyperbolic tangent of a per-thread f32 scalar.
+
+Two calling forms are available: `tla.math.tanh` (preferred name) and
+`tla.tanh` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.tanh(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must be `tla.Float32`.
+- Calls the underlying SIMT math function `tanhf`.
+- Special values: `tanh(+0.0)` returns `+0.0`, `tanh(-0.0)` returns
+  `-0.0`; `tanh(+Inf)` returns `+1.0`, `tanh(-Inf)` returns `-1.0`; NaN
+  returns NaN. Finite results lie in `[-1, 1]`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.tanh(x)
 ```
 
 ---
@@ -273,14 +1123,15 @@ tla.neg(operand: VectorSSA, *, mask: MaskSSA | None = None) -> VectorSSA
 Parameters:
 
 - `operand` (`VectorSSA`): Source vector register. Required.
-- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. Optional, default `None`.
 
 Constraints:
 
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
+  supports an optional 64-lane execution mask.
 
 Example:
 
@@ -432,15 +1283,25 @@ Parameters:
 - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
 
 Two matching `VectorSSA[dtype, 2]` operands produce a result of the same type.
-Their optional mask has 64 lanes.
-Double-VL SIMD is not recommended with CANN toolkit 9.2.0.
+An optional mask has 128 lanes for `ComplexFloat16` and 64 lanes for `ComplexFloat32`, `Int64`, and `UInt64`.
+
+Integer double-VL SIMD is not recommended with CANN toolkit 9.2.0. See [Vector Length](../../language/system.md#vector-length).
 
 Constraints:
 
+- In SIMD mode, a double-VL `Int64` or `UInt64` vector and a matching scalar or an in-range integer literal produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`; supports vector–vector and vector–scalar.
 - Both forms accept `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- In SIMD mode two `ComplexFloat16` or two `ComplexFloat32` vectors with the
+  same static valid lane count add real and imaginary components independently.
+  A mask for complex arithmetic has one lane per complex element.
+  [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
+- A complex vector may also be added to a matching scalar from
+  `tla.ComplexFloat16(real, imag)` or `tla.ComplexFloat32(real, imag)` at either VL.
+  Each component is a real literal or a typed scalar of the component
+  precision. The scalar is added to every valid complex lane.
+- A single-VL 64-bit vector has at most 32 valid lanes.
 - In the vector–scalar form, a typed scalar must match the vector element type.
   Python literals are materialized in the vector element type.
 
@@ -482,10 +1343,13 @@ Parameters:
 
 Constraints:
 
+- SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+  A complex scalar can be on either side of the register. Masks count complex elements.
+- In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Results wrap at 64 bits.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - Both forms accept `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL 64-bit vector has at most 32 valid lanes.
 - In the vector–scalar form, a typed scalar must match the vector element type.
   Python literals are materialized in the vector element type.
 
@@ -568,12 +1432,16 @@ Parameters:
 
 Constraints:
 
+- SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+  A complex scalar can be on either side of the register. Masks count complex elements.
+- In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Results wrap at 64 bits.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - Both forms accept `f16/bf16/f32` and signed or unsigned 16/32/64-bit integers.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL 64-bit vector has at most 32 valid lanes.
 - In the vector–scalar form, a typed scalar must match the vector element type.
   Python literals are materialized in the vector element type.
+- In SIMD mode, a double-VL `Int64` or `UInt64` vector and a matching scalar or an in-range integer literal produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes.
 
 Example:
 
@@ -618,8 +1486,8 @@ Parameters:
 Constraints:
 
 - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
-- Supports matching FP16, FP32, Int64, and UInt64 inputs, with 128, 64,
-  32, and 32 mask lanes, respectively.
+- Single-VL FP16, FP32, Int64, and UInt64 inputs use 128, 64, 32, and 32 mask
+  lanes respectively. Double-VL Int64 and UInt64 inputs use 64 mask lanes.
 
 Example:
 
@@ -656,8 +1524,8 @@ Parameters:
 Constraints:
 
 - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
-- Supports matching FP16, FP32, and Int64 inputs, with 128, 64, and 32
-  mask lanes, respectively.
+- Single-VL FP16, FP32, and Int64 inputs use 128, 64, and 32 mask lanes
+  respectively. Double-VL Int64 inputs use 64 mask lanes.
 
 Example:
 
@@ -735,6 +1603,7 @@ Parameters:
 
 Constraints:
 
+- The three inputs can be matching double-VL `Int64` or `UInt64` vectors. The result is a double-VL vector of the same type. An explicit execution mask has 64 lanes.
 - Must be called inside `@tla.kernel` and `tla.vec.func(mode="simd")`.
 - All three inputs must have the same element type and valid lane count.
 - Supports `Float16`, `BFloat16`, `Float32`, `Int16`, `UInt16`, `Int32`,
@@ -784,8 +1653,9 @@ Constraints:
 
 - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
 - Use a 128-lane mask for FP16, a 64-lane mask for FP32 or Int32,
-  or a 32-lane mask for Int64. Int64 requires a full 32-lane
-  source register. Use a mask to limit execution on partial inputs.
+  or a 32-lane mask for single-VL Int64. Single-VL Int64 requires a full 32-lane
+  source register. Double-VL Int64 uses a 64-lane mask. Use a mask
+  to limit execution on partial inputs.
 
 Example:
 
@@ -899,7 +1769,7 @@ Parameters:
 
 - `lhs` (`VectorSSA | Numeric | bool | int | float`): Left-hand operand. Required.
 - `rhs` (`VectorSSA | Numeric | bool | int | float`): Right-hand operand. Required.
-- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. SIMD only. Optional, default `None`.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. SIMD only. Optional, default `None`.
 
 Constraints:
 
@@ -909,13 +1779,16 @@ Constraints:
   (vector–vector or vector–scalar); two bare scalars are rejected.
   Accepts `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
   In vector–scalar, a typed scalar must match the vector element type;
-  Python literals are materialized in the vector element type.
-  A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+  Python literals are materialized in the vector element type. Double-VL
+  integer vectors accept a matching integer scalar or an in-range Python
+  integer literal. Floating-point literals are not accepted for this path.
+  A single-VL 64-bit vector has at most 32 valid lanes. Double-VL `Int64` and
+  `UInt64` accept a matching register pair or scalar and use a 64-lane mask.
 - SIMT (`mode="simt"`): two scalar operands emit `tla.simt_max`
   (same typed signed integers or floats; unsigned / `Bool` rejected).
-- For runtime scalar bounds in the kernel body, use Python ``max`` /
-  ``min`` (operands must share one `Numeric` type after conversion);
-  do not use ``tla.max``.
+- For runtime scalar bounds in the kernel body, use Python `max` /
+  `min` (operands must share one `Numeric` type after conversion);
+  do not use `tla.max`.
 
 Example:
 
@@ -944,7 +1817,7 @@ Parameters:
 
 - `lhs` (`VectorSSA | Numeric | bool | int | float`): Left-hand operand. Required.
 - `rhs` (`VectorSSA | Numeric | bool | int | float`): Right-hand operand. Required.
-- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. SIMD only. Optional, default `None`.
+- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. SIMD only. Optional, default `None`.
 
 Constraints:
 
@@ -954,13 +1827,16 @@ Constraints:
   (vector–vector or vector–scalar); two bare scalars are rejected.
   Accepts `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
   In vector–scalar, a typed scalar must match the vector element type;
-  Python literals are materialized in the vector element type.
-  A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+  Python literals are materialized in the vector element type. Double-VL
+  integer vectors accept a matching integer scalar or an in-range Python
+  integer literal. Floating-point literals are not accepted for this path.
+  A single-VL 64-bit vector has at most 32 valid lanes. Double-VL `Int64` and
+  `UInt64` accept a matching register pair or scalar and use a 64-lane mask.
 - SIMT (`mode="simt"`): two scalar operands emit `tla.simt_min`
   (same typed signed integers or floats; unsigned / `Bool` rejected).
-- For runtime scalar bounds in the kernel body, use Python ``min`` /
-  ``max`` (operands must share one `Numeric` type after conversion);
-  do not use ``tla.min``.
+- For runtime scalar bounds in the kernel body, use Python `min` /
+  `max` (operands must share one `Numeric` type after conversion);
+  do not use `tla.min`.
 
 Example:
 
@@ -994,10 +1870,14 @@ Parameters:
 
 Constraints:
 
+- SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+  A complex scalar can be on either side of the register. Masks count complex elements.
+  Complex division uses the default Ascend C algorithm.
+- In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Signed quotients truncate toward zero. Unsigned quotients round down.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - Both forms accept `f16/f32` and signed or unsigned 16/32/64-bit integers.
-- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+- A single-VL 64-bit vector has at most 32 valid lanes.
 - In the vector–scalar form, a typed scalar must match the vector element type.
   Python literals are materialized in the vector element type.
 

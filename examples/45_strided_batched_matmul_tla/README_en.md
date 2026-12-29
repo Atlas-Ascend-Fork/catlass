@@ -15,27 +15,29 @@
 - Execute the operator.
 
 ```bash
-# Compile a specified test case.
+# Compile both variants.
 bash scripts/build.sh 45_strided_batched_matmul_tla
+bash scripts/build.sh 45_strided_transposed_batched_matmul_tla
 cd output/bin
 # Basic usage: Executable file name batch_axis | m_axis | n_axis | k_axis | Device_ID
 # The device ID is optional. The default value is 0.
 ./45_strided_batched_matmul_tla 5 256 512 1024 0
+./45_strided_transposed_batched_matmul_tla 5 256 512 1024 0
 ```
 
 ## Batch-axis layout
 
-The physical batch-axis position of A and B is selected by compile-time constants in the source:
+The physical batch-axis position of A and B is selected at compile time. The basic target uses:
 
 ```cpp
-constexpr bool transA = true;
+constexpr bool transA = false;
 constexpr bool transB = false;
 ```
 
 - `false`: the batch axis is leading, for example `(B,M,K)` for A and `(B,K,N)` for B.
 - `true`: the batch axis is placed between the matrix axes, for example `(M,B,K)` for A and `(K,B,N)` for B.
 
-Rebuild the same target after changing the constants to cover all NN, NT, TN, and TT batch-axis layouts.
+The `45_strided_transposed_batched_matmul_tla` target defines `ENABLE_TRANS_A`, so `transA` is `true` and `transB` remains `false`. Other combinations require source changes and recompilation.
 
 ```bash
 # Layout customization (Supports row/col, case-insensitive; optional, defaults to row row)
@@ -58,10 +60,10 @@ Rebuild the same target after changing the constants to cover all NN, NT, TN, an
 ./45_strided_batched_matmul_tla 5 256 512 1024 0 1100 600 600
 #
 # Specifying leading dimensions along with batch strides (supports inter-batch padding)
-./45_strided_batched_matmul_tla 5 256 512 1024 0 1100 600 600 300000 400000 500000
+./45_strided_batched_matmul_tla 5 256 512 1024 0 1100 600 600 300000 614312 153512
 
 # Mixed layout and stride usage (layoutA/layoutB must be placed as the last two parameters on the command line)
-./45_strided_batched_matmul_tla 5 256 512 1024 0 1100 600 600 300000 400000 500000 col row
+./45_strided_batched_matmul_tla 5 256 512 1024 0 1100 600 600 1125556 614312 153512 col row
 ```
 
 If the following result is displayed, precision verification is successful.

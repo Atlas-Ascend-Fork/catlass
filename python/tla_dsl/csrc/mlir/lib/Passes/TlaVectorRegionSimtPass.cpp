@@ -75,6 +75,24 @@ using LowerBlockDimPattern = LowerSimtTripleOpPattern<
     ::tla::ThreadBlockDimOp, hivm_regbaseintrins::BlockDimXOp, hivm_regbaseintrins::BlockDimYOp,
     hivm_regbaseintrins::BlockDimZOp>;
 
+// Fold before outlining, while each query still has its own launch geometry.
+static void foldKnownThreadBlockDims(func::FuncOp funcOp)
+{
+    funcOp.walk([](::tla::ThreadBlockDimOp op) {
+        auto region = op->getParentOfType<::tla::VecFuncOp>();
+        if (!region || !isSimtVecFunc(region))
+            return;
+        // VecFuncOp::verify guarantees three positive extents within the thread limit.
+        auto dims = region->getAttrOfType<DenseI64ArrayAttr>("thread_block_dim");
+        OpBuilder builder(op);
+        for (auto [result, extent] : llvm::zip_equal(op->getResults(), dims.asArrayRef())) {
+            if (!result.use_empty())
+                result.replaceAllUsesWith(builder.create<arith::ConstantIntOp>(op.getLoc(), extent, 32));
+        }
+        op.erase();
+    });
+}
+
 // ---------------------------------------------------------------------------
 // SIMT vec.func outlining
 //
@@ -124,17 +142,21 @@ static bool isDefinedOutside(Value value, Region& region)
 static void rebuildOutsideAtomicPtrsInside(::tla::VecFuncOp vecFuncOp)
 {
     Region& region = vecFuncOp.getBody();
-    SmallVector<::tla::SimtAtomicAddOp, 8> atomics;
-    region.walk([&](::tla::SimtAtomicAddOp op) { atomics.push_back(op); });
-    for (::tla::SimtAtomicAddOp op : atomics) {
-        Value pointer = op.getPtr();
+    SmallVector<Operation*, 8> atomics;
+    region.walk([&](Operation* op) {
+        if (isa<::tla::SimtAtomicAddOp, ::tla::SimtAtomicSubOp, ::tla::SimtAtomicMaxOp, ::tla::SimtAtomicCasOp,
+                ::tla::SimtAtomicOrOp, ::tla::SimtAtomicExchOp>(op))
+            atomics.push_back(op);
+    });
+    for (Operation* op : atomics) {
+        Value pointer = op->getOperand(0);
         if (!isDefinedOutside(pointer, region))
             continue;
         auto intToPtr = pointer.getDefiningOp<::tla::IntToPtrOp>();
         if (!intToPtr)
             continue;
         OpBuilder builder(op);
-        Value rebuilt = builder.create<::tla::IntToPtrOp>(op.getLoc(), pointer.getType(), intToPtr.getAddr());
+        Value rebuilt = builder.create<::tla::IntToPtrOp>(op->getLoc(), pointer.getType(), intToPtr.getAddr());
         op->setOperand(0, rebuilt);
     }
 }
@@ -289,6 +311,10 @@ static std::string memrefAddressSpaceName(MemRefType type)
                 return "l0c";
             case hivm::AddressSpace::UB:
                 return "ub";
+            case hivm::AddressSpace::FixBUF:
+                return "fixbuf";
+            case hivm::AddressSpace::SSBUF:
+                return "ssbuf";
             case hivm::AddressSpace::BiasBUF:
                 return "biasbuf";
         }
@@ -499,8 +525,125 @@ static void lowerSimtUnaryIn(func::FuncOp vf, bool promoteBF16 = true)
     }
 }
 
+// floor and roundeven cannot ride `math`: math.floor lowers to a libm `floorf`
+// call and math.roundeven to a libm `roundevenf` call, both of which leave
+// undefined symbols at device link. The regbase intrinsics select directly and
+// keep the native f16/bf16 width.
+template <typename TlaOpTy, typename IntrinF32Op, typename IntrinF16Op, typename IntrinBF16Op>
+static LogicalResult lowerSimtRegbaseUnaryIn(func::FuncOp vf)
+{
+    SmallVector<TlaOpTy, 8> ops;
+    vf.walk([&](TlaOpTy op) { ops.push_back(op); });
+    for (TlaOpTy op : ops) {
+        OpBuilder builder(op);
+        Location loc = op.getLoc();
+        Type resultType = op.getResult().getType();
+        Value operand = op.getOperand();
+        Value lowered;
+        if (resultType.isF32()) {
+            lowered = builder.create<IntrinF32Op>(loc, resultType, operand).getResult();
+        } else if (resultType.isF16()) {
+            lowered = builder.create<IntrinF16Op>(loc, resultType, operand).getResult();
+        } else if (resultType.isBF16()) {
+            lowered = builder.create<IntrinBF16Op>(loc, resultType, operand).getResult();
+        } else {
+            return op.emitOpError() << "requires f16, f32, or bf16 element type, got " << resultType;
+        }
+        op.getResult().replaceAllUsesWith(lowered);
+        op.erase();
+    }
+    return success();
+}
+
+static LogicalResult lowerSimtFloorIn(func::FuncOp vf)
+{
+    return lowerSimtRegbaseUnaryIn<
+        ::tla::SimtFloorOp, hivm_regbaseintrins::FloorOpF32, hivm_regbaseintrins::FloorOpF16,
+        hivm_regbaseintrins::FloorOpBF16>(vf);
+}
+
+// trunc is x > 0 ? floor(x) : ceil(x). HIVM has no standalone truncate
+// intrinsic, so pick between the regbase floor and ceil intrinsics with a
+// comparison. NaN compares false and takes ceil: f32 and non-saturating
+// f16/bf16 keep NaN, while saturating f16/bf16 return 0. A result that rounds
+// to zero is +0.0 on this path, including -0.0 and negative fractions (the
+// zero sign is not preserved).
+static LogicalResult lowerSimtTruncIn(func::FuncOp vf)
+{
+    SmallVector<::tla::SimtTruncOp, 8> ops;
+    vf.walk([&](::tla::SimtTruncOp op) { ops.push_back(op); });
+    for (::tla::SimtTruncOp op : ops) {
+        OpBuilder builder(op);
+        Location loc = op.getLoc();
+        Type resultType = op.getResult().getType();
+        Value operand = op.getOperand();
+        Value floorValue;
+        Value ceilValue;
+        if (resultType.isF32()) {
+            floorValue = builder.create<hivm_regbaseintrins::FloorOpF32>(loc, resultType, operand).getResult();
+            ceilValue = builder.create<hivm_regbaseintrins::CeilOpF32>(loc, resultType, operand).getResult();
+        } else if (resultType.isF16()) {
+            floorValue = builder.create<hivm_regbaseintrins::FloorOpF16>(loc, resultType, operand).getResult();
+            ceilValue = builder.create<hivm_regbaseintrins::CeilOpF16>(loc, resultType, operand).getResult();
+        } else if (resultType.isBF16()) {
+            floorValue = builder.create<hivm_regbaseintrins::FloorOpBF16>(loc, resultType, operand).getResult();
+            ceilValue = builder.create<hivm_regbaseintrins::CeilOpBF16>(loc, resultType, operand).getResult();
+        } else {
+            return op.emitOpError() << "requires f16, f32, or bf16 element type, got " << resultType;
+        }
+        Value zero = builder.create<arith::ConstantOp>(loc, builder.getFloatAttr(resultType, 0.0)).getResult();
+        Value isPositive = builder.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OGT, operand, zero).getResult();
+        Value lowered = builder.create<arith::SelectOp>(loc, isPositive, floorValue, ceilValue).getResult();
+        op.getResult().replaceAllUsesWith(lowered);
+        op.erase();
+    }
+    return success();
+}
+
+// roundeven follows the same regbase route as floor: hivmc has no math.rint,
+// and math.roundeven becomes a libm `roundevenf` call that leaves an undefined
+// symbol at device link.
+static LogicalResult lowerSimtRoundevenIn(func::FuncOp vf)
+{
+    return lowerSimtRegbaseUnaryIn<
+        ::tla::SimtRoundevenOp, hivm_regbaseintrins::RintOpF32, hivm_regbaseintrins::RintOpF16,
+        hivm_regbaseintrins::RintOpBF16>(vf);
+}
+
+// round cannot ride `math`: `math.round` lowers to a libm `roundf` call that
+// leaves an undefined symbol at device link. Emit the LLVM intrinsic directly
+// so it selects inline; the intrinsic rounds midpoints away from zero.
+static LogicalResult lowerSimtRoundIn(func::FuncOp vf)
+{
+    SmallVector<::tla::SimtRoundOp, 8> ops;
+    vf.walk([&](::tla::SimtRoundOp op) { ops.push_back(op); });
+    for (::tla::SimtRoundOp op : ops) {
+        OpBuilder builder(op);
+        Location loc = op.getLoc();
+        Type resultType = op.getResult().getType();
+        Value operand = op.getOperand();
+        const char* intrinsic = nullptr;
+        if (resultType.isF32()) {
+            intrinsic = "llvm.hivm.round.f";
+        } else if (resultType.isF16()) {
+            intrinsic = "llvm.hivm.round.h";
+        } else if (resultType.isBF16()) {
+            intrinsic = "llvm.hivm.round.y";
+        } else {
+            return op.emitOpError() << "requires f16, f32, or bf16 element type, got " << resultType;
+        }
+        Value lowered =
+            builder
+                .create<LLVM::CallIntrinsicOp>(loc, resultType, builder.getStringAttr(intrinsic), ValueRange{operand})
+                .getResult(0);
+        op.getResult().replaceAllUsesWith(lowered);
+        op.erase();
+    }
+    return success();
+}
+
 // Lower every tla.simt_* arithmetic op in the outlined vector function.
-static void lowerSimtArithmeticIn(func::FuncOp vf)
+static LogicalResult lowerSimtArithmeticIn(func::FuncOp vf)
 {
     lowerSimtBinaryIn<::tla::SimtAddOp, arith::AddFOp, arith::AddIOp>(vf);
     lowerSimtBinaryIn<::tla::SimtSubOp, arith::SubFOp, arith::SubIOp>(vf);
@@ -531,6 +674,24 @@ static void lowerSimtArithmeticIn(func::FuncOp vf)
     lowerSimtUnaryIn<::tla::SimtExpOp, math::ExpOp>(vf);
     lowerSimtUnaryIn<::tla::SimtAbsOp, math::AbsFOp>(vf, /*promoteBF16=*/false);
 
+    SmallVector<::tla::SimtCeilOp, 4> ceilOps;
+    vf.walk([&](::tla::SimtCeilOp op) { ceilOps.push_back(op); });
+    for (::tla::SimtCeilOp op : ceilOps) {
+        OpBuilder builder(op);
+        Location loc = op.getLoc();
+        Value operand = op.getOperand();
+        Type dtype = operand.getType();
+        Value result;
+        if (dtype.isF16())
+            result = builder.create<hivm_regbaseintrins::CeilOpF16>(loc, dtype, operand).getRes();
+        else if (dtype.isBF16())
+            result = builder.create<hivm_regbaseintrins::CeilOpBF16>(loc, dtype, operand).getRes();
+        else
+            result = builder.create<hivm_regbaseintrins::CeilOpF32>(loc, dtype, operand).getRes();
+        op.getResult().replaceAllUsesWith(result);
+        op.erase();
+    }
+
     // log goes straight to the LLVM intrinsic: math.log would be expanded by
     // convert-hivm-to-std into a vln_1d_float call that the c310 bitcode does
     // not export.
@@ -547,6 +708,14 @@ static void lowerSimtArithmeticIn(func::FuncOp vf)
         op.getResult().replaceAllUsesWith(lowered);
         op.erase();
     }
+
+    if (failed(lowerSimtFloorIn(vf)))
+        return failure();
+    if (failed(lowerSimtTruncIn(vf)))
+        return failure();
+    if (failed(lowerSimtRoundevenIn(vf)))
+        return failure();
+    return lowerSimtRoundIn(vf);
 }
 
 // Declare (once) a per-thread bitcode helper and mark it as a SIMT callable so
@@ -564,6 +733,44 @@ static func::FuncOp getOrCreateSimtCallee(ModuleOp module, StringRef name, TypeR
     func->setAttr(hivm::TFuncCoreTypeAttr::name, hivm::TFuncCoreTypeAttr::get(ctx, hivm::TFuncCoreType::AIV));
     func->setAttr(hivm_regbaseintrins::kDavinciCallingConvAttrName, hivm_regbaseintrins::SIMT_CallableAttr::get(ctx));
     return func;
+}
+
+static void lowerSimtMulHiIn(func::FuncOp vf)
+{
+    SmallVector<::tla::SimtMulHiOp, 4> ops;
+    vf.walk([&](::tla::SimtMulHiOp op) { ops.push_back(op); });
+    ModuleOp module = vf->getParentOfType<ModuleOp>();
+    for (::tla::SimtMulHiOp op : ops) {
+        Type type = op.getResult().getType();
+        StringRef suffix =
+            type.isInteger(32) ? (op.getIsUnsigned() ? "u32" : "s32") : (op.getIsUnsigned() ? "u64" : "s64");
+        std::string name = ("_mlir_ciface_tla_simt_mul_hi_" + suffix).str();
+        auto callee = getOrCreateSimtCallee(module, name, TypeRange{type, type}, TypeRange{type});
+        OpBuilder builder(op);
+        auto call = builder.create<func::CallOp>(op.getLoc(), callee, op->getOperands());
+        op.getResult().replaceAllUsesWith(call.getResult(0));
+        op.erase();
+    }
+}
+
+// Per-thread population count. The operand width selects the unsigned Ascend C
+// __popc overload; the result is always i32.
+static void lowerArchPopcIn(func::FuncOp vf)
+{
+    ModuleOp module = vf->getParentOfType<ModuleOp>();
+    SmallVector<::tla::ArchPopcOp, 4> ops;
+    vf.walk([&](::tla::ArchPopcOp op) { ops.push_back(op); });
+    for (::tla::ArchPopcOp op : ops) {
+        Value value = op.getValue();
+        const char* name =
+            value.getType().isInteger(32) ? "_mlir_ciface_tla_simt_popc_u32" : "_mlir_ciface_tla_simt_popc_u64";
+        auto callee =
+            getOrCreateSimtCallee(module, name, TypeRange{value.getType()}, TypeRange{op.getResult().getType()});
+        OpBuilder builder(op);
+        auto call = builder.create<func::CallOp>(op.getLoc(), callee, ValueRange{value});
+        op.getResult().replaceAllUsesWith(call.getResult(0));
+        op.erase();
+    }
 }
 
 // Lower the per-thread fast unsigned division/remainder pair to the bitcode
@@ -598,6 +805,63 @@ static void lowerSimtFastDivIn(func::FuncOp vf)
             ValueRange{op.getDividend(), op.getDivisor(), op.getMagic(), op.getShift()}, op.getResult());
 }
 
+template <typename OpTy>
+static void lowerSimtTypedMathIn(func::FuncOp vf, StringRef stem)
+{
+    auto module = vf->getParentOfType<ModuleOp>();
+    vf.walk([&](OpTy op) {
+        Type type = op.getResult().getType();
+        StringRef suffix = type.isBF16() ? "_bf16" : type.isF16() ? "_f16" : "_f32";
+        auto name = (stem + suffix).str();
+        auto callee = getOrCreateSimtCallee(module, name, op->getOperandTypes(), op->getResultTypes());
+        OpBuilder builder(op);
+        auto call = builder.create<func::CallOp>(op.getLoc(), callee, op->getOperands());
+        op.getResult().replaceAllUsesWith(call.getResult(0));
+        op.erase();
+    });
+}
+
+// Use the native half helper for f16 and the f32 helper for bf16 and f32.
+template <typename OpTy>
+static void lowerSimtBitcodeUnaryIn(func::FuncOp vf, StringRef stem)
+{
+    auto module = vf->getParentOfType<ModuleOp>();
+    SmallVector<OpTy, 4> ops;
+    vf.walk([&](OpTy op) { ops.push_back(op); });
+    for (OpTy op : ops) {
+        OpBuilder builder(op);
+        Location loc = op.getLoc();
+        Value operand = promoteForSimtMath(builder, loc, op.getOperand());
+        Type type = operand.getType();
+        StringRef suffix = type.isF16() ? "_f16" : "_f32";
+        auto name = (stem + suffix).str();
+        auto callee = getOrCreateSimtCallee(module, name, TypeRange{type}, TypeRange{type});
+        auto call = builder.create<func::CallOp>(loc, callee, ValueRange{operand});
+        Value result = demoteAfterSimtMath(builder, loc, call.getResult(0), op.getResult().getType());
+        op.getResult().replaceAllUsesWith(result);
+        op.erase();
+    }
+}
+
+// Call the helper with the operand's original floating-point type.
+template <typename OpTy>
+static void lowerSimtNativeBitcodeUnaryIn(func::FuncOp vf, StringRef stem)
+{
+    auto module = vf->getParentOfType<ModuleOp>();
+    SmallVector<OpTy, 4> ops;
+    vf.walk([&](OpTy op) { ops.push_back(op); });
+    for (OpTy op : ops) {
+        auto type = op.getOperand().getType();
+        StringRef suffix = type.isBF16() ? "_bf16" : type.isF16() ? "_f16" : "_f32";
+        auto name = (stem + suffix).str();
+        auto callee = getOrCreateSimtCallee(module, name, TypeRange{type}, op->getResultTypes());
+        OpBuilder builder(op);
+        auto call = builder.create<func::CallOp>(op.getLoc(), callee, ValueRange{op.getOperand()});
+        op.getResult().replaceAllUsesWith(call.getResult(0));
+        op.erase();
+    }
+}
+
 // Raw device pointer for a memref, the three steps the SIMT ABI expects.
 static Value memrefToRawPointer(OpBuilder& builder, Location loc, Value memref, int addressSpace)
 {
@@ -607,9 +871,10 @@ static Value memrefToRawPointer(OpBuilder& builder, Location loc, Value memref, 
     return builder.create<LLVM::IntToPtrOp>(loc, ptrType, asI64);
 }
 
-// The suffix the atom unit's type takes in the intrinsic name. Unsigned adds use
-// the signed form: addition is bit-identical, and the atom unit has no separate
-// unsigned add.
+// The suffix the atom unit's type takes in the intrinsic name. Unsigned adds and
+// subtracts use the signed form: both operations are bit-identical, and the atom
+// unit has no separate unsigned add/sub. Max compares values, so unsigned max
+// must use the u32/u64 token.
 static std::optional<StringRef> simtAtomicAddTypeToken(Type elementType)
 {
     if (auto integer = dyn_cast<IntegerType>(elementType)) {
@@ -628,61 +893,72 @@ static std::optional<StringRef> simtAtomicAddTypeToken(Type elementType)
     return std::nullopt;
 }
 
-// A per-thread atomic add becomes llvm.hivm.atom.ADD.<G|S>.<type> at the address
+static std::optional<StringRef> simtAtomicMaxTypeToken(Type elementType)
+{
+    if (auto integer = dyn_cast<IntegerType>(elementType)) {
+        bool useUnsigned = integer.isUnsigned();
+        if (integer.getWidth() == 32)
+            return useUnsigned ? "u32" : "s32";
+        if (integer.getWidth() == 64)
+            return useUnsigned ? "u64" : "s64";
+        return std::nullopt;
+    }
+    if (elementType.isF32())
+        return "fp32";
+    if (elementType.isF16())
+        return "fp16";
+    if (elementType.isBF16())
+        return "bf16";
+    return std::nullopt;
+}
+
+// Compare-and-swap and exchange type suffixes carry both signed and unsigned
+// integer forms (s32/u32/s64/u64) plus fp32.
+static std::optional<StringRef> simtAtomicCasTypeToken(Type elementType)
+{
+    if (auto integer = dyn_cast<IntegerType>(elementType)) {
+        bool isUnsigned = integer.isUnsigned();
+        if (integer.getWidth() == 32)
+            return isUnsigned ? "u32" : "s32";
+        if (integer.getWidth() == 64)
+            return isUnsigned ? "u64" : "s64";
+        return std::nullopt;
+    }
+    if (elementType.isF32())
+        return "fp32";
+    return std::nullopt;
+}
+
+// Atomic OR is bitwise, so the signed and unsigned integer forms differ only
+// in their type suffix; the OR atom unit has s32/u32/s64/u64 forms only.
+static std::optional<StringRef> simtAtomicOrTypeToken(Type elementType)
+{
+    if (auto integer = dyn_cast<IntegerType>(elementType)) {
+        bool isUnsigned = integer.isUnsigned();
+        if (integer.getWidth() == 32)
+            return isUnsigned ? "u32" : "s32";
+        if (integer.getWidth() == 64)
+            return isUnsigned ? "u64" : "s64";
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+// A per-thread atomic becomes llvm.hivm.atom.<KIND>.<G|S>.<type> at the address
 // the caller computed. The address is rebuilt here rather than carried across the
 // launch: a !tla.ptr cannot cross the region boundary, so the chain's root is
 // either a captured tensor (tensor_ptr, whose memref parameter is the very
 // pointer the launch passes) or a captured integer address (inttoptr). The
 // offsets between the root and the atomic are folded into one byte offset, each
 // ptr_add scaled by the pointee type it was written against.
-//
-// The atom instruction is fetching, so the old value rides the intrinsic result;
-// for f16/bf16 that hardware value is not the original element, and the frontend
-// drops it for those types.
-static LogicalResult lowerSimtAtomicAdd(OpBuilder& builder, ::tla::SimtAtomicAddOp op)
+static FailureOr<Value> buildSimtAtomicPointer(
+    OpBuilder& builder, Operation* op, Value ptr, int addressSpace, int64_t elementBytes, StringRef opName)
 {
-    Location loc = op.getLoc();
-    auto ptrType = dyn_cast<::tla::PtrType>(op.getPtr().getType());
-    if (!ptrType)
-        return op.emitOpError("tla.simt_atomic_add pointer did not survive as !tla.ptr"), failure();
-
-    int addressSpace;
-    switch (ptrType.getAddrspace()) {
-        case AddressSpace::gm:
-            addressSpace = kSimtGmAddressSpace;
-            break;
-        case AddressSpace::ub:
-            addressSpace = kSimtUbAddressSpace;
-            break;
-        default:
-            return op.emitOpError("tla.simt_atomic_add pointer must be in gm or ub, got ")
-                       << stringifyAddressSpace(ptrType.getAddrspace()),
-                   failure();
-    }
-
-    Type elementType = ptrType.getPointee();
-    std::optional<StringRef> typeToken = simtAtomicAddTypeToken(elementType);
-    if (!typeToken)
-        return op.emitOpError() << "unsupported atomic add element type " << elementType, failure();
-    int64_t elementBytes = getByteSizeOfFixedWidthScalarType(elementType);
-    if (elementBytes <= 0)
-        return op.emitOpError() << "atomic add element type " << elementType << " has no fixed byte width", failure();
-
-    // The LLVM dialect has no unsigned integers; carry the bits in the signless
-    // storage type. arith.bitcast rejects unsigned operands, so this is the same
-    // unrealized cast the unsigned scalar load/store path uses.
-    Type storageType = elementType;
-    if (auto integer = dyn_cast<IntegerType>(elementType))
-        storageType = builder.getIntegerType(integer.getWidth());
-    Value value = op.getValue();
-    if (value.getType() != storageType)
-        value = builder.create<mlir::UnrealizedConversionCastOp>(loc, TypeRange{storageType}, ValueRange{value})
-                    .getResult(0);
-
+    Location loc = op->getLoc();
     // Walk the chain back to its root, summing the offsets on the way as bytes:
     // a recast in the middle changes the element unit, so each ptr_add is scaled
     // by the pointee type it was written against.
-    Value base = op.getPtr();
+    Value base = ptr;
     Value byteOffset;
     while (true) {
         if (auto add = base.getDefiningOp<::tla::PtrAddOp>()) {
@@ -690,7 +966,7 @@ static LogicalResult lowerSimtAtomicAdd(OpBuilder& builder, ::tla::SimtAtomicAdd
             if (auto addPtrType = dyn_cast<::tla::PtrType>(add.getPtr().getType()))
                 addBytes = getByteSizeOfFixedWidthScalarType(addPtrType.getPointee());
             if (addBytes <= 0)
-                return op.emitOpError("tla.ptr_add pointee has no fixed byte width"), failure();
+                return op->emitOpError("tla.ptr_add pointee has no fixed byte width"), failure();
             Value step = castValueToI64(builder, loc, add.getOffset());
             if (addBytes != 1) {
                 Value scale = builder.create<arith::ConstantIntOp>(loc, addBytes, 64);
@@ -715,27 +991,92 @@ static LogicalResult lowerSimtAtomicAdd(OpBuilder& builder, ::tla::SimtAtomicAdd
         // the view start, so read that parameter directly.
         Value param = ptrWithCoord->getOperand(0);
         if (!isa<MemRefType>(param.getType()))
-            return op.emitOpError("tla.simt_atomic_add ptr_with_coord source did not map to a memref parameter"),
-                   failure();
+            return op->emitOpError() << opName << " ptr_with_coord source did not map to a memref parameter", failure();
         pointer = memrefToRawPointer(builder, loc, param, addressSpace);
     } else if (auto intToPtr = base.getDefiningOp<::tla::IntToPtrOp>()) {
         pointer = builder.create<LLVM::IntToPtrOp>(loc, pointerType, intToPtr.getAddr());
     } else {
-        return op.emitOpError(
-                   "tla.simt_atomic_add pointer must come from tla.tensor_ptr_with_coord or "
-                   "tla.inttoptr inside the region"),
+        return op->emitOpError()
+                   << opName << " pointer must come from tla.tensor_ptr_with_coord or tla.inttoptr inside the region",
                failure();
     }
 
     if (byteOffset)
         pointer = builder.create<LLVM::GEPOp>(loc, pointerType, builder.getI8Type(), pointer, ValueRange{byteOffset});
+    return pointer;
+}
+
+// Every per-thread atomic becomes llvm.hivm.atom.<KIND>.<G|S>.<type> at the
+// address the caller computed. The atom instruction is fetching, so the old
+// value rides the intrinsic result; for f16/bf16 that hardware value is not the
+// original element, and the frontend drops it for those types. Unsigned
+// operand bits are carried in the signless storage type the LLVM dialect uses.
+static LogicalResult lowerSimtAtomicRmw(
+    OpBuilder& builder, Operation* op, Value ptr, ValueRange operands, StringRef opName, StringRef kindLabel,
+    StringRef intrinsicKind, std::optional<StringRef> (*typeTokenFn)(Type))
+{
+    Location loc = op->getLoc();
+    auto ptrType = dyn_cast<::tla::PtrType>(ptr.getType());
+    if (!ptrType)
+        return op->emitOpError() << opName << " pointer did not survive as !tla.ptr", failure();
+
+    int addressSpace;
+    switch (ptrType.getAddrspace()) {
+        case AddressSpace::gm:
+            addressSpace = kSimtGmAddressSpace;
+            break;
+        case AddressSpace::ub:
+            addressSpace = kSimtUbAddressSpace;
+            break;
+        default:
+            return op->emitOpError() << opName << " pointer must be in gm or ub, got "
+                                     << stringifyAddressSpace(ptrType.getAddrspace()),
+                   failure();
+    }
+
+    Type elementType = ptrType.getPointee();
+    std::optional<StringRef> typeToken = typeTokenFn(elementType);
+    if (!typeToken)
+        return op->emitOpError() << "unsupported " << kindLabel << " element type " << elementType, failure();
+    // The UB (S) atom unit has no 64-bit forms; the verifier already rejects
+    // them, keep a fallback here.
+    if (auto integer = dyn_cast<IntegerType>(elementType);
+        integer && integer.getWidth() == 64 && addressSpace != kSimtGmAddressSpace)
+        return op->emitOpError() << "64-bit " << kindLabel << " is only supported on gm pointers", failure();
+    int64_t elementBytes = getByteSizeOfFixedWidthScalarType(elementType);
+    if (elementBytes <= 0)
+        return op->emitOpError() << kindLabel << " element type " << elementType << " has no fixed byte width",
+               failure();
+
+    // The LLVM dialect has no unsigned integers; carry the bits in the signless
+    // storage type. arith.bitcast rejects unsigned operands, so this is the same
+    // unrealized cast the unsigned scalar load/store path uses.
+    Type storageType = elementType;
+    if (auto integer = dyn_cast<IntegerType>(elementType))
+        storageType = builder.getIntegerType(integer.getWidth());
+    SmallVector<Value, 2> convertedOperands;
+    for (Value operand : operands) {
+        if (operand.getType() != storageType)
+            operand = builder.create<mlir::UnrealizedConversionCastOp>(loc, TypeRange{storageType}, ValueRange{operand})
+                          .getResult(0);
+        convertedOperands.push_back(operand);
+    }
+
+    FailureOr<Value> pointer = buildSimtAtomicPointer(builder, op, ptr, addressSpace, elementBytes, opName);
+    if (failed(pointer))
+        return failure();
     // 0 is L2_CACHE_HINT_NORMAL_FV, the cache hint the DPX lowering uses.
     Value cacheHint = builder.create<arith::ConstantOp>(loc, builder.getI32IntegerAttr(0));
-    std::string intrinsic =
-        ("llvm.hivm.atom.ADD." + Twine(addressSpace == kSimtGmAddressSpace ? "G" : "S") + "." + *typeToken).str();
+    std::string intrinsic = ("llvm.hivm.atom." + Twine(intrinsicKind) + "." +
+                             Twine(addressSpace == kSimtGmAddressSpace ? "G" : "S") + "." + *typeToken)
+                                .str();
+    SmallVector<Value, 4> intrinsicOperands;
+    intrinsicOperands.push_back(*pointer);
+    intrinsicOperands.append(convertedOperands.begin(), convertedOperands.end());
+    intrinsicOperands.push_back(cacheHint);
     Value oldValue = builder
                          .create<LLVM::CallIntrinsicOp>(
-                             loc, storageType, builder.getStringAttr(intrinsic), ValueRange{pointer, value, cacheHint})
+                             loc, storageType, builder.getStringAttr(intrinsic), ValueRange(intrinsicOperands))
                          .getResult(0);
     // The intrinsic returns the signless storage type; consumers still expect the
     // declared pointee, so unsigned results need the bridge back, as in the
@@ -743,8 +1084,50 @@ static LogicalResult lowerSimtAtomicAdd(OpBuilder& builder, ::tla::SimtAtomicAdd
     if (oldValue.getType() != elementType)
         oldValue = builder.create<mlir::UnrealizedConversionCastOp>(loc, TypeRange{elementType}, ValueRange{oldValue})
                        .getResult(0);
-    op.getResult().replaceAllUsesWith(oldValue);
+    op->getResult(0).replaceAllUsesWith(oldValue);
     return success();
+}
+
+static LogicalResult lowerSimtAtomicAdd(OpBuilder& builder, ::tla::SimtAtomicAddOp op)
+{
+    return lowerSimtAtomicRmw(
+        builder, op, op.getPtr(), ValueRange{op.getValue()}, "tla.simt_atomic_add", "atomic add", "ADD",
+        simtAtomicAddTypeToken);
+}
+
+static LogicalResult lowerSimtAtomicSub(OpBuilder& builder, ::tla::SimtAtomicSubOp op)
+{
+    return lowerSimtAtomicRmw(
+        builder, op, op.getPtr(), ValueRange{op.getValue()}, "tla.simt_atomic_sub", "atomic sub", "SUB",
+        simtAtomicAddTypeToken);
+}
+
+static LogicalResult lowerSimtAtomicMax(OpBuilder& builder, ::tla::SimtAtomicMaxOp op)
+{
+    return lowerSimtAtomicRmw(
+        builder, op, op.getPtr(), ValueRange{op.getValue()}, "tla.simt_atomic_max", "atomic max", "MAX",
+        simtAtomicMaxTypeToken);
+}
+
+static LogicalResult lowerSimtAtomicCas(OpBuilder& builder, ::tla::SimtAtomicCasOp op)
+{
+    return lowerSimtAtomicRmw(
+        builder, op, op.getPtr(), ValueRange{op.getCompare(), op.getValue()}, "tla.simt_atomic_cas", "atomic cas",
+        "CAS", simtAtomicCasTypeToken);
+}
+
+static LogicalResult lowerSimtAtomicOr(OpBuilder& builder, ::tla::SimtAtomicOrOp op)
+{
+    return lowerSimtAtomicRmw(
+        builder, op, op.getPtr(), ValueRange{op.getValue()}, "tla.simt_atomic_or", "atomic or", "OR",
+        simtAtomicOrTypeToken);
+}
+
+static LogicalResult lowerSimtAtomicExch(OpBuilder& builder, ::tla::SimtAtomicExchOp op)
+{
+    return lowerSimtAtomicRmw(
+        builder, op, op.getPtr(), ValueRange{op.getValue()}, "tla.simt_atomic_exch", "atomic exch", "EXCH",
+        simtAtomicCasTypeToken);
 }
 
 // tla.arch.sync_threads is a block-wide barrier between the threads of a SIMT
@@ -1253,11 +1636,33 @@ public:
         lowerSimtTripleOpsIn<
             ::tla::ThreadIdxOp, hivm_regbaseintrins::ThreadIdXOp, hivm_regbaseintrins::ThreadIdYOp,
             hivm_regbaseintrins::ThreadIdZOp>(vf);
-        lowerSimtTripleOpsIn<
-            ::tla::ThreadBlockDimOp, hivm_regbaseintrins::BlockDimXOp, hivm_regbaseintrins::BlockDimYOp,
-            hivm_regbaseintrins::BlockDimZOp>(vf);
-        lowerSimtArithmeticIn(vf);
+        if (failed(lowerSimtArithmeticIn(vf)))
+            return failure();
+        lowerSimtNativeBitcodeUnaryIn<::tla::SimtLog1pOp>(vf, "_mlir_ciface_tla_simt_log1p");
+        lowerSimtNativeBitcodeUnaryIn<::tla::SimtRsqrtOp>(vf, "_mlir_ciface_tla_simt_rsqrt");
+        lowerSimtMulHiIn(vf);
+        lowerArchPopcIn(vf);
         lowerSimtFastDivIn(vf);
+        lowerSimtTypedMathIn<::tla::SimtFmaOp>(vf, "_mlir_ciface_tla_simt_fma");
+        lowerSimtTypedMathIn<::tla::SimtRemOp>(vf, "_mlir_ciface_tla_simt_rem");
+        lowerSimtBitcodeUnaryIn<::tla::SimtSinOp>(vf, "_mlir_ciface_tla_simt_sin");
+        lowerSimtBitcodeUnaryIn<::tla::SimtCosOp>(vf, "_mlir_ciface_tla_simt_cos");
+        lowerSimtBitcodeUnaryIn<::tla::SimtTanOp>(vf, "_mlir_ciface_tla_simt_tan");
+        lowerSimtBitcodeUnaryIn<::tla::SimtAsinOp>(vf, "_mlir_ciface_tla_simt_asin");
+        lowerSimtBitcodeUnaryIn<::tla::SimtAcosOp>(vf, "_mlir_ciface_tla_simt_acos");
+        lowerSimtBitcodeUnaryIn<::tla::SimtAtanOp>(vf, "_mlir_ciface_tla_simt_atan");
+        lowerSimtBitcodeUnaryIn<::tla::SimtSinhOp>(vf, "_mlir_ciface_tla_simt_sinh");
+        lowerSimtBitcodeUnaryIn<::tla::SimtCoshOp>(vf, "_mlir_ciface_tla_simt_cosh");
+        lowerSimtBitcodeUnaryIn<::tla::SimtTanhOp>(vf, "_mlir_ciface_tla_simt_tanh");
+        lowerSimtBitcodeUnaryIn<::tla::SimtErfcOp>(vf, "_mlir_ciface_tla_simt_erfc");
+        lowerSimtBitcodeUnaryIn<::tla::SimtErfinvOp>(vf, "_mlir_ciface_tla_simt_erfinv");
+        lowerSimtBitcodeUnaryIn<::tla::SimtExpm1Op>(vf, "_mlir_ciface_tla_simt_expm1");
+        lowerSimtNativeBitcodeUnaryIn<::tla::SimtSignbitOp>(vf, "_mlir_ciface_tla_simt_signbit");
+        lowerSimtNativeBitcodeUnaryIn<::tla::SimtLog2Op>(vf, "_mlir_ciface_tla_simt_log2");
+        lowerSimtNativeBitcodeUnaryIn<::tla::SimtLog10Op>(vf, "_mlir_ciface_tla_simt_log10");
+        lowerSimtNativeBitcodeUnaryIn<::tla::SimtIsNanOp>(vf, "_mlir_ciface_tla_simt_isnan");
+        lowerSimtNativeBitcodeUnaryIn<::tla::SimtIsInfOp>(vf, "_mlir_ciface_tla_simt_isinf");
+        lowerSimtNativeBitcodeUnaryIn<::tla::SimtIsFiniteOp>(vf, "_mlir_ciface_tla_simt_isfinite");
         if (failed(lowerSimtWarpOpsIn(vf, blockDimX, blockDimY, blockDimZ)))
             return failure();
         lowerSimtSyncThreadsIn(vf);
@@ -1316,7 +1721,8 @@ private:
     {
         SmallVector<Operation*, 8> stale;
         vf.walk([&](Operation* op) {
-            if (isa<::tla::SimtLoadOp, ::tla::SimtStoreOp, ::tla::SimtAtomicAddOp>(op))
+            if (isa<::tla::SimtLoadOp, ::tla::SimtStoreOp, ::tla::SimtAtomicAddOp, ::tla::SimtAtomicSubOp,
+                    ::tla::SimtAtomicMaxOp, ::tla::SimtAtomicCasOp, ::tla::SimtAtomicOrOp, ::tla::SimtAtomicExchOp>(op))
                 stale.push_back(op);
         });
         for (Operation* op : stale) {
@@ -1335,6 +1741,21 @@ private:
                 load.getResult().replaceAllUsesWith(loaded);
             } else if (auto atomicAdd = dyn_cast<::tla::SimtAtomicAddOp>(op)) {
                 if (failed(lowerSimtAtomicAdd(builder, atomicAdd)))
+                    return failure();
+            } else if (auto atomicSub = dyn_cast<::tla::SimtAtomicSubOp>(op)) {
+                if (failed(lowerSimtAtomicSub(builder, atomicSub)))
+                    return failure();
+            } else if (auto atomicMax = dyn_cast<::tla::SimtAtomicMaxOp>(op)) {
+                if (failed(lowerSimtAtomicMax(builder, atomicMax)))
+                    return failure();
+            } else if (auto atomicCas = dyn_cast<::tla::SimtAtomicCasOp>(op)) {
+                if (failed(lowerSimtAtomicCas(builder, atomicCas)))
+                    return failure();
+            } else if (auto atomicOr = dyn_cast<::tla::SimtAtomicOrOp>(op)) {
+                if (failed(lowerSimtAtomicOr(builder, atomicOr)))
+                    return failure();
+            } else if (auto atomicExch = dyn_cast<::tla::SimtAtomicExchOp>(op)) {
+                if (failed(lowerSimtAtomicExch(builder, atomicExch)))
                     return failure();
             } else {
                 auto store = cast<::tla::SimtStoreOp>(op);
@@ -1524,6 +1945,53 @@ LogicalResult runSimtPreChecks(func::FuncOp funcOp)
 
 namespace {
 
+// Validate the hints while the enclosing vec.func still identifies the mode.
+// The outlined function keeps the annotation until SCF is lowered to branches.
+static LogicalResult lowerSimtUnrollHints(ModuleOp module)
+{
+    MLIRContext* ctx = module.getContext();
+    auto result = module.walk([&](scf::ForOp loop) {
+        if (loop->hasAttr(kSimtLoopAnnotationAttrName)) {
+            loop.emitOpError("tla.simt_loop_annotation is reserved for SIMT lowering");
+            return WalkResult::interrupt();
+        }
+        Attribute countAttr = loop->getAttr("tla.unroll_count");
+        Attribute fullAttr = loop->getAttr("tla.unroll_full");
+        if (!countAttr && !fullAttr)
+            return WalkResult::advance();
+        auto region = loop->getParentOfType<::tla::VecFuncOp>();
+        if (!region || !isSimtVecFunc(region)) {
+            loop.emitOpError("unroll hints require a SIMT tla.vec.func region");
+            return WalkResult::interrupt();
+        }
+        if ((countAttr && fullAttr) || loop->hasAttr("loop_annotation")) {
+            loop.emitOpError("conflicting loop unroll annotations");
+            return WalkResult::interrupt();
+        }
+        auto count = dyn_cast_or_null<IntegerAttr>(countAttr);
+        if (countAttr && (!count || !count.getType().isSignlessInteger(32) || count.getInt() <= 0)) {
+            loop.emitOpError("tla.unroll_count must be a positive i32");
+            return WalkResult::interrupt();
+        }
+        if (fullAttr && !isa<UnitAttr>(fullAttr)) {
+            loop.emitOpError("tla.unroll_full must be a unit attribute");
+            return WalkResult::interrupt();
+        }
+
+        BoolAttr enabled = BoolAttr::get(ctx, true);
+        bool disable = count && count.getInt() == 1;
+        auto unroll = LLVM::LoopUnrollAttr::get(
+            ctx, disable ? enabled : BoolAttr{}, disable ? IntegerAttr{} : count, {}, fullAttr ? enabled : BoolAttr{},
+            {}, {}, {});
+        auto annotation =
+            LLVM::LoopAnnotationAttr::get(ctx, {}, {}, {}, unroll, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {});
+        loop->removeAttr(countAttr ? "tla.unroll_count" : "tla.unroll_full");
+        loop->setAttr(kSimtLoopAnnotationAttrName, annotation);
+        return WalkResult::advance();
+    });
+    return failure(result.wasInterrupted());
+}
+
 /// Lower the SIMT half of the tla.vector lowering: a `tla.vec.func(mode="simt")`
 /// describes per-thread scalar work, which is a different machine model from the
 /// whole-vector AVE instructions the SIMD pass emits. The two share no code.
@@ -1557,6 +2025,8 @@ public:
     void runOnOperation() override
     {
         ModuleOp module = getOperation();
+        if (failed(lowerSimtUnrollHints(module)))
+            return signalPassFailure();
         nextSimtRegionId = 0;
 
         // Snapshot up front: lowering a vec.func appends an outlined helper to the
@@ -1580,6 +2050,7 @@ public:
                 signalPassFailure();
                 return;
             }
+            foldKnownThreadBlockDims(funcOp);
             inlineVectorRegionWrappers(funcOp);
             ::tla::TlaTensorMemrefLowering lowering;
             RewritePatternSet patterns(&getContext());

@@ -11,10 +11,9 @@
 from __future__ import annotations
 
 import enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from .base_dsl.typing import Bool
+from .base_dsl.typing import Bool
 
 from .base_dsl.typing import Int64
 from .types import TlaTensor
@@ -26,6 +25,15 @@ class ICachePrefetchStatus:
 
     COMPLETE = Int64(0)
     INCOMPLETE = Int64(1)
+
+
+class SaturationMode(enum.Enum):
+    """Select the global saturation flag to read or write on Ascend 950."""
+
+    FLOAT = 48
+    FLOAT8 = 50
+    INT = 53
+    CAST = 59
 
 
 class QuantMode(enum.IntEnum):
@@ -45,6 +53,14 @@ class L0C2UBMode(enum.IntEnum):
 
     def __str__(self):
         return self.name  # "NO_SPLIT_VEC_0"/..
+
+
+class L12UBMode(enum.IntEnum):
+    NO_SPLIT_VEC_0 = 0
+    NO_SPLIT_VEC_1 = 1
+
+    def __str__(self) -> str:
+        return self.name
 
 
 class ComputeOrder(enum.IntEnum):
@@ -109,9 +125,9 @@ class DcciTarget(enum.IntEnum):
     GM-addressed lines of this core's dcache; the name does not promise a flush
     of the shared L2 as well.
 
-    ``UB`` is defined because it is the domain the hardware names, but
-    ``tla.arch.dcci_cachelines`` rejects it: the native whole-UB form is
-    AIV-only and depends on UB dcache being enabled through CTRL[49].
+    ``UB`` is defined because it is the domain the hardware names.
+    ``tla.arch.dcci_cachelines`` accepts it only in ``tla.vector()`` and
+    requires UB dcache to be enabled through CTRL[49].
     """
 
     ALL = 0
@@ -143,6 +159,16 @@ class RegPart(enum.Enum):
         return self.value
 
 
+class GatherMode(enum.Enum):
+    """Gather individual elements or 32-byte blocks from UB."""
+
+    ELEMENT = "element"
+    BLOCK = "block"
+
+    def __str__(self) -> str:
+        return self.value
+
+
 class ReduceMode(enum.Enum):
     """Vector reduction scope selection.
 
@@ -162,18 +188,21 @@ class ReduceMode(enum.Enum):
 
 
 class LogAlgo(enum.Enum):
-    """Subnormal handling of ``tla.log``.
+    """SIMD subnormal handling for ``tla.log``, ``tla.math.log2`` and ``tla.math.log10``.
 
-    ``FLUSH_TO_ZERO`` (default) reuses the AVE ``vln`` intrinsic: on Ascend 950
+    For ``tla.log``, ``FLUSH_TO_ZERO`` (default) reuses the AVE ``vln`` intrinsic: on Ascend 950
     it flushes positive f32 subnormal inputs (``0 < x < 2^-126``) to zero,
     while the f16 ``vln`` path already computes positive subnormal inputs.
     ``SUBNORMAL`` keeps positive subnormal inputs by running a software
     sequence around ``vln``, so the result no longer depends on the dtype's
     ``vln`` behavior.
+
+    For base-2 and base-10 logs, both modes use vector library functions.
+    See the corresponding API entries for dtype and SDK limitations.
     """
 
-    FLUSH_TO_ZERO = "flush_to_zero"  # reuse the existing AVE vln path
-    SUBNORMAL = "subnormal"  # keep subnormal inputs via the software sequence
+    FLUSH_TO_ZERO = "flush_to_zero"
+    SUBNORMAL = "subnormal"
 
     def __str__(self) -> str:
         return self.value
@@ -184,6 +213,13 @@ class CopyParams:
     """Marker annotation for base copy params."""
 
     pass
+
+
+class AddrMode:
+    """Address selection for SIMD transfers between UB and registers."""
+
+    NORMAL = "normal"
+    AREG = "areg"
 
 
 class PostMode:
@@ -263,16 +299,21 @@ class StoreParams:
 class NormalStoreParams(StoreParams):
     """Default aligned vector store (``post_update_stride`` in elements).
 
-    With ``post_mode=update``, ``post_update_stride=0`` (default) means advance
-    by ``tile_extent`` (``origin_shape``); an explicit value keeps fill /
-    stride-advance decoupling.
+    With ``post_mode=update``, the default ``post_update_stride=None`` advances
+    by ``tile_extent`` (``origin_shape``). An explicit stride controls the
+    address advance. An explicit ``0`` keeps the current address.
 
-    Double-VL SIMD is not recommended with CANN toolkit 9.2.0.
+    For double-VL ``DIST_NORM`` UPDATE, the second group starts at the lesser
+    of the effective stride and the number of elements in one VL. The second
+    group can overwrite elements from the first group when their enabled lanes overlap.
+
+    Integer double-VL SIMD is not recommended with CANN toolkit 9.2.0.
     """
 
     store_dist: str = StoreDist.DIST_NORM
     post_mode: str = PostMode.POST_MODE_NORMAL
-    post_update_stride: Any = 0
+    post_update_stride: Any = None
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
@@ -305,6 +346,7 @@ class UnalignStoreParams(StoreParams):
     post_mode: str = PostMode.POST_MODE_NORMAL
     post_update_stride: Any = None
     store_dist: str = StoreDist.DIST_NORM
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
@@ -336,6 +378,7 @@ class MaskStoreParams(StoreParams):
     store_dist: str = MaskStoreDist.DIST_NORM
     post_mode: str = PostMode.POST_MODE_NORMAL
     post_update_stride: Any = 0
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
@@ -358,39 +401,45 @@ class LoadParams:
 class NormalLoadParams(LoadParams):
     """Default aligned vector load (``post_update_stride`` in elements).
 
-    With ``post_mode=update``, ``post_update_stride=0`` (default) means advance
-    by ``tile_extent`` (``origin_shape``); an explicit value keeps fill /
-    stride-advance decoupling.
+    With ``post_mode=update``, the default ``post_update_stride=None`` advances
+    by ``tile_extent`` (``origin_shape``). An explicit stride controls the
+    address advance. An explicit ``0`` keeps the current address.
 
-    ``length=tla.arch.VLx2`` returns a ``VectorSSA[dtype, 2]`` from a static, contiguous
-    64-element Int64 or UInt64 UB tile. It requires ``DIST_NORM`` and normal
-    post mode. The default, ``None``, selects the single-VL ``VectorSSA``.
-    Use ``length=None`` with CANN toolkit 9.2.0.
+    ``length=tla.arch.VLx2`` returns a ``VectorSSA[dtype, 2]`` from a static,
+    contiguous 512-byte UB tile of Int64, UInt64, ComplexFloat16 or ComplexFloat32 with
+    ``DIST_NORM``. UPDATE mode returns the register pair and the next tile. The default length,
+    ``None``, selects the single-VL ``VectorSSA``.
+    Integer double-VL SIMD is not recommended with CANN toolkit 9.2.0.
     """
 
     load_dist: str = LoadDist.DIST_NORM
     post_mode: str = PostMode.POST_MODE_NORMAL
-    post_update_stride: Any = 0
+    post_update_stride: Any = None
     length: Any = None
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
 class UnalignLoadParams(LoadParams):
     """Unaligned UB vector load (lowers with ``unaligned_ub_access``).
 
-    With ``post_mode=update``, ``post_update_stride=0`` (default) advances by
-    ``tile_extent`` (``origin_shape``). The effective stride (default or
-    explicit) is used as HIVM ``$cceVL`` / pointer advance and must be in
-    ``(0, VL]`` (element count for the dtype); overlapping / dirty lanes are
-    the caller's responsibility.
+    With ``post_mode=update``, the default ``post_update_stride=None`` advances
+    by ``tile_extent`` (``origin_shape``). The effective stride is used as
+    HIVM ``$cceVL`` and as the pointer advance. It must be in ``[0, VL]``
+    elements for the dtype. An explicit ``0`` keeps the current address and
+    yields zero valid lanes.
     Returns ``(vector, next_tile)`` (next tile from the HW post-update pointer).
     `DIST_DINTLV_B8/B16/B32` in UPDATE mode return a vector pair and extend
-    the effective stride range to ``(0, 2 * VL]``.
+    the effective stride range to ``[0, 2 * VL]``.
+    With ``length=tla.arch.VLx2``, a complex ``DIST_NORM`` load uses a full
+    512-byte UB window and counts the UPDATE stride in complex elements.
     """
 
     post_mode: str = PostMode.POST_MODE_NORMAL
-    post_update_stride: Any = 0
+    post_update_stride: Any = None
     load_dist: str = LoadDist.DIST_NORM
+    length: Any = None
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
@@ -441,34 +490,14 @@ class MaskLoadParams(LoadParams):
     load_dist: str = MaskLoadDist.DIST_NORM
     post_mode: str = PostMode.POST_MODE_NORMAL
     post_update_stride: Any = 0
+    addr_mode: str = AddrMode.NORMAL
 
 
 @dataclass
-class CopyBlockParams(CopyParams):
-    """Hardware block geometry for L1 to UB or BiasTable copies.
+class CopyL12UBParams(CopyParams):
+    """Select the destination vector core for an L1-to-UB copy."""
 
-    `block_len`, `src_gap` and `dst_gap` are in 32-byte blocks, with
-    `block_len` measured on the source. `aiv_id` selects UB 0 or 1 in a
-    C1V2 kernel and is zero for BiasTable.
-    """
-
-    block_count: int
-    block_len: int
-    src_gap: int = 0
-    dst_gap: int = 0
-    aiv_id: int = 0
-
-    def _validate(self) -> None:
-        for name, limit in (
-            ("block_count", 4095),
-            ("block_len", 65535),
-            ("src_gap", 65535),
-            ("dst_gap", 65535),
-            ("aiv_id", 1),
-        ):
-            value = getattr(self, name)
-            if type(value) is not int or not 0 <= value <= limit:
-                raise ValueError(f"CopyBlockParams.{name} must be an integer in [0, {limit}]")
+    l12ub_mode: L12UBMode = L12UBMode.NO_SPLIT_VEC_0
 
 
 @dataclass
@@ -535,6 +564,9 @@ class CopyPadParams(CopyParams):
       ``hif8``/``f8e4m3fn``/``f8e5m2``/``f4e2m1x2``/``f4e1m2x2``/``i4x2``.
       Scalar ``f4e2m1``/``f4e1m2`` Pad is closed.
     - GM→L1 adds ``hif8`` only (fp8/fp4 Pad stay closed on GM→L1).
+    - GM→UB RowMajor also accepts ``ComplexFloat16`` and ``ComplexFloat32``.
+      Use an integer bit pattern for ``ComplexFloat16`` and zero fill for
+      ``ComplexFloat32``.
 
     Parameters:
     - ``left_padding`` / ``right_padding``: independent left/right element
@@ -706,9 +738,11 @@ class SatMode(enum.Enum):
 class RoundMode(enum.Enum):
     """Rounding for register conversions in ``VectorSSA.to``.
 
-    The default ``CAST_NONE`` selects ``CAST_RINT`` on conversions that accept
+    The default ``CAST_NONE`` selects ``CAST_ROUNDEVEN`` on conversions that accept
     it and ``CAST_ROUND`` for Float16 or Float32 to HiFloat8. Conversions with
     fixed rounding behavior use ``CAST_NONE`` as a placeholder.
+
+    ``CAST_RINT`` is a compatibility alias of ``CAST_ROUNDEVEN``.
     """
 
     CAST_ROUND = "cast_round"  # round to nearest, tie away from zero
@@ -716,12 +750,19 @@ class RoundMode(enum.Enum):
     CAST_CEIL = "cast_ceil"  # round toward +inf
     CAST_TRUNC = "cast_trunc"  # round toward zero
     CAST_NONE = "cast_none"  # default behavior of the conversion
-    CAST_RINT = "cast_rint"  # round to nearest, tie to even (banker's)
+    CAST_ROUNDEVEN = "cast_roundeven"  # round to nearest, tie to even (banker's)
+    CAST_RINT = "cast_roundeven"  # compatibility alias of CAST_ROUNDEVEN
     CAST_ODD = "cast_odd"  # Von Neumann rounding (round to odd)
     CAST_HYBRID = "cast_hybrid"  # native HiFloat8 narrowing
 
     def __str__(self) -> str:
         return self.value
+
+    @classmethod
+    def _missing_(cls, value: object) -> "RoundMode | None":
+        if value == "cast_rint":
+            return cls.CAST_ROUNDEVEN
+        return None
 
 
 class ScalarRoundMode(enum.Enum):
@@ -730,8 +771,8 @@ class ScalarRoundMode(enum.Enum):
     Distinct from :class:`RoundMode`, which configures the AVE vector cast:
     these are the scalar unit's own conversion instructions, and the two sets
     are not interchangeable -- the scalar unit takes none of the AVE cast's
-    saturation or register-slot knobs. Vector ``CAST_RINT`` is the AVE peer of
-    scalar ``NEAREST_EVEN``.
+    saturation or register-slot knobs. Vector ``CAST_ROUNDEVEN`` is the AVE
+    peer of scalar ``NEAREST_EVEN``.
     """
 
     NEAREST_EVEN = "nearest_even"  # ties to even      (conv_f322s32r)
@@ -760,7 +801,7 @@ _ROUND_MODE_CODE = {
     RoundMode.CAST_CEIL: 2,
     RoundMode.CAST_TRUNC: 3,
     RoundMode.CAST_NONE: 4,
-    RoundMode.CAST_RINT: 5,
+    RoundMode.CAST_ROUNDEVEN: 5,
     RoundMode.CAST_ODD: 6,
     RoundMode.CAST_HYBRID: 7,
 }
@@ -895,6 +936,33 @@ class ConversionMode(enum.IntEnum):
 class OverrideStrategy(enum.IntEnum):
     USE_API = 0
     USE_GLOBAL = 1
+
+
+@dataclass(frozen=True, eq=False)
+class StagedOverrideStrategy:
+    """Saturation strategy read from CTRL inside a kernel."""
+
+    _use_global: Bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self._use_global, Bool):
+            raise TypeError("StagedOverrideStrategy requires a tla.Bool")
+
+    def __eq__(self, other: object) -> Bool:
+        if isinstance(other, OverrideStrategy):
+            return self._use_global == bool(other)
+        if isinstance(other, StagedOverrideStrategy):
+            return self._use_global == other._use_global
+        return NotImplemented
+
+    def __ne__(self, other: object) -> Bool:
+        if isinstance(other, OverrideStrategy):
+            return self._use_global != bool(other)
+        if isinstance(other, StagedOverrideStrategy):
+            return self._use_global != other._use_global
+        return NotImplemented
+
+    __hash__ = None
 
 
 @dataclass(frozen=True)

@@ -26,8 +26,11 @@
 #include "template/dual_matmul.h"
 #include "template/flash_attention.h"
 #include "template/fag_tla.h"
+#include "template/fmha_backward.h"
 #include "template/flash_attention_chunk_prefill.h"
 #include "template/hstu_infer.h"
+#include "template/hstu_backward.h"
+#include "template/mamba_ssd.h"
 #include "template/rain_fusion_attention.h"
 #include "template/grouped_matmul.h"
 #include "template/grouped_quant_matmul.h"
@@ -38,6 +41,7 @@
 #include "template/matmul_full_dequant.h"
 #include "template/matmul_gather_scatter.h"
 #include "template/mla.h"
+#include "template/ascend950_mla.h"
 #include "template/mx_matmul.h"
 #include "template/mx_grouped_matmul.h"
 #include "template/grouped_fixpipe_dequant_matmul.h"
@@ -51,6 +55,7 @@
 #include "template/ascend950_conv2d_dgrad.h"
 #include "template/w4a8_matmul.h"
 #include "template/ascend950_basic_conv2d_tla.h"
+#include "template/ascend950_conv3d.h"
 #include "template/ascend950_conv2d_bias_silu.h"
 #include "template/ascend950_mxfp8_flash_attention.h"
 #include "template/broadcast_matmul_perblock_quant.h"
@@ -65,6 +70,7 @@
 #endif
 #include "template/basic_syrk.h"
 #include "template/syrk.h"
+#include "template/matmul_layer_norm_matmul.h"
 #include "template/trmm.h"
 #include "template/conv_bias.h"
 #include "template/conv2d_bias_silu.h"
@@ -72,6 +78,7 @@
 #include "template/planar_complex_matmul.h"
 #include "template/matrix_inverse.h"
 #include "template/x_attention.h"
+#include "template/ascend950_conv_wgrad.h"
 // ── Workspace allocator bridge ──
 // 通过 dlsym 注入到 g_catlassWorkspaceAlloc，使 JIT 模板分配 NPU tensor
 // 而非裸 aclrtMalloc。tensor 保存在静态池中，kernel 执行期间有效。
@@ -301,11 +308,16 @@ REGISTER_TORCH_FUNC(trmm);
 static auto& basic_conv2d = BasicConv2dOp::Run;
 REGISTER_TORCH_FUNC(basic_conv2d);
 
-static auto& conv2d_bias_silu = Conv2dBiasSiluOp::Run;
+static auto& conv2d_bias_silu = Conv2dBiasSiluOp::Run<false>;
 REGISTER_TORCH_FUNC(conv2d_bias_silu);
+static auto& conv2d_bias_silu_fp16_silu = Conv2dBiasSiluOp::Run<true>;
+REGISTER_TORCH_FUNC(conv2d_bias_silu_fp16_silu);
 
 static auto& mla = MlaOp::Run;
 REGISTER_TORCH_FUNC(mla);
+
+static auto& ascend950_mla = Ascend950MlaOp::Run;
+REGISTER_TORCH_FUNC(ascend950_mla);
 
 static auto& flash_attention_infer = FlashAttentionInferOp::Run;
 REGISTER_TORCH_FUNC(flash_attention_infer);
@@ -316,6 +328,9 @@ REGISTER_TORCH_FUNC(flash_attention_infer_tla);
 static auto& fag_tla = FagTlaOp::Run;
 REGISTER_TORCH_FUNC(fag_tla);
 
+static auto& ascend950_fmha_backward = Ascend950FmhaBackwardOp::Run;
+REGISTER_TORCH_FUNC(ascend950_fmha_backward);
+
 static auto& ascend950_flash_attention_infer = Ascend950FlashAttentionInferOp::Run;
 REGISTER_TORCH_FUNC(ascend950_flash_attention_infer);
 
@@ -325,6 +340,12 @@ REGISTER_TORCH_FUNC(ascend950_fp8_mx_flash_attention_infer);
 static auto& ascend950_hstu_infer = Ascend950HstuInferOp::Run;
 REGISTER_TORCH_FUNC(ascend950_hstu_infer);
 
+static auto& ascend950_hstu_backward = Ascend950HstuBackwardOp::Run;
+REGISTER_TORCH_FUNC(ascend950_hstu_backward);
+
+static auto& ascend950_mamba_ssd = Ascend950MambaSsdOp::Run;
+REGISTER_TORCH_FUNC(ascend950_mamba_ssd);
+
 using W8A16MatmulOp = MatmulLike<CatlassKernel::W8A16Matmul>;
 static auto& w8a16_matmul = W8A16MatmulOp::Run;
 REGISTER_TORCH_FUNC(w8a16_matmul);
@@ -332,6 +353,8 @@ REGISTER_TORCH_FUNC(w8a16_matmul);
 using W4A8MatmulOp = W4A8MatmulLike<CatlassKernel::W4A8Matmul>;
 static auto& w4a8_matmul = W4A8MatmulOp::Run;
 REGISTER_TORCH_FUNC(w4a8_matmul);
+static auto& w4a8_matmul_with_logical_n = W4A8MatmulOp::RunWithLogicalN;
+REGISTER_TORCH_FUNC(w4a8_matmul_with_logical_n);
 
 using W4A4MatmulPerTokenPerChannelDequantOp =
     W4A4MatmulPerTokenPerChannelDequantLike<CatlassKernel::W4A4MatmulPerTokenPerChannelDequant>;
@@ -345,6 +368,8 @@ REGISTER_TORCH_FUNC(sparse_matmul_tla);
 using StridedBatchedMatmulTLAOp = StridedBatchedMatmulLike<CatlassKernel::StridedBatchedMatmulTLA>;
 static auto& strided_batched_matmul_tla = StridedBatchedMatmulTLAOp::Run;
 REGISTER_TORCH_FUNC(strided_batched_matmul_tla);
+static auto& strided_batched_matmul_tla_with_strides = StridedBatchedMatmulTLAOp::RunWithStrides;
+REGISTER_TORCH_FUNC(strided_batched_matmul_tla_with_strides);
 
 using Ascend950MatmulFixpipeOptiOp = MatmulLike<CatlassKernel::Ascend950MatmulFixpipeOpti>;
 static auto& ascend950_matmul_fixpipe_opti = Ascend950MatmulFixpipeOptiOp::Run;
@@ -471,6 +496,9 @@ REGISTER_TORCH_FUNC(ascend950_fp8_mx_grouped_matmul_finalize_routing_no_deter);
 static auto& ascend950_flash_attention_chunk_prefill = Ascend950FlashAttentionChunkPrefillOp::Run;
 REGISTER_TORCH_FUNC(ascend950_flash_attention_chunk_prefill);
 
+static auto& ascend950_conv3d = Ascend950Conv3dOp::Run;
+REGISTER_TORCH_FUNC(ascend950_conv3d);
+
 static auto& ascend950_rain_fusion_attention = Ascend950RainFusionAttentionOp::Run;
 REGISTER_TORCH_FUNC(ascend950_rain_fusion_attention);
 
@@ -534,5 +562,16 @@ REGISTER_TORCH_FUNC(ascend950_89_ascend950_hif8_quant_batch_matmul);
 using Ascend950SyrkPolynomialOp = SyrkPolynomialLike<CatlassKernel::Ascend950SyrkPolynomial>;
 static auto& ascend950_syrk_polynomial = Ascend950SyrkPolynomialOp::Run;
 REGISTER_TORCH_FUNC(ascend950_syrk_polynomial);
+
+// wgrad 109/110
+static auto& ascend950_conv2d_wgrad = Ascend950ConvWgradOp<2>::Run;
+REGISTER_TORCH_FUNC(ascend950_conv2d_wgrad);
+static auto& ascend950_conv3d_wgrad = Ascend950ConvWgradOp<3>::Run;
+REGISTER_TORCH_FUNC(ascend950_conv3d_wgrad);
+
+// -- 90_matmul_layer_norm_matmul (experimental/matmul/matmul_layer_norm_matmul) --
+using MatmulLayerNormMatmulOp = MatmulLayerNormMatmulLike<CatlassKernel::MatmulLayerNormMatmul>;
+static auto& matmul_layer_norm_matmul = MatmulLayerNormMatmulOp::Run;
+REGISTER_TORCH_FUNC(matmul_layer_norm_matmul);
 
 } // namespace CatlassKernelWrapper

@@ -77,10 +77,14 @@ def _eager_capture() -> Iterator[Any]:
                     yield state
 
 
-def _require_enclosing_region(op_name: str, kind: str) -> None:
-    """Require an enclosing ``tla.<kind>()`` region (cube / vector / vec.func)."""
+def _require_enclosing_region(op_name: str, kind: str, *, qualified: bool = False) -> None:
+    """Require an enclosing ``tla.<kind>()`` region (cube / vector / vec.func).
+
+    Set ``qualified=True`` when ``op_name`` already includes its namespace.
+    """
     if not _has_enclosing_region(kind):
-        raise TlaCoreAPIError(f"tla.{op_name} must be nested inside tla.{kind}()")
+        qualified_name = op_name if qualified else f"tla.{op_name}"
+        raise TlaCoreAPIError(f"{qualified_name} must be nested inside tla.{kind}()")
 
 
 def _require_kernel_simd_region(op_name: str) -> None:
@@ -385,6 +389,7 @@ _CORE_API_EXPORTS = (
     "FastDivDivisor",
     "dsl_user_op",
     "arch",
+    "math",
     "vec",
     "mask",
     "create_mask",
@@ -392,6 +397,7 @@ _CORE_API_EXPORTS = (
     "tile_view",
     "get_tile",
     "make_tensor",
+    "make_rmem_tensor",
     "make_tensor_like",
     "copy",
     "print",
@@ -403,11 +409,14 @@ _CORE_API_EXPORTS = (
     "set_flag",
     "wait_flag",
     "pipe_barrier",
+    "nop",
     "sync_all",
     "sync_all_aiv",
     "prof_start",
     "prof_end",
     "prof_scope",
+    "trace_start",
+    "trace_end",
     "local_mem_bar",
     "data_sync_barrier",
     "mutex",
@@ -442,9 +451,36 @@ _CORE_API_EXPORTS = (
     "bitwise_xor",
     "exp",
     "log",
+    "log2",
+    "log10",
+    "log1p",
+    "rsqrt",
     "sqrt",
+    "floor",
+    "ceil",
+    "trunc",
+    "roundeven",
+    "round",
     "abs",
+    "fma",
+    "rem",
+    "sin",
+    "cos",
+    "tan",
+    "erfc",
+    "erfinv",
+    "expm1",
+    "signbit",
+    "asin",
+    "acos",
+    "atan",
+    "sinh",
+    "cosh",
+    "tanh",
     "neg",
+    "isnan",
+    "isinf",
+    "isfinite",
     "interleave",
     "deinterleave",
     "addc",
@@ -498,6 +534,12 @@ def kernel(fn: Callable[..., Any]) -> Any:
 
 
 def __getattr__(name: str) -> Any:
+    if name == "math":
+        # ``core_api`` imports the stdlib ``math`` module, so the public
+        # ``tla.math`` namespace is held there under a private name.
+        from . import core_api as _core_api
+
+        return _core_api._math_namespace
     if name in _CORE_API_EXPORTS:
         from . import core_api as _core_api
 

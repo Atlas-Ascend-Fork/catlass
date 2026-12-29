@@ -1,14 +1,11 @@
 /**
- * This program is free software, you can redistribute it and/or modify.
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * Licensed under CANN Open Software License Agreement Version 2.0 (the
- * "License"). Please refer to the License for details. You may not use this
- * file except in compliance with the License. THIS SOFTWARE IS PROVIDED ON AN
- * "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS
- * FOR A PARTICULAR PURPOSE. See LICENSE in the root of the software repository
- * for the full text of the License.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
  */
 
 #ifndef CATLASS_GEMM_BLOCK_BLOCK_MMAD_SYRK_TLA_HPP
@@ -51,10 +48,10 @@ namespace Catlass::Gemm::Block {
  * - lower triangle: write (m,n) via nz2nd and (n,m) via nz2dn (transpose)
  */
 template <
-    class L1TileShape_, class L0TileShape_, class ElementX_, class ElementY_,
+    class L1TileShape_, class L0TileShape_, class ElementX_, class ElementY_, class ArchTag_ = Arch::Ascend950,
     class TileCopy_ = Gemm::Tile::PackedTileCopyTla<
-        Arch::Ascend950, ElementX_, layout::RowMajor, ElementX_, layout::ColumnMajor, ElementY_, layout::RowMajor>,
-    class TileMmad_ = Gemm::Tile::TileMmadTla<Arch::Ascend950, ElementX_, typename TileCopy_::LayoutTagL1A>>
+        ArchTag_, ElementX_, layout::RowMajor, ElementX_, layout::ColumnMajor, ElementY_, layout::RowMajor>,
+    class TileMmad_ = Gemm::Tile::TileMmadTla<ArchTag_, ElementX_, typename TileCopy_::LayoutTagL1A>>
 struct BlockMmadSyrkTla {
 public:
     using L1TileShape = L1TileShape_;
@@ -80,9 +77,12 @@ public:
         "BlockMmadSyrkTla requires TileCopy LayoutTagC = RowMajor (Y)");
 
     // Dual-write requires M_FIX rather than unitFlag; HF32 / L1-resident remain default-off.
-    using DispatchPolicy = Gemm::MmadPingpong<Arch::Ascend950, false>;
+    using DispatchPolicy = Gemm::MmadPingpong<ArchTag_, false>;
     using ArchTag = typename DispatchPolicy::ArchTag;
-    static_assert(std::is_same_v<ArchTag, Arch::Ascend950>, "BlockMmadSyrkTla is Ascend950-only");
+    static_assert(
+        std::is_same_v<ArchTag, Arch::Ascend950> || std::is_same_v<ArchTag, Arch::Ascend950NX_RZ> ||
+            std::is_same_v<ArchTag, Arch::Ascend950NX_ZR>,
+        "BlockMmadSyrkTla supports Ascend950, Ascend950NX_RZ and Ascend950NX_ZR");
     static_assert(!DispatchPolicy::ENABLE_UNIT_FLAG, "BlockMmadSyrkTla cannot use unitFlag (dual-write)");
     static_assert(!DispatchPolicy::USE_HF32_MODE, "BlockMmadSyrkTla does not support HF32");
     static_assert(!DispatchPolicy::ENABLE_L1_RESIDENT, "BlockMmadSyrkTla does not support L1 resident");

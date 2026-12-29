@@ -85,6 +85,10 @@ public:
             shape.dW() == 0 || shape.dout() == 0 || shape.ho() == 0 || shape.wo() == 0) {
             return false;
         }
+        if (shape.padhead() > UINT8_MAX || shape.padtail() > UINT8_MAX || shape.padtop() > UINT8_MAX ||
+            shape.padbottom() > UINT8_MAX || shape.padleft() > UINT8_MAX || shape.padright() > UINT8_MAX) {
+            return false;
+        }
         // These dimensions are used as divisors or moduli when BlockConv initializes and loads L1.
         if (shape.kd() == 0 || shape.kh() == 0 || shape.kw() == 0 || shape.cin1() == 0 || shape.cin0() == 0) {
             return false;
@@ -166,11 +170,12 @@ public:
             int64_t gmOffsetFmap = params.layoutFmap.GetOffset(offsetFmap);
             int64_t gmOffsetFilter = params.layoutFilter.GetOffset(offsetFilter);
             int64_t gmOffsetOut = params.layoutOut.GetOffset(offsetOut);
-            int64_t gmOffsetBias = dimStartCoord.c1() * params.problemShape.cout0();
+            const uint64_t gmOffsetBias = static_cast<uint64_t>(dimStartCoord.c1()) * params.problemShape.cout0();
 
             blockConv(
                 fmapGm[gmOffsetFmap], params.layoutFmap, filterGm[gmOffsetFilter], params.layoutFilter,
-                outGm[gmOffsetOut], params.layoutOut, biasGm[gmOffsetBias], actualBlockShape, actualIdxStartFmap);
+                outGm[gmOffsetOut], params.layoutOut, biasGm[gmOffsetBias], actualBlockShape, actualIdxStartFmap,
+                gmOffsetBias);
         }
     }
 

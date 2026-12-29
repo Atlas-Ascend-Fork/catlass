@@ -11,12 +11,15 @@
 from __future__ import annotations
 
 import inspect
+import struct
 import threading
-from dataclasses import dataclass, field, fields, is_dataclass
-from functools import lru_cache
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from functools import lru_cache, partial
+from numbers import Integral
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
+from .runtime import op_profiling
 from .runtime.print_config import _PrintLaunchConfig
 
 if TYPE_CHECKING:
@@ -85,10 +88,6 @@ class JitFunctionArtifacts:
     BINARY: Path
     cache_key: str
     cache_dir: Path
-    # None where no CANN installation was found: the frontend and the whole TLA
-    # pass pipeline run without one, so a compile can get this far having never
-    # resolved hivmc-a5.
-    hivmc_path: Path | None
     PASS_IR_DUMP: str | None = None
     compiler_bridge_path: Path | None = None
 
@@ -252,8 +251,21 @@ class ExecutionArgs:
             return tuple(self._adapt_launch_args(rectified))
         return _rectify_legacy_launch_args(launch_args)
 
-    def generate_launch_payload(self, launch_args: Sequence[Any]) -> bytes:
-        """Pack ``launch_args`` into the Ascend host launch byte buffer."""
+    def generate_launch_payload(
+        self,
+        launch_args: Sequence[Any],
+        *,
+        scratch: Any | None = None,
+        rectified: bool = False,
+    ) -> bytes:
+        """Pack ``launch_args`` into the Ascend host launch byte buffer.
+
+        When ``scratch`` (a reusable ``_LaunchScratch`` bound to this instance's
+        ``abi_packer``) is given, packing goes through the incremental path that
+        reuses a persistent buffer.  It is byte-identical to the default path;
+        callers pass it only on the steady-state, non-print launch path.
+        Set ``rectified`` for the adapted leaves shared with profiling.
+        """
         from .. import execution as execution_mod
 
         if self.kernel_abi is None:
@@ -262,12 +274,27 @@ class ExecutionArgs:
             )
         # Plain leaves already occupy their ABI positions. The packer checks
         # count, pointer/scalar kinds and scalar ranges without tree replay.
+        if not rectified:
+            launch_args = (
+                self._adapt_launch_args(launch_args)
+                if self._direct_abi_arguments
+                else self.get_rectified_args(launch_args)
+            )
+        if self.abi_packer is not None:
+            return execution_mod._pack_launch_args_prepared(launch_args, self.abi_packer, scratch=scratch)
+        return execution_mod._pack_launch_args(launch_args, self.kernel_abi)
+
+    def generate_launch_payload_with_args(
+        self,
+        launch_args: Sequence[Any],
+        *,
+        scratch: Any | None = None,
+    ) -> tuple[bytes, Sequence[Any]]:
+        """Share the adapted leaves with profiling without running adapters twice."""
         rectified = (
             self._adapt_launch_args(launch_args) if self._direct_abi_arguments else self.get_rectified_args(launch_args)
         )
-        if self.abi_packer is not None:
-            return execution_mod._pack_launch_args_prepared(rectified, self.abi_packer)
-        return execution_mod._pack_launch_args(rectified, self.kernel_abi)
+        return self.generate_launch_payload(rectified, scratch=scratch, rectified=True), rectified
 
 
 @dataclass(frozen=True)
@@ -284,6 +311,28 @@ class JitModule:
     ub_static_bytes: int = 0
     ub_programmable_bytes: int = 0
     ub_dynamic_base: int = -1
+    uses_dynamic_ub_size: bool = False
+    kernel_binary_data: bytes | None = None
+    profiling_spec: op_profiling.ProfilingSpec | None = None
+    _profiling_dtype_key: op_profiling.DtypeKey | None = field(default=None, repr=False, compare=False)
+
+    def with_profiling(self, annotation_globals: Mapping[str, Any] | None) -> JitModule:
+        """Rebind the current signature while retaining compatible static profiling data."""
+        if not op_profiling.PROF_INFO_ENABLED:
+            return self
+
+        args = self.execution_args
+        key = op_profiling.dtype_key(args.argument_trees) if args.signature is not None else None
+        spec = op_profiling.ProfilingSpec.for_kernel(
+            entrypoint=self.entrypoint,
+            kernel_mode=self.kernel_mode,
+            mix_ratio=self.print_config.aiv_subblock_count,
+            signature=args.signature,
+            argument_trees=args.argument_trees,
+            annotation_globals=annotation_globals,
+            cached_spec=self.profiling_spec if key == self._profiling_dtype_key else None,
+        )
+        return replace(self, profiling_spec=spec, _profiling_dtype_key=key)
 
 
 def _has_dynamic_region(module: "JitModule") -> bool:
@@ -310,6 +359,8 @@ def _resolved_dyn_ubuf_bytes(
     """
     from .. import execution as execution_mod
 
+    if requested_ub_bytes < 0:
+        raise execution_mod.TlaExecutionError(f"ub= must be non-negative; got {requested_ub_bytes}")
     if requested_ub_bytes > 0:
         if not _has_dynamic_region(module):
             raise execution_mod.TlaExecutionError(
@@ -341,6 +392,266 @@ def _resolved_dyn_ubuf_bytes(
     return alignment_gap + requested_ub_bytes
 
 
+def _validate_launch_device(
+    execution_mod: Any,
+    current_device: Callable[[], Any],
+    loaded_device: int,
+) -> None:
+    launch_device = int(current_device())
+    if launch_device != loaded_device:
+        raise execution_mod.TlaUnsupportedAbiError(
+            f"compiled kernel was loaded on device {loaded_device}, but the "
+            f"current device is {launch_device}; create a new compiled "
+            "function after switching devices"
+        )
+
+
+def _resolve_launch_args(
+    execution_mod: Any,
+    launch_args: Sequence[Any],
+    block_num: int | None,
+    args: Sequence[Any] | None,
+) -> tuple[Sequence[Any], int]:
+    if launch_args and args is not None:
+        raise execution_mod.TlaUnsupportedAbiError("Launch arguments specified multiple times.")
+    if args is None:
+        args = launch_args
+    if block_num is None:
+        block_num = 1
+    if not isinstance(block_num, int):
+        raise execution_mod.TlaUnsupportedAbiError("`block_num` must be an int.")
+    return args, block_num
+
+
+def _thread_launch_scratch(execution_mod: Any, executor: "JitExecutor", host_size: int) -> Any:
+    pack_local = executor._pack_local
+    scratch = getattr(pack_local, "scratch", None)
+    if scratch is None or len(scratch.buffer) != host_size:
+        scratch = execution_mod._LaunchScratch(host_size)
+        pack_local.scratch = scratch
+    return scratch
+
+
+def _submit_launch(
+    execution_mod: Any,
+    *,
+    function_handle: int,
+    stream: Any,
+    block_num: int,
+    payload: bytes,
+    dyn_ubuf_bytes: int,
+    ub_programmable_bytes: int,
+    print_config: Any,
+    device_id: int,
+    batch_schedule: bool = False,
+    profiling: op_profiling.ProfilingSpec | None = None,
+) -> None:
+    try:
+        execution_mod.launch_kernel(
+            function_handle=function_handle,
+            stream=int(stream),
+            block_num=block_num,
+            payload=payload,
+            dyn_ubuf_bytes=dyn_ubuf_bytes,
+            batch_schedule=batch_schedule,
+            profiling=profiling,
+            print_config=print_config,
+            device_id=device_id,
+        )
+    except execution_mod.TlaRuntimeUnavailableError as exc:
+        from .runtime import ascend as ascend_rt
+
+        # The runtime's own UB accounting is not the one computed here: it reads
+        # the binary, whose recorded footprint can differ from what the
+        # compiler placed, and it does not expose that figure for us to use. Our
+        # bound is therefore an upper bound, and a refusal here is a size
+        # problem, not a broken runtime -- say so, rather than leaving a bare
+        # ACL code.
+        if dyn_ubuf_bytes <= 0 or getattr(exc, "ret", None) != (ascend_rt.ACL_ERROR_INVALID_PARAM):
+            raise
+        raise execution_mod.TlaExecutionError(
+            f"the runtime refused a launch declaring {dyn_ubuf_bytes} bytes of "
+            f"dynamic UB, which is within the {ub_programmable_bytes}-byte "
+            f"bound computed for this kernel. That bound is an upper "
+            f"bound: the runtime accounts for the binary's own footprint, "
+            f"which the compiler's figure need not match. Retry with a "
+            f"smaller ub=."
+        ) from exc
+
+
+def _submit_launch_with_capture(execution_mod: Any, **kwargs: Any) -> str:
+    """Only the legacy tensor renderer needs a deferred submission."""
+    return execution_mod._capture_c_stdout(partial(_submit_launch, execution_mod, **kwargs))
+
+
+class _TlaFastLaunchPlan:
+    """Pre-resolved launch state for the steady-state, non-print path.
+
+    Everything that depends only on the ``JitModule``/executor is computed once
+    in ``JitExecutor.__init__``: the UB budget for a zero ``ub=`` request, the
+    non-print launch branch, the return value, and the payload-pack entry
+    points.  A call then validates the device, packs the payload, resolves the
+    current stream and submits.  A row that involves any print config (or a
+    shape the static preflight cannot settle) never gets a plan and stays on the
+    legacy path, which is kept intact as the oracle.
+
+    ``adapter``/``execution_mod`` are the modules, read attribute-by-attribute on
+    every call (never a bound function): tests monkeypatch those module
+    attributes, and the stream handle must always be the *current* one.  No
+    stream handle is cached here: ``current_stream`` resolves the live stream on
+    every call, so an engine stream switch (e.g. ``so_copy_stream``) is honored.
+    """
+
+    __slots__ = (
+        "adapter",
+        "execution_mod",
+        "module",
+        "execution_args",
+        "packer",
+        "logical_count",
+        "direct_abi",
+        "device",
+        "ub_programmable_bytes",
+        "base_dyn_ubuf_bytes",
+        "result",
+    )
+
+    def __init__(
+        self,
+        adapter: Any,
+        execution_mod: Any,
+        executor: "JitExecutor",
+        result: Any,
+    ) -> None:
+        module = executor.jit_module
+        execution_args = module.execution_args
+        self.adapter = adapter
+        self.execution_mod = execution_mod
+        self.module = module
+        self.execution_args = execution_args
+        self.packer = execution_args.abi_packer
+        self.logical_count = execution_args._runtime_argument_count
+        self.direct_abi = bool(execution_args._direct_abi_arguments)
+        self.device = executor.device
+        self.ub_programmable_bytes = int(getattr(module, "ub_programmable_bytes", 0))
+        self.base_dyn_ubuf_bytes = _resolved_dyn_ubuf_bytes(module, 0)
+        self.result = result
+
+
+def _build_fast_launch_plan(executor: "JitExecutor") -> _TlaFastLaunchPlan | None:
+    """Build the steady-state plan, or ``None`` to stay on the legacy path.
+
+    Only the non-print, flat-argument-tree path is eligible.  Any print config
+    returns ``None`` so the print branches in ``JitExecutor.__call__`` stay
+    exactly as written.
+    """
+    from .. import execution as execution_mod
+    from .runtime import ascend_stream_adapter as adapter
+
+    if not getattr(executor, "_pack_host_size", 0) or not hasattr(executor, "_pack_local"):
+        return None
+    module = executor.jit_module
+    print_config = module.print_config
+    if (
+        print_config.uses_tensor_print
+        or print_config.print_argument_layout
+        or print_config.uses_scalar_print
+        or print_config.print_tensor_position is not None
+        or print_config.simt_print_formats is not None
+        or print_config.print_metadata is not None
+    ):
+        return None
+    execution_args = module.execution_args
+    if execution_args.kernel_abi is None or execution_args.abi_packer is None:
+        return None
+    if not execution_args._flat_runtime_arguments:
+        return None
+    result = execution_mod.TlaExecutionResult(
+        binary_handle=executor.binary_handle,
+        function_handle=executor.function_handle,
+        device=executor.device,
+    )
+    return _TlaFastLaunchPlan(adapter, execution_mod, executor, result)
+
+
+def _run_fast_launch(
+    plan: _TlaFastLaunchPlan,
+    executor: "JitExecutor",
+    launch_args: Sequence[Any],
+    block_num: int | None,
+    args: Sequence[Any] | None,
+    launch_kwargs: Mapping[str, Any],
+    batch_schedule: bool = False,
+) -> "TlaExecutionResult":
+    """Steady-state non-print launch: validate, pack, stream, submit."""
+    execution_mod = plan.execution_mod
+    adapter = plan.adapter
+
+    _validate_launch_device(execution_mod, adapter.current_device, plan.device)
+    args, block_num = _resolve_launch_args(execution_mod, launch_args, block_num, args)
+
+    if type(batch_schedule) is not bool:
+        raise execution_mod.TlaUnsupportedAbiError("`batch_schedule` must be a bool.")
+
+    scratch = _thread_launch_scratch(execution_mod, executor, executor._pack_host_size)
+    execution_args = plan.execution_args
+    if not plan.direct_abi and len(args) != plan.logical_count:
+        raise ValueError(
+            "runtime argument count does not match compiled kernel signature: "
+            f"got {len(args)}, expected {plan.logical_count}"
+        )
+    rectified = execution_args._adapt_launch_args(args)
+    payload = execution_mod._pack_launch_args_prepared(rectified, plan.packer, scratch=scratch)
+    if getattr(plan.module, "uses_dynamic_ub_size", False):
+        # A zero-byte launch still has the hidden i64 argument.
+        payload += struct.pack("<Q", 0)
+
+    raw_stream = launch_kwargs.get("stream")
+    if raw_stream is None:
+        stream = int(adapter.current_stream(plan.device))
+    else:
+        stream = int(adapter.as_stream(raw_stream, device=plan.device))
+
+    _submit_launch(
+        execution_mod,
+        function_handle=executor.function_handle,
+        stream=stream,
+        block_num=block_num,
+        payload=payload,
+        dyn_ubuf_bytes=plan.base_dyn_ubuf_bytes,
+        ub_programmable_bytes=plan.ub_programmable_bytes,
+        print_config=plan.module.print_config,
+        profiling=_launch_profiling(plan.module, rectified, launch_kwargs) if op_profiling.PROF_INFO_ENABLED else None,
+        device_id=plan.device,
+        batch_schedule=batch_schedule,
+    )
+    return plan.result
+
+
+def _launch_profiling(
+    module: JitModule,
+    launch_args: Sequence[Any],
+    launch_kwargs: Mapping[str, Any],
+) -> op_profiling.ProfilingSpec | None:
+    """Reuse the static spec for L0 and bind the already adapted leaves for L1."""
+    spec = getattr(module, "profiling_spec", None)
+    if spec is None:
+        return None
+    level = op_profiling.profiling_level()
+    if level < 0:
+        return None
+    kernel_name = str(launch_kwargs.get("op_name") or module.entrypoint)
+    if level == 0:
+        return spec if kernel_name == spec.kernel_name else replace(spec, kernel_name=kernel_name)
+    return replace(
+        spec,
+        kernel_name=kernel_name,
+        profiling_tensors=lambda: op_profiling.collect_runtime_tensors(
+            module.execution_args, launch_args, spec.directions, spec.dtype_lists, rectified=True
+        ),
+    )
+
+
 class JitExecutor:
     """Callable TLA executor owning one loaded binary/function pair."""
 
@@ -350,14 +661,28 @@ class JitExecutor:
 
         self.jit_module = jit_module
         self.device = int(current_device())
+        if op_profiling.PROF_INFO_ENABLED:
+            op_profiling._bridge()
         execution_mod.load_acl()
-        binary_handle, function_handle = execution_mod.load_binary(
-            entrypoint=jit_module.entrypoint,
-            kernel_mode=jit_module.kernel_mode,
-            kernel_binary_path=jit_module.kernel_binary_path,
-        )
+        load_kwargs: dict[str, Any] = {
+            "entrypoint": jit_module.entrypoint,
+            "kernel_mode": jit_module.kernel_mode,
+            "kernel_binary_path": jit_module.kernel_binary_path,
+        }
+        kernel_binary_data = getattr(jit_module, "kernel_binary_data", None)
+        if kernel_binary_data is not None:
+            load_kwargs["kernel_binary_data"] = kernel_binary_data
+        binary_handle, function_handle = execution_mod.load_binary(**load_kwargs)
         self.binary_handle = int(binary_handle)
         self.function_handle = int(function_handle)
+        # Steady-state payload scratch. One buffer per (thread, executor); bound
+        # to this executor's abi_packer, so it is only valid for its host_size.
+        # 0 disables the incremental path: no abi_packer (legacy layouts).
+        abi_packer = getattr(jit_module.execution_args, "abi_packer", None)
+        self._pack_host_size = int(abi_packer.host_size) if abi_packer is not None else 0
+        self._pack_local = threading.local()
+        # Pre-resolve the static launch state; None means the legacy path.
+        self._fast_plan = _build_fast_launch_plan(self)
 
     @property
     def kernel_binary_path(self) -> Path:
@@ -368,31 +693,52 @@ class JitExecutor:
         *launch_args: Any,
         block_num: int | None = None,
         args: Sequence[Any] | None = None,
+        batch_schedule: bool = False,
         **launch_kwargs: Any,
     ) -> TlaExecutionResult:
         """Launch using this executor's prepared binary state."""
+        # Steady-state non-print fast path (plan built in __init__).  A non-zero
+        # ub= or a missing plan (hand-built executor / print config) falls
+        # through to the general path, which also handles print capture.
+        plan = getattr(self, "_fast_plan", None)
+        raw_ub = launch_kwargs.get("ub")
+        if plan is not None and (raw_ub is None or (type(raw_ub) is int and raw_ub == 0)):
+            return _run_fast_launch(
+                plan,
+                self,
+                launch_args,
+                block_num,
+                args,
+                launch_kwargs,
+                batch_schedule=batch_schedule,
+            )
+
+        return self._run_launch(launch_args, block_num, args, launch_kwargs, raw_ub, batch_schedule)
+
+    def _run_launch(
+        self,
+        launch_args: Sequence[Any],
+        block_num: int | None,
+        args: Sequence[Any] | None,
+        launch_kwargs: Mapping[str, Any],
+        raw_ub: Any,
+        batch_schedule: bool,
+    ) -> TlaExecutionResult:
+        """Launch kernels with nested arguments, explicit UB sizes or print support."""
         from .. import execution as execution_mod
         from .runtime.ascend_stream_adapter import current_device
 
-        launch_device = int(current_device())
-        if launch_device != self.device:
-            raise execution_mod.TlaUnsupportedAbiError(
-                f"compiled kernel was loaded on device {self.device}, but the "
-                f"current device is {launch_device}; create a new compiled "
-                "function after switching devices"
-            )
+        _validate_launch_device(execution_mod, current_device, self.device)
+        args, block_num = _resolve_launch_args(execution_mod, launch_args, block_num, args)
 
-        if launch_args and args is not None:
-            raise execution_mod.TlaUnsupportedAbiError("Launch arguments specified multiple times.")
-        if args is None:
-            args = launch_args
-        if block_num is None:
-            block_num = 1
-        if not isinstance(block_num, int):
-            raise execution_mod.TlaUnsupportedAbiError("`block_num` must be an int.")
+        if type(batch_schedule) is not bool:
+            raise execution_mod.TlaUnsupportedAbiError("`batch_schedule` must be a bool.")
 
         module = self.jit_module
-        dyn_ubuf_bytes = _resolved_dyn_ubuf_bytes(module, int(launch_kwargs.get("ub", 0) or 0))
+        if isinstance(raw_ub, bool) or (raw_ub is not None and not isinstance(raw_ub, Integral)):
+            raise execution_mod.TlaExecutionError(f"ub= must be an int; got {type(raw_ub).__name__}")
+        requested_ub_bytes = 0 if raw_ub is None else int(raw_ub)
+        dyn_ubuf_bytes = _resolved_dyn_ubuf_bytes(module, requested_ub_bytes)
         print_config = module.print_config
         uses_tensor_print = print_config.uses_tensor_print
         print_metadata = print_config.print_metadata
@@ -411,7 +757,23 @@ class JitExecutor:
                 **({"bounded": not print_metadata} if print_config.print_argument_layout else {}),
             )
 
-        payload = module.execution_args.generate_launch_payload(args)
+        # Steady-state (non-print) launches reuse a per-thread payload buffer so
+        # only changed pointer/scalar slots are rewritten.  The print paths below
+        # append to the payload, so they keep the fresh-allocation path.
+        # getattr keeps hand-built executors (tests via object.__new__) on the
+        # legacy path rather than tripping over the missing scratch attributes.
+        pack_host_size = getattr(self, "_pack_host_size", 0)
+        pack_local = getattr(self, "_pack_local", None)
+        scratch = None
+        if pack_host_size and pack_local is not None and not (uses_tensor_print or print_config.print_argument_layout):
+            scratch = _thread_launch_scratch(execution_mod, self, pack_host_size)
+        profiling_enabled = op_profiling.PROF_INFO_ENABLED
+        if profiling_enabled:
+            payload, rectified = module.execution_args.generate_launch_payload_with_args(args, scratch=scratch)
+        else:
+            payload = module.execution_args.generate_launch_payload(args, scratch=scratch)
+        if getattr(module, "uses_dynamic_ub_size", False):
+            payload += struct.pack("<Q", requested_ub_bytes)
         if not print_config.print_argument_layout:
             payload = execution_mod._append_debug_print_workspace_payload(
                 payload, enabled=print_config.uses_scalar_print
@@ -448,37 +810,6 @@ class JitExecutor:
 
             stream = as_stream(raw_stream, device=self.device)
 
-        def launch() -> None:
-            try:
-                execution_mod.launch_kernel(
-                    function_handle=self.function_handle,
-                    stream=int(stream),
-                    block_num=block_num,
-                    payload=payload,
-                    dyn_ubuf_bytes=dyn_ubuf_bytes,
-                    print_config=print_config,
-                    device_id=self.device,
-                )
-            except execution_mod.TlaRuntimeUnavailableError as exc:
-                from .runtime import ascend as ascend_rt
-
-                # The runtime's own UB accounting is not the one computed here:
-                # it reads the binary, whose recorded footprint can differ from
-                # what the compiler placed, and it does not expose that figure
-                # for us to use. Our bound is therefore an upper bound, and a
-                # refusal here is a size problem, not a broken runtime -- say
-                # so, rather than leaving a bare ACL code.
-                if dyn_ubuf_bytes <= 0 or getattr(exc, "ret", None) != (ascend_rt.ACL_ERROR_INVALID_PARAM):
-                    raise
-                raise execution_mod.TlaExecutionError(
-                    f"the runtime refused a launch declaring {dyn_ubuf_bytes} bytes of "
-                    f"dynamic UB, which is within the {module.ub_programmable_bytes}-byte "
-                    f"bound computed for this kernel. That bound is an upper "
-                    f"bound: the runtime accounts for the binary's own footprint, "
-                    f"which the compiler's figure need not match. Retry with a "
-                    f"smaller ub=."
-                ) from exc
-
         # The legacy Tensor-only renderer captures stdout and emits only Tensor
         # lines. Shared launches already validate each record in the transport;
         # capturing them here would silently discard scalar and SIMT output.
@@ -490,9 +821,24 @@ class JitExecutor:
                 or print_config.print_helper_core == "both"
             )
         ):
-            launch()
+            submit: Callable[..., str | None] = _submit_launch
         else:
-            native_output = execution_mod._capture_c_stdout(launch)
+            submit = _submit_launch_with_capture
+
+        native_output = submit(
+            execution_mod,
+            function_handle=self.function_handle,
+            stream=stream,
+            block_num=block_num,
+            payload=payload,
+            dyn_ubuf_bytes=dyn_ubuf_bytes,
+            ub_programmable_bytes=getattr(module, "ub_programmable_bytes", 0),
+            print_config=print_config,
+            profiling=_launch_profiling(module, rectified, launch_kwargs) if profiling_enabled else None,
+            device_id=self.device,
+            batch_schedule=batch_schedule,
+        )
+        if native_output is not None:
             print_block_count = execution_mod._checked_print_tensor_block_count(block_num)
             helper_core = print_config.print_helper_core
             assert helper_core is not None
@@ -520,6 +866,7 @@ class JitExecutor:
                         block=record.block,
                         position=metadata.position if print_config.mixed_core else None,
                         subblock=record.subblock,
+                        desc=record.desc,
                     )
                 )
             for line in native_output.splitlines():
@@ -541,9 +888,11 @@ class JitCompiledFunction:
         *,
         jit_module: JitModule,
         artifacts: JitFunctionArtifacts,
+        cache_manifest_generation: str | None = None,
     ) -> None:
         self.jit_module = jit_module
         self.artifacts = artifacts
+        self.cache_manifest_generation = cache_manifest_generation
         self._executor_lock = threading.Lock()
         self._executor: JitExecutor | None = None
 
@@ -607,6 +956,7 @@ class JitCompiledFunction:
         *launch_args: Any,
         block_num: int | None = None,
         args: Sequence[Any] | None = None,
+        batch_schedule: bool = False,
         **launch_kwargs: Any,
     ) -> TlaExecutionResult:
         """Directory: Compile and Launch / Launch
@@ -626,6 +976,10 @@ class JitCompiledFunction:
               `*launch_args`.
             - *`stream`* (`Any`, via `**launch_kwargs`): Optional ACL stream handle.
               When omitted, uses the current stream for the executor's device.
+            - *`batch_schedule`* (`bool`): Optional, default `False` for common
+              scheduling. With `True`, the A5 launch waits until all requested
+              cores are available. Use it for launches that depend on an all-core
+              barrier while competing with other streams.
             - *`ub`* (`int`, via `**launch_kwargs`): Bytes of UB to back the
               kernel's `tla.arch.get_dyn_ub` region with, i.e. the size of the
               dynamic shared memory the launch provides. Optional, default
@@ -640,6 +994,7 @@ class JitCompiledFunction:
             - Launch args must be bound NPU buffers for tensors (`from_dlpack`);
               `make_fake_tensor` samples are for compile only.
             - `block_num` must be an `int` (default `1`).
+            - `batch_schedule` must be a `bool` (default `False`).
 
         Example:
         ```python
@@ -653,6 +1008,7 @@ class JitCompiledFunction:
             *launch_args,
             block_num=block_num,
             args=args,
+            batch_schedule=batch_schedule,
             **launch_kwargs,
         )
 

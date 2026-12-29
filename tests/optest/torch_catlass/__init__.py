@@ -30,9 +30,11 @@ __catlass_commit__ = _vers["commit"]
 os.environ["CATLASS_JIT_VERSION"] = _vers["full"]
 
 __all__ = [
+    "ascend950_conv3d",
     "ops",
     "ascend950_conv2d_dgrad",
     "ascend950_conv3d_dgrad",
+    "ascend950_mamba_ssd",
     "basic_matmul",
     "batched_matmul",
     "grouped_matmul_slice_m",
@@ -70,6 +72,7 @@ __all__ = [
     "ascend950_89_ascend950_hif8_quant_batch_matmul",
     "ascend950_matmul_full_dequant",
     "mla",
+    "ascend950_mla",
     "ascend950_matmul_evg",
     "EvgPostprocessMode",
     "ascend950_matmul_full_loadA",
@@ -86,6 +89,7 @@ __all__ = [
     "flash_attention_infer_tla",
     "fag_tla",
     "ascend950_flash_attention_infer",
+    "ascend950_fmha_backward",
     "ascend950_fp8_mx_flash_attention_infer",
     "w4a4_matmul_per_token_per_channel_dequant",
     "broadcast_matmul_perblock_quant",
@@ -102,9 +106,13 @@ __all__ = [
     "symm",
     "ascend950_basic_syrk",
     "ascend950_syrk",
+    "matmul_layer_norm_matmul",
     "ascend950_syrk_polynomial",
+    "ascend950_hstu_backward",
     "__version__",
     "__catlass_version__",
+    "ascend950_conv2d_wgrad",
+    "ascend950_conv3d_wgrad",
 ]
 
 _catlass_loaded: bool = False
@@ -245,3 +253,4 @@ _load_main_lib()
 print("Importing ops module")
 from . import ops
 from .ops import *
+ascend950_mla = ops.ascend950_mla

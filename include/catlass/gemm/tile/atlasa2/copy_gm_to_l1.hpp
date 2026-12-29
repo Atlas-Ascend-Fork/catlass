@@ -1895,16 +1895,45 @@ struct CopyGmToL1<
         AscendC::LocalTensor<Element> const& dstTensor, AscendC::GlobalTensor<Element> const& srcTensor,
         LayoutDst const& layoutDst, LayoutSrc const& layoutSrc)
     {
-        AscendC::DataCopyParams intriParams;
-        intriParams.blockCount = 1;
-        // Only read what the source actually provides, rounded up to the 32B copy granularity,
-        // and never write more than the destination tile length.
-        uint32_t srcBlockLen = CeilDiv<ELE_NUM_PER_C0>(layoutSrc.shape(0));
-        uint32_t dstBlockLen = layoutDst.shape(0) / ELE_NUM_PER_C0;
-        intriParams.blockLen = srcBlockLen < dstBlockLen ? srcBlockLen : dstBlockLen;
-        intriParams.srcStride = 0;
-        intriParams.dstStride = 0;
-        AscendC::DataCopy(dstTensor, srcTensor, intriParams);
+        // Only complete C0 blocks fit in L1. The GM vector may end inside the last block.
+        const uint32_t dstBlocks = layoutDst.shape(0) / ELE_NUM_PER_C0;
+        const uint32_t srcBlocks = layoutSrc.shape(0) / ELE_NUM_PER_C0;
+        const uint32_t fullBlocks = srcBlocks < dstBlocks ? srcBlocks : dstBlocks;
+        if (fullBlocks > 0) {
+            AscendC::DataCopyParams copyParams(1, fullBlocks, 0, 0);
+            AscendC::DataCopy(dstTensor, srcTensor, copyParams);
+        }
+        if (fullBlocks == dstBlocks) {
+            return;
+        }
+
+        // Zero only the suffix. The 15-bit blockNum field covers the entire Atlas A2 L1.
+        static_assert(ArchTag::L1_SIZE / BYTE_PER_C0 <= 0x7FFF);
+        const uint32_t offset = fullBlocks * ELE_NUM_PER_C0;
+        auto dstTail = dstTensor[offset];
+        AscendC::InitConstValueParams<uint16_t> zeroParams;
+        zeroParams.repeatTimes = 1;
+        zeroParams.blockNum = static_cast<uint16_t>(dstBlocks - fullBlocks);
+        zeroParams.dstGap = 0;
+        zeroParams.initValue = 0;
+        AscendC::InitConstValue(dstTail.template ReinterpretCast<uint16_t>(), zeroParams);
+
+        const uint32_t tail = layoutSrc.shape(0) - offset;
+        if (tail > 0) {
+            // L1 initialization and GM-to-L1 copies use MTE2. Order the overlapping writes.
+            AscendC::PipeBarrier<PIPE_MTE2>();
+            // A single ND row shorter than C0 reads exactly the remaining GM elements.
+            AscendC::Nd2NzParams nd2nzParams;
+            nd2nzParams.ndNum = 1;
+            nd2nzParams.nValue = 1;
+            nd2nzParams.dValue = tail;
+            nd2nzParams.srcNdMatrixStride = 0;
+            nd2nzParams.srcDValue = tail;
+            nd2nzParams.dstNzC0Stride = 1;
+            nd2nzParams.dstNzNStride = 1;
+            nd2nzParams.dstNzMatrixStride = 0;
+            AscendC::DataCopy(dstTail, srcTensor[offset], nd2nzParams);
+        }
     }
 };
 
@@ -1974,14 +2003,27 @@ struct TileCopySparseTla<
         nd2nzParams.dValue = tla::min<int, int>(
             tla::get<1, 0>(dstShape) * tla::get<1, 1>(dstShape), tla::get<1>(srcShape) - tla::get<1>(coord));
         nd2nzParams.srcNdMatrixStride = 0;
-        nd2nzParams.srcDValue = tla::get<0>(srcStride);
         nd2nzParams.dstNzC0Stride = tla::get<0, 0>(dstShape) * tla::get<0, 1>(dstShape);
         nd2nzParams.dstNzNStride = 1;
         nd2nzParams.dstNzMatrixStride = 0;
 
         auto offset = srcTensor.layout()(coord);
+        const auto srcDValue = tla::get<0>(srcStride);
 
-        AscendC::DataCopy(dstTensor.data(), srcTensor.data()[offset], nd2nzParams);
+        if (srcDValue < STRIDE_LIMIT) {
+            nd2nzParams.srcDValue = static_cast<uint16_t>(srcDValue);
+            AscendC::DataCopy(dstTensor.data(), srcTensor.data()[offset], nd2nzParams);
+        } else {
+            // Nd2NzParams::srcDValue is 16-bit; split by row when the source row stride cannot be represented.
+            const uint32_t nValue = static_cast<uint32_t>(nd2nzParams.nValue);
+            nd2nzParams.nValue = 1;
+            nd2nzParams.srcDValue = 0;
+            nd2nzParams.dstNzNStride = 0;
+            for (uint32_t i = 0; i < nValue; i++) {
+                AscendC::DataCopy(
+                    dstTensor.data()[i * ELE_NUM_PER_C0], srcTensor.data()[offset + i * srcDValue], nd2nzParams);
+            }
+        }
     }
 };
 

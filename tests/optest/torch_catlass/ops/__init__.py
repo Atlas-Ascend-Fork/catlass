@@ -9,6 +9,7 @@
 # BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
+from .ascend950_conv3d import ascend950_conv3d  # example 106
 from .a2_fp8_e4m3_matmul import a2_fp8_e4m3_matmul  # example 29
 from .ascend950_conv3d_dgrad import ascend950_conv3d_dgrad  # example 111
 from .ascend950_conv2d_dgrad import ascend950_conv2d_dgrad  # example 112
@@ -25,7 +26,10 @@ from .ascend950_rain_fusion_attention import (
     ascend950_rain_fusion_attention,  # example 76
 )
 from .ascend950_flash_attention_infer import ascend950_flash_attention_infer  # example 49
+from .ascend950_fmha_backward import ascend950_fmha_backward  # example 105
 from .ascend950_hstu_infer import ascend950_hstu_infer  # example 83
+from .ascend950_hstu_backward import ascend950_hstu_backward  # example 104
+from .ascend950_mamba_ssd import ascend950_mamba_ssd  # example 108
 from .ascend950_fp8_mx_flash_attention_infer import (
     ascend950_fp8_mx_flash_attention_infer,  # example 65
 )
@@ -106,6 +110,7 @@ from .matmul_gelu import matmul_gelu  # example 27
 from .matmul_relu import matmul_relu  # example 26
 from .matmul_silu import matmul_silu  # example 28
 from .mla import mla  # example 19
+from .ascend950_mla import ascend950_mla  # example 107
 from .multi_core_splitk_matmul import ascend950_multi_core_splitk_matmul  # example 68
 from .optimized_matmul import optimized_matmul  # example 06
 from .optimized_matmul_tla import optimized_matmul_tla  # example 14
@@ -139,18 +144,23 @@ from .ascend950_basic_syrk import (  # example 82
     ascend950_syrk_polynomial,
 )
 from .ascend950_syrk import ascend950_syrk  # example 84
+
 from .ascend950_iterbatch_broadcast_matmul import ascend950_iterbatch_broadcast_matmul  # example 85
+from .matmul_layer_norm_matmul import matmul_layer_norm_matmul  # 90
 from .ascend950_quant_matmul import (  # example 79, 81
     ascend950_fp4_mx_quant_matmul,
     ascend950_fp8_e4m3_quant_matmul,
 )
 from .ascend950_bmm_broadcast import ascend950_bmm_broadcast
 
+from .ascend950_conv2d_wgrad import ascend950_conv2d_wgrad  # example 110
+from .ascend950_conv3d_wgrad import ascend950_conv3d_wgrad  # example 109
 __all__ = [
     "ascend950_conv2d_dgrad",
     "ascend950_conv3d_dgrad",
     "ascend950_bmm_broadcast",
     "basic_matmul",  # example 00
+    "ascend950_conv3d",
     "batched_matmul",  # example 01
     "grouped_matmul_slice_m",  # example 02
     "matmul_add",  # example 03
@@ -170,6 +180,7 @@ __all__ = [
     "gemv_aiv",  # example 17
     "gemv_aic",  # example 18
     "mla",  # example 19
+    "ascend950_mla",  # example 107
     "matmul_bias",  # example 20
     "basic_matmul_preload_zN",  # example 21
     "padding_splitk_matmul",  # example 22
@@ -178,7 +189,10 @@ __all__ = [
     "flash_attention_infer_tla",  # example 40
     "fag_tla",  # example 87
     "ascend950_flash_attention_infer",  # example 49
+    "ascend950_fmha_backward",  # example 105
     "ascend950_hstu_infer",  # example 83
+    "ascend950_hstu_backward",  # example 104
+    "ascend950_mamba_ssd",  # example 108
     "ascend950_fp8_mx_flash_attention_infer",  # example 65
     "matmul_full_loadA",  # example 25
     "matmul_relu",  # example 26
@@ -253,4 +267,7 @@ __all__ = [
     "ascend950_syrk_polynomial",  # example 82
     "ascend950_syrk",  # example 84
     "ascend950_iterbatch_broadcast_matmul",  # example 85
+    "ascend950_conv2d_wgrad",
+    "ascend950_conv3d_wgrad",
+    "matmul_layer_norm_matmul",  # 90
 ]

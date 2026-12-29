@@ -23,10 +23,13 @@
 
 namespace tla {
 
+inline constexpr llvm::StringLiteral kSimtLoopAnnotationAttrName = "tla.simt_loop_annotation";
+
 void registerTlaLowerDebugPrintPass();
 void registerTlaLowerScalarOpsPass();
 void registerTlaLowerFuncPass();
 void registerTlaInsertAutoMutexPass();
+void registerTlaLowerRmemPass();
 void registerTlaLowerScalarAccessPass();
 void registerTlaSplitMixedFuncPass();
 void registerTlaLowerTensorDescPass();
@@ -43,6 +46,7 @@ void registerTlaFinalizeMemrefPass();
 void registerTlaPrologueEpiloguePass();
 void registerTlaLowerProfilingPass();
 void registerTlaLowerAVEToRegbaseIntrinsPass();
+void registerTlaLowerControlFlowPass();
 void registerTlaLowerDoubleVlControlFlowPass();
 
 std::unique_ptr<mlir::Pass> createTlaVectorRegionSimdPass();
@@ -50,6 +54,7 @@ std::unique_ptr<mlir::Pass> createTlaVectorRegionSimtPass();
 std::unique_ptr<mlir::Pass> createTlaUnalignUregPass();
 std::unique_ptr<mlir::Pass> createTlaLowerMutexToStdPass();
 std::unique_ptr<mlir::Pass> createTlaLowerAVEToRegbaseIntrinsPass();
+std::unique_ptr<mlir::Pass> createTlaLowerControlFlowPass();
 std::unique_ptr<mlir::Pass> createTlaLowerDoubleVlControlFlowPass();
 mlir::FailureOr<llvm::StringRef> getPrintTensorHelperSuffix(mlir::Type elementType, std::string& diagnostic);
 

@@ -62,6 +62,18 @@ __aiv__ __attribute__((always_inline)) VectorReg<T> unpackRegImpl(VectorReg<U> s
     }
 }
 
+template <typename T, typename U, typename RegisterPair>
+__simd_callee__ inline void unpackRegX2(RegisterPair& result, VectorReg<U> src)
+{
+    using namespace AscendC::Reg;
+    RegTensor<U> source;
+    RegTensor<T, RegTraitNumTwo> wide;
+    source.reg[0] = src;
+    UnPack<T, U>(wide, source);
+    result.val[0] = reinterpret_cast<const VectorReg<U>&>(wide.reg[0]);
+    result.val[1] = reinterpret_cast<const VectorReg<U>&>(wide.reg[1]);
+}
+
 } // namespace
 
 #define REGISTER_PACK_REG(dst, src, part, high)                                                                 \
@@ -91,12 +103,39 @@ REGISTER_PACK_REG_PARTS(uint16_t, int32_t)
 REGISTER_PACK_REG_PARTS(uint16_t, uint32_t)
 REGISTER_PACK_REG_PARTS(uint32_t, int64_t)
 REGISTER_PACK_REG_PARTS(uint32_t, uint64_t)
+
+// The AVE cast is unpredicated for this unsaturated truncation.
+__aiv__ __attribute__((always_inline)) vector_s32 _mlir_ciface_cast_int64_t_to_int32_t(vector_2xvl_s64* src, ave_preg)
+{
+    using namespace AscendC::Reg;
+    RegTensor<int64_t, RegTraitNumTwo> source;
+    source.reg[0] = reinterpret_cast<const VectorReg<int64_t>&>(src->val[0]);
+    source.reg[1] = reinterpret_cast<const VectorReg<int64_t>&>(src->val[1]);
+    RegTensor<uint32_t> packed;
+    Pack<uint32_t, int64_t, HighLowPart::LOWEST>(packed, source);
+    return reinterpret_cast<const vector_s32&>(packed.reg[0]);
+}
+
 REGISTER_UNPACK_REG_PARTS(int16_t, int8_t)
 REGISTER_UNPACK_REG_PARTS(uint16_t, uint8_t)
 REGISTER_UNPACK_REG_PARTS(int32_t, int16_t)
 REGISTER_UNPACK_REG_PARTS(uint32_t, uint16_t)
 REGISTER_UNPACK_REG_PARTS(int64_t, int32_t)
 REGISTER_UNPACK_REG_PARTS(uint64_t, uint32_t)
+
+// The double-VL extension widens a full source register. The AVE call
+// convention carries a predicate even when all source lanes participate.
+__aiv__ __attribute__((always_inline)) void _mlir_ciface_cast_int32_t_to_int64_t(
+    vector_2xvl_s64* result, vector_s32 src, ave_preg)
+{
+    unpackRegX2<int64_t, int32_t>(*result, src);
+}
+
+__aiv__ __attribute__((always_inline)) void _mlir_ciface_cast_uint32_t_to_int64_t(
+    vector_2xvl_u64* result, vector_u32 src, ave_preg)
+{
+    unpackRegX2<uint64_t, uint32_t>(*result, src);
+}
 }
 
 #undef REGISTER_UNPACK_REG_PARTS

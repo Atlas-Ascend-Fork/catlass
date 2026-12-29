@@ -1,3 +1,13 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 //===----------------------------------------------------------------------===//
 // Enum cases, enums and enum attributes of the Tla dialect.
 //
@@ -32,6 +42,9 @@ def Tla_LayoutTag_ColMajorMxScaleB : I32EnumAttrCase<"ColMajorMxScaleB", 12>;
 // specializations serve it directly. RowMajor stays two-dimensional on purpose:
 // a flat tile says so with this tag rather than overloading RowMajor's shape.
 def Tla_LayoutTag_VectorLayout : I32EnumAttrCase<"VectorLayout", 13>;
+// Compact L1 matrices padded to four transfer elements on the contiguous axis.
+def Tla_LayoutTag_zNSmallC0 : I32EnumAttrCase<"zNSmallC0", 14>;
+def Tla_LayoutTag_nZSmallC0 : I32EnumAttrCase<"nZSmallC0", 15>;
 def Tla_LayoutTagEnum : Tla_I32Enum<"LayoutTag", "Tensor layout tag for tla.tensor types.", [
   Tla_LayoutTag_Unknown,
   Tla_LayoutTag_RowMajor,
@@ -46,10 +59,13 @@ def Tla_LayoutTagEnum : Tla_I32Enum<"LayoutTag", "Tensor layout tag for tla.tens
   Tla_LayoutTag_ColMajorMxScaleA,
   Tla_LayoutTag_RowMajorMxScaleB,
   Tla_LayoutTag_ColMajorMxScaleB,
-  Tla_LayoutTag_VectorLayout]>;
+  Tla_LayoutTag_VectorLayout,
+  Tla_LayoutTag_zNSmallC0,
+  Tla_LayoutTag_nZSmallC0]>;
 def Tla_LayoutTagAttr : Tla_I32EnumAttr<"layout_tag", Tla_LayoutTagEnum> {
   let description = [{
     tla layout_tag RowMajor,ColumnMajor,zN,nZ,L0Clayout,zNUnAlign,VectorLayout for generic data types,
+    zNSmallC0,nZSmallC0 for compact L1 matrices,
     and zZMxScale,nNMxScale,RowMajorMxScaleA,ColMajorMxScaleA,RowMajorMxScaleB,ColMajorMxScaleB for mxfp4/mxfp8 scale.
   }];
 }
@@ -61,7 +77,9 @@ def Tla_AddressSpace_L0a : I32EnumAttrCase<"l0a", 3>;
 def Tla_AddressSpace_L0b : I32EnumAttrCase<"l0b", 4>;
 def Tla_AddressSpace_L0c : I32EnumAttrCase<"l0c", 5>;
 def Tla_AddressSpace_Ub : I32EnumAttrCase<"ub", 6>;
+def Tla_AddressSpace_Ssbuf : I32EnumAttrCase<"ssbuf", 11>;
 def Tla_AddressSpace_Biasbuf : I32EnumAttrCase<"biasbuf", 12>;
+def Tla_AddressSpace_Rmem : I32EnumAttrCase<"rmem", 13>;
 def Tla_AddressSpaceEnum : Tla_I32Enum<"AddressSpace", "Tla pointer/tensor/memref address space.", [
   Tla_AddressSpace_Generic,
   Tla_AddressSpace_Gm,
@@ -70,7 +88,9 @@ def Tla_AddressSpaceEnum : Tla_I32Enum<"AddressSpace", "Tla pointer/tensor/memre
   Tla_AddressSpace_L0b,
   Tla_AddressSpace_L0c,
   Tla_AddressSpace_Ub,
-  Tla_AddressSpace_Biasbuf
+  Tla_AddressSpace_Ssbuf,
+  Tla_AddressSpace_Biasbuf,
+  Tla_AddressSpace_Rmem
 ]>;
 
 def Tla_Pipe_Scalar : I32EnumAttrCase<"scalar", 0>;
@@ -163,6 +183,25 @@ def Tla_L0C2UBModeAttr : Tla_EnumAttr<"L0C2UBMode", "l0c2ub_mode"> {
   let description = [{
     Copy L0C 2 UB split mode.
   }];
+}
+
+def Tla_L12UBMode_NoSplitVec0 : I32EnumAttrCase<"NO_SPLIT_VEC_0", 0>;
+def Tla_L12UBMode_NoSplitVec1 : I32EnumAttrCase<"NO_SPLIT_VEC_1", 1>;
+def Tla_L12UBModeEnum : Tla_I32Enum<"L12UBMode", "L1-to-UB destination vector core", [
+  Tla_L12UBMode_NoSplitVec0, Tla_L12UBMode_NoSplitVec1
+]>;
+def Tla_L12UBModeAttr : Tla_EnumAttr<"L12UBMode", "l12ub_mode"> {
+  let parameters = (ins EnumParameter<Tla_L12UBModeEnum>:$l12ub_mode);
+  let assemblyFormat = "`<` params `>`";
+}
+
+def Tla_AddrModeEnum : Tla_I32Enum<"AddrMode", "SIMD UB addressing mode", [
+  I32EnumAttrCase<"normal", 0>,
+  I32EnumAttrCase<"areg", 1>
+]>;
+def Tla_AddrModeAttr : Tla_EnumAttr<"AddrMode", "addr_mode"> {
+  let parameters = (ins EnumParameter<Tla_AddrModeEnum>:$addr_mode);
+  let assemblyFormat = "`<` params `>`";
 }
 
 // LoadDist Enum Attr
@@ -491,7 +530,7 @@ def Tla_RoundMode_CastFloor : I32EnumAttrCase<"cast_floor", 1>;
 def Tla_RoundMode_CastCeil : I32EnumAttrCase<"cast_ceil", 2>;
 def Tla_RoundMode_CastTrunc : I32EnumAttrCase<"cast_trunc", 3>;
 def Tla_RoundMode_CastNone : I32EnumAttrCase<"cast_none", 4>;
-def Tla_RoundMode_CastRint : I32EnumAttrCase<"cast_rint", 5>;
+def Tla_RoundMode_CastRoundeven : I32EnumAttrCase<"cast_roundeven", 5>;
 def Tla_RoundMode_CastOdd : I32EnumAttrCase<"cast_odd", 6>;
 def Tla_RoundMode_CastHybrid : I32EnumAttrCase<"cast_hybrid", 7>;
 def Tla_RoundModeEnum : Tla_I32Enum<"RoundMode", "Register conversion rounding mode.", [
@@ -500,7 +539,7 @@ def Tla_RoundModeEnum : Tla_I32Enum<"RoundMode", "Register conversion rounding m
   Tla_RoundMode_CastCeil,
   Tla_RoundMode_CastTrunc,
   Tla_RoundMode_CastNone,
-  Tla_RoundMode_CastRint,
+  Tla_RoundMode_CastRoundeven,
   Tla_RoundMode_CastOdd,
   Tla_RoundMode_CastHybrid
 ]>;
@@ -572,22 +611,18 @@ def Tla_DcciTargetAttr : Tla_I32EnumAttr<"dcci_target", Tla_DcciTargetEnum> {
   }];
 }
 
-// Subnormal handling of tla.log, matching LogAlgo in catlass/params.py.
-// flush_to_zero (the default, and the only form when the attribute is absent)
-// keeps the existing ave.hir.vln lowering. subnormal selects the software
-// implementation through the linked AIV bitcode helper, because vln flushes
-// positive subnormal inputs.
+// SIMD logarithm modes, matching LogAlgo in catlass/params.py.
 def Tla_LogAlgo_FlushToZero : I32EnumAttrCase<"flush_to_zero", 0>;
 def Tla_LogAlgo_Subnormal : I32EnumAttrCase<"subnormal", 1>;
 def Tla_LogAlgoEnum : Tla_I32Enum<
-    "LogAlgo", "Subnormal handling of tla.log.", [
+    "LogAlgo", "Subnormal handling of SIMD logarithms.", [
       Tla_LogAlgo_FlushToZero,
       Tla_LogAlgo_Subnormal
     ]>;
 def Tla_LogAlgoAttr : Tla_I32EnumAttr<"log_algo", Tla_LogAlgoEnum> {
   let description = [{
-    Optional tla.log attribute. Absent or flush_to_zero keeps the existing
-    ave.hir.vln path; subnormal calls the linked AIV bitcode helper that runs
-    the software log with FTZ disabled.
+    Optional attribute of tla.log, tla.log2 and tla.log10. Defaults to
+    flush_to_zero. Only tla.log in the default mode lowers to ave.hir.vln.
+    All other cases call the corresponding AIV bitcode helper.
   }];
 }

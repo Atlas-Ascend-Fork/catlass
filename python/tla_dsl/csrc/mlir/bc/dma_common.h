@@ -40,6 +40,8 @@ enum class LayoutTag : uint32_t
     RowMajorMxScaleB = 11,
     ColMajorMxScaleB = 12,
     VectorLayout = 13,
+    zNSmallC0 = 14,
+    nZSmallC0 = 15,
 };
 
 /// Unified 4D (12-field) tensor descriptor. Linear layouts (RowMajor/
@@ -54,8 +56,8 @@ struct TensorDesc {
     int64_t stride1;
     int64_t stride2;
     int64_t stride3;
-    uint32_t coord0;
-    uint32_t coord1;
+    int64_t coord0;
+    int64_t coord1;
     uint32_t originShape0;
     uint32_t originShape1;
 };
@@ -138,7 +140,7 @@ CATLASS_DEVICE auto makeVectorTlaLayout(const TensorDesc& desc)
 
 CATLASS_DEVICE int64_t makeVectorTlaCoord(const TensorDesc& desc)
 {
-    return static_cast<int64_t>(desc.coord0) * desc.stride0 + static_cast<int64_t>(desc.coord1);
+    return desc.coord0 * desc.stride0 + desc.coord1;
 }
 
 template <typename T>
@@ -344,7 +346,7 @@ CATLASS_DEVICE auto makeGMTensor(
     }
 }
 
-template <LayoutTag Tag, typename T>
+template <LayoutTag Tag, typename T, bool AlignedZN = false>
 CATLASS_DEVICE auto makeUBTensor(memref_t<__ubuf__ T, 1>* memref, const TensorDesc& desc)
 {
     AscendC::LocalTensor<T> tensor(AscendC::TPosition::VECCALC, localAddr(memref), elementCount(memref));
@@ -357,9 +359,13 @@ CATLASS_DEVICE auto makeUBTensor(memref_t<__ubuf__ T, 1>* memref, const TensorDe
     } else if constexpr (Tag == LayoutTag::ColumnMajor) {
         return tla::MakeTensor(
             tensor, makeColumnMajorTlaLayout(desc), makeTlaTileCoord(desc), Catlass::Arch::PositionUB{});
+    } else if constexpr (Tag == LayoutTag::zN && AlignedZN) {
+        return tla::MakeTensor(tensor, makezNTlaLayout<T>(desc), makeTlaTileCoord(desc), Catlass::Arch::PositionUB{});
     } else if constexpr (Tag == LayoutTag::zN || Tag == LayoutTag::zNUnAlign) {
         return tla::MakeTensor(
             tensor, makezNUnAlignTlaLayout<T>(desc), makeTlaTileCoord(desc), Catlass::Arch::PositionUB{});
+    } else if constexpr (Tag == LayoutTag::L0Clayout) {
+        return tla::MakeTensor(tensor, makeL0CTlaLayout<T>(desc), makeTlaTileCoord(desc), Catlass::Arch::PositionUB{});
     } else if constexpr (Tag == LayoutTag::zZMxScale) {
         static_assert(std::is_same_v<T, float8_e8m0_t>, "an MX scale tile is float8_e8m0_t");
         return tla::MakeTensor(
@@ -372,7 +378,8 @@ CATLASS_DEVICE auto makeUBTensor(memref_t<__ubuf__ T, 1>* memref, const TensorDe
         static_assert(
             Tag == LayoutTag::RowMajor || Tag == LayoutTag::ColumnMajor || Tag == LayoutTag::zN ||
                 Tag == LayoutTag::zNUnAlign || Tag == LayoutTag::VectorLayout,
-            "UB tensor supports RowMajor/ColumnMajor/VectorLayout/zN and zZMxScale/nNMxScale for float8_e8m0_t only");
+            "UB tensor supports RowMajor/ColumnMajor/VectorLayout/zN/L0Clayout and zZMxScale/nNMxScale for "
+            "float8_e8m0_t only");
     }
 }
 
@@ -384,6 +391,9 @@ CATLASS_DEVICE auto makeL1Tensor(memref_t<__cbuf__ T, 1>* memref, const TensorDe
         return tla::MakeTensor(tensor, makezNTlaLayout<T>(desc), makeTlaTileCoord(desc), Catlass::Arch::PositionL1{});
     } else if constexpr (Tag == LayoutTag::nZ) {
         return tla::MakeTensor(tensor, makenZTlaLayout<T>(desc), makeTlaTileCoord(desc), Catlass::Arch::PositionL1{});
+    } else if constexpr (Tag == LayoutTag::RowMajor) {
+        return tla::MakeTensor(
+            tensor, makeRowMajorTlaLayout<T>(desc), makeTlaTileCoord(desc), Catlass::Arch::PositionL1{});
     } else if constexpr (Tag == LayoutTag::VectorLayout) {
         // A row-major L1 tile is one contiguous run of elements, so it is built
         // rank-1: the VectorLayout TileCopyTla specializations match on that
@@ -409,8 +419,8 @@ CATLASS_DEVICE auto makeL1Tensor(memref_t<__cbuf__ T, 1>* memref, const TensorDe
     } else {
         static_assert(
             Tag == LayoutTag::zN || Tag == LayoutTag::nZ || Tag == LayoutTag::VectorLayout ||
-                Tag == LayoutTag::zNUnAlign,
-            "L1 tensor supports zN/nZ/VectorLayout/zNUnAlign and zZMxScale/nNMxScale for float8_e8m0_t only");
+                Tag == LayoutTag::zNUnAlign || Tag == LayoutTag::RowMajor,
+            "L1 tensor supports zN/nZ/VectorLayout/RowMajor/zNUnAlign and zZMxScale/nNMxScale for float8_e8m0_t only");
     }
 }
 
@@ -441,10 +451,15 @@ CATLASS_DEVICE auto makeL0BTensor(memref_t<__cb__ T, 1>* memref, const TensorDes
 template <LayoutTag Tag, typename T>
 CATLASS_DEVICE auto makeBiasTensor(memref_t<__biasbuf__ T, 1>* memref, const TensorDesc& desc)
 {
-    static_assert(Tag == LayoutTag::VectorLayout, "Bias tensor supports VectorLayout only");
     AscendC::LocalTensor<T> tensor(AscendC::TPosition::C2, localAddr(memref), elementCount(memref));
-    return tla::MakeTensor(
-        tensor, makeVectorTlaLayout(desc), tla::MakeCoord(makeVectorTlaCoord(desc)), Catlass::Arch::PositionBias{});
+    if constexpr (Tag == LayoutTag::RowMajor) {
+        return tla::MakeTensor(
+            tensor, makeRowMajorTlaLayout<T>(desc), makeTlaTileCoord(desc), Catlass::Arch::PositionBias{});
+    } else {
+        static_assert(Tag == LayoutTag::VectorLayout, "Bias tensor supports VectorLayout or RowMajor");
+        return tla::MakeTensor(
+            tensor, makeVectorTlaLayout(desc), tla::MakeCoord(makeVectorTlaCoord(desc)), Catlass::Arch::PositionBias{});
+    }
 }
 
 template <LayoutTag Tag, typename T>
@@ -469,6 +484,5 @@ CATLASS_DEVICE auto makeL0CTensor(memref_t<__cc__ T, 1>* memref, const TensorDes
     TensorDesc                                                                                                       \
     {                                                                                                                \
         (uint32_t) P##Shape0, (uint32_t)P##Shape1, (uint32_t)P##Shape2, (uint32_t)P##Shape3, P##Stride0, P##Stride1, \
-            P##Stride2, P##Stride3, (uint32_t)P##Coord0, (uint32_t)P##Coord1, (uint32_t)P##OrgShape0,                \
-            (uint32_t)P##OrgShape1                                                                                   \
+            P##Stride2, P##Stride3, P##Coord0, P##Coord1, (uint32_t)P##OrgShape0, (uint32_t)P##OrgShape1             \
     }

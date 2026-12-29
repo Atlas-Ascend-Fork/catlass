@@ -14,6 +14,8 @@
 #define K_MAX_SHAPE_DIM 0
 #endif
 
+#include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include "catlass/gemm/kernel/quant_matmul_per_group_per_block_tla.hpp"
 
@@ -38,7 +40,23 @@ using namespace tla;
 
 using Options = GemmOptions;
 
-static void Run(const Options& options)
+namespace {
+
+// std::atoi returns int and assigning it to uint32_t wraps negative values into huge numbers,
+// so validate the dimensions as signed integers before parsing.
+bool IsPositiveDim(const char* text)
+{
+    if (text == nullptr || *text == '\0') {
+        return false;
+    }
+    char* end = nullptr;
+    const long long value = std::strtoll(text, &end, 10);
+    return end != text && *end == '\0' && value > 0 && value <= static_cast<long long>(UINT32_MAX);
+}
+
+} // namespace
+
+static int Run(const Options& options)
 {
     aclrtStream stream{nullptr};
 
@@ -131,21 +149,14 @@ static void Run(const Options& options)
     // Get the number of cube cores of the current hardware
     auto aicCoreNum = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
 
-#if defined(CATLASS_ARCH) && CATLASS_ARCH == 9201
-    using ArchTag = Arch::Ascend960DT;
-#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 9202
-    using ArchTag = Arch::Ascend960PR;
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3511
+    using ArchTag = Arch::Ascend950NX_RZ;
+#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 3512
+    using ArchTag = Arch::Ascend950NX_ZR;
 #else
     using ArchTag = Arch::Ascend950;
 #endif
     constexpr bool enableUnitFlag = false;
-    constexpr bool useHF32 = false;
-    constexpr bool enableL1Resident = false;
-    constexpr uint32_t l0CStages = 2;
-    constexpr uint32_t l1AStages = 2;
-    constexpr uint32_t l1BStages = 2;
-    constexpr uint32_t l0AStages = 2;
-    constexpr uint32_t l0BStages = 2;
     using DispatchPolicy = Gemm::MmadPingpongPertile<ArchTag, enableUnitFlag>;
     using L1TileShape = Shape<Int<256>, Int<128>, Int<128>>;
     using L0TileShape = Shape<Int<256>, Int<128>, Int<128>>;
@@ -157,7 +168,7 @@ static void Run(const Options& options)
 
     using TileCopy = Gemm::Tile::PackedTileCopyTlaToUB<
         ArchTag, ElementA, LayoutTagA, ElementB, LayoutTagB, ElementC, LayoutTagC, ElementBias,
-#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 9201 || CATLASS_ARCH == 9202)
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512)
         Gemm::Tile::CopyL0CToUBMode::NO_SPLIT>;
 #else
         Gemm::Tile::CopyL0CToUBMode::SPLIT_M>;
@@ -195,7 +206,18 @@ static void Run(const Options& options)
          tla::get<2>(L0TileShape{})}};
 
     MatmulAdapter matmulOp;
-    matmulOp.CanImplement(arguments);
+    if (matmulOp.CanImplement(arguments) != Status::kSuccess) {
+        std::cerr << "CanImplement check failed: unsupported problem shape." << std::endl;
+        ACL_CHECK(aclrtFree(deviceA));
+        ACL_CHECK(aclrtFree(deviceB));
+        ACL_CHECK(aclrtFree(deviceX1Scale));
+        ACL_CHECK(aclrtFree(deviceX2Scale));
+        ACL_CHECK(aclrtFree(deviceC));
+        ACL_CHECK(aclrtDestroyStream(stream));
+        ACL_CHECK(aclrtResetDevice(options.deviceId));
+        ACL_CHECK(aclFinalize());
+        return 1;
+    }
     sizeWorkspace = matmulOp.GetWorkspaceSize(arguments);
     if (sizeWorkspace > 0) {
         ACL_CHECK(aclrtMalloc(reinterpret_cast<void**>(&deviceWorkspace), sizeWorkspace, ACL_MEM_MALLOC_HUGE_FIRST));
@@ -235,14 +257,19 @@ static void Run(const Options& options)
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(options.deviceId));
     ACL_CHECK(aclFinalize());
+
+    return errorIndices.empty() ? 0 : 1;
 }
 
 int main(int argc, const char** argv)
 {
+    if (argc >= 4 && (!IsPositiveDim(argv[1]) || !IsPositiveDim(argv[2]) || !IsPositiveDim(argv[3]))) {
+        std::cerr << "m, n and k must be positive integers no greater than UINT32_MAX." << std::endl;
+        return 1;
+    }
     Options options;
     if (options.Parse(argc, argv) != 0) {
         return -1;
     }
-    Run(options);
-    return 0;
+    return Run(options);
 }

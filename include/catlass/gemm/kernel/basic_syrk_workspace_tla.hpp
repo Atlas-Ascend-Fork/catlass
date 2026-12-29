@@ -1,14 +1,11 @@
 /**
- * This program is free software, you can redistribute it and/or modify.
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * Licensed under CANN Open Software License Agreement Version 2.0 (the
- * "License"). Please refer to the License for details. You may not use this
- * file except in compliance with the License. THIS SOFTWARE IS PROVIDED ON AN
- * "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS
- * FOR A PARTICULAR PURPOSE. See LICENSE in the root of the software repository
- * for the full text of the License.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
  */
 
 #ifndef CATLASS_GEMM_KERNEL_BASIC_SYRK_WORKSPACE_TLA_HPP
@@ -264,7 +261,7 @@ public:
         BlockEpilogue blockEpilogue(resource, epiParams);
 
         uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
-        uint32_t aicBlockIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
+        uint32_t aicBlockIdx = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
         uint32_t aicBlockNum = AscendC::GetBlockNum();
         uint32_t wsStage = 0;
 
@@ -291,7 +288,8 @@ public:
                     tla::MakeShape(mActual, nActual), tla::MakeStride(static_cast<int64_t>(L1_TILE_N), tla::Int<1>{}));
                 auto tensorP = tla::MakeTensor(gmP, layoutP, Arch::PositionGM{});
                 blockEpilogue(tensorP, mStart, nStart, mActual, nActual, batchOffsetY);
-            } else if (dualWrite) {
+            }
+            if (dualWrite && (subBlockIdx != 0 || !std::is_same_v<ArchTag, Arch::Ascend950>)) {
                 // ColumnMajor(L1_M, L1_N) store ≡ RowMajor(nActual, mActual) with row stride L1_M.
                 AscendC::GlobalTensor<ElementP> gmPT;
                 gmPT.SetGlobalBuffer((__gm__ ElementP*)(stageBase + SLOT_BYTES));

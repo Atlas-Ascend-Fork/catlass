@@ -1,3 +1,13 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 //===----------------------------------------------------------------------===//
 // Architecture queries: the ``arch.*`` ops that report where the running code
 // sits in the grid, and the SIMT thread facilities.
@@ -17,6 +27,19 @@ def Tla_ProfStartOp : Tla_Op<"prof_start", []> {
 def Tla_ProfEndOp : Tla_Op<"prof_end", []> {
   let summary = "End best-effort device profiling at this position";
   let assemblyFormat = [{ attr-dict }];
+}
+
+class Tla_TraceOp<string mnemonic> : Tla_Op<mnemonic, []> {
+  let arguments = (ins Tla_PipeAttr:$pipe, ConfinedAttr<I32Attr, [IntNonNegative, IntMaxValue<1023>]>:$apid);
+  let assemblyFormat = "`[` $pipe `]` $apid attr-dict";
+}
+
+def Tla_TraceStartOp : Tla_TraceOp<"trace_start"> {
+  let summary = "Mark the start of a trace interval on the selected pipe";
+}
+
+def Tla_TraceEndOp : Tla_TraceOp<"trace_end"> {
+  let summary = "Mark the end of a trace interval on the selected pipe";
 }
 
 // Grid coordinates. Used by every kernel -- SIMD, SIMT, cube and mixed alike.
@@ -149,9 +172,9 @@ def Tla_ThreadBlockDimOp : Tla_Op<"arch.thread_block_dim", [Pure]> {
   let description = [{
     Return the enclosing thread block's ``(x, y, z)`` extents as signless
     ``i32``. This is the SIMT thread geometry; the number of blocks in the
-    launch is ``tla.arch.block_num``. Lowers to the three separate
-    ``hivm_regbaseintrins.block_dim_{x,y,z}`` intrinsics. Results with no uses
-    are not materialized.
+    launch is ``tla.arch.block_num``. Used components fold to constants when
+    the enclosing SIMT region specifies the dimensions. Without that context,
+    they lower to ``hivm_regbaseintrins.block_dim_{x,y,z}`` intrinsics.
   }];
   let results = (outs I32:$x, I32:$y, I32:$z);
   let assemblyFormat = [{
@@ -239,6 +262,27 @@ def Tla_ArchWarpReduceOp : Tla_Op<"arch.warp_reduce",
   let assemblyFormat = "$kind $value attr-dict `:` type($result)";
 }
 
+// Per-thread population count. SIMT only: counts the set bits of the 32- or
+// 64-bit scalar value. The frontend's unsigned types arrive as signless
+// integers of the same width; the helper ABI is __popc(unsigned int / unsigned
+// long long), which returns int.
+def Tla_ArchPopcOp : Tla_Op<"arch.popc", [Pure]> {
+  let summary = "Per-thread population count of a 32- or 64-bit integer scalar";
+  let description = [{
+    Count the set bits in the 32-bit or 64-bit scalar ``value`` for one thread.
+    The result is ``i32`` whatever the operand width; a 32-bit operand yields a
+    count in ``[0, 32]`` and a 64-bit operand one in ``[0, 64]``. Only available
+    inside a ``tla.vec.func`` with ``mode = "simt"``.
+
+    Lowers to the ``_mlir_ciface_tla_simt_popc_u32`` / ``_u64`` bitcode helper,
+    which calls the Ascend C SIMT ``__popc`` function.
+  }];
+  let arguments = (ins AnyTypeOf<[I32, I64]>:$value);
+  let results = (outs I32:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = "$value attr-dict `:` type($value) `->` type($result)";
+}
+
 def Tla_ArchDcachePrefetchOp : Tla_Op<"arch.dcache_prefetch", [MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "Request one GM data-cache line on the issuing scalar core";
   let arguments = (ins Tla_PtrType:$address, I64:$byte_offset);
@@ -284,6 +328,18 @@ def Tla_ArchDcciCachelineOp : Tla_Op<"arch.dcci_cacheline", [MemoryEffects<[MemR
   let assemblyFormat = [{ $address attr-dict }];
 }
 
+def Tla_ArchDcciUbCachelineOp : Tla_Op<"arch.dcci_ub_cacheline", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Clean and invalidate the one UB dcache line holding an address";
+  let description = [{
+    Write back and invalidate the UB dcache line containing the byte address.
+    This UB single-cache-line operation is available only on AIV and requires
+    CTRL[49] to be enabled before maintenance. It emits ``hivm.DCCI.DST.UB``.
+  }];
+  let arguments = (ins I64:$address);
+  let hasVerifier = 1;
+  let assemblyFormat = [{ $address attr-dict }];
+}
+
 def Tla_ArchDcciCachelinesOp : Tla_Op<"arch.dcci_cachelines", [MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "Clean and invalidate every valid dcache line of one domain";
   let description = [{
@@ -292,10 +348,10 @@ def Tla_ArchDcciCachelinesOp : Tla_Op<"arch.dcci_cachelines", [MemoryEffects<[Me
     whole unit of work.
 
     ``target`` is a ``tla.dcci_target``: ``all`` covers the core's whole
-    dcache, ``gm_l2`` the GM-addressed lines (native OUT), and ``st_atomic``
-    the lines used by scalar atomic stores. ``ub`` is rejected -- the native
-    whole-UB form is AIV-only and depends on UB dcache being enabled through
-    CTRL[49].
+    dcache, ``gm_l2`` the GM-addressed lines (native OUT), ``st_atomic``
+    the lines used by scalar atomic stores. ``ub`` cleans and invalidates every
+    valid cache line holding a UB address on the current AIV.
+    UB is AIV-only and requires CTRL[49] to be enabled before maintenance.
 
     ``tla-lower-scalar-ops`` rewrites this into ``hivm.dcci`` with mode
     ``all_cache_lines`` and the matching data cache kind. There is no address to
@@ -399,4 +455,170 @@ def Tla_ArchSetCtrlOp : Tla_Op<"arch.set_ctrl", []> {
   let arguments = (ins I64:$bits, I64Attr:$mask);
   let hasVerifier = 1;
   let assemblyFormat = "$bits attr-dict";
+}
+
+//===----------------------------------------------------------------------===//
+// Scalar PIPE_S atomics on a global-memory element address.
+//
+// PIPE_S has no per-lane address state: one dynamic execution updates one
+// address. The pointer carries the element type and address space, exactly
+// as the SIMT counterpart does, so the caller computes the element address and
+// the operation performs no coordinate folding. Both ops return the value the
+// instruction replaced (the fetching form).
+//===----------------------------------------------------------------------===//
+
+def Tla_ArchAtomicAddOp : Tla_Op<"arch.atomic_add", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Scalar PIPE_S atomic add on a global-memory element address";
+  let description = [{
+    Atomically add one scalar to the global-memory element ``ptr`` addresses on
+    PIPE_S, from the scalar part of a ``tla.vector`` or ``tla.cube`` region:
+    called directly in either region, never inside a ``tla.vec.func``. No
+    coordinate is folded: the pointer is the element address, usually
+    ``t.ptr_with_coord`` for the first element of a view, or another pointer
+    built inside the region.
+
+    The pointee fixes the element type: ``i32``, ``ui32``, ``i64``, ``ui64``
+    or ``f32``, and the address space must be ``gm``. The operation returns the
+    value it replaced; a returned ``ui32``/``ui64`` value can be written
+    straight back to a tensor of the same type.
+
+    The arch-op lowering pass (``tla-lower-block-idx``) rewrites the operation
+    into ``llvm.inttoptr`` + ``llvm.call_intrinsic
+    "llvm.hivm.atom.ADD.G.<type>"``; ``tla-lower-ptr`` only turns its
+    ``!tla.ptr`` operand into an i64 byte address.
+  }];
+  let arguments = (ins Tla_PtrType:$ptr, Tla_ScalarValueType:$value);
+  let results = (outs Tla_ScalarValueType:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = [{
+    $ptr `,` $value attr-dict `:` qualified(type($ptr)) `,` type($value) `->` type($result)
+  }];
+}
+
+def Tla_ArchAtomicExchOp : Tla_Op<"arch.atomic_exch", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Scalar PIPE_S atomic exchange on a global-memory element address";
+  let description = [{
+    Atomically replace the global-memory element ``ptr`` addresses with
+    ``value`` on PIPE_S and return the replaced value, from a ``tla.vector`` or
+    ``tla.cube`` region. Address semantics match ``tla.arch.atomic_add``: the
+    pointer is the element address and no coordinate is folded.
+
+    The pointee must be ``ui32`` or ``ui64`` and in ``gm``; these are the forms
+    the hardware exchange instruction provides. The arch-op lowering pass
+    (``tla-lower-block-idx``) rewrites the operation into
+    ``llvm.hivm.atom.EXCH.G.<u32|u64>``.
+  }];
+  let arguments = (ins Tla_PtrType:$ptr, Tla_ScalarValueType:$value);
+  let results = (outs Tla_ScalarValueType:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = [{
+    $ptr `,` $value attr-dict `:` qualified(type($ptr)) `,` type($value) `->` type($result)
+  }];
+}
+
+// Scalar GM atomic compare-and-swap on PIPE_S. Not Pure: each call is a
+// read-modify-write of one global address, and CSE or LICM must not merge or
+// hoist repeated updates. ``tla-lower-ptr`` rewrites the ``!tla.ptr`` operand
+// to an i64 byte address; ``tla-lower-scalar-ops`` then emits an ALWAYS_INLINE
+// call into ``bc/Scalar/atomic.cpp``.
+def Tla_ArchAtomicCasOp : Tla_Op<"arch.atomic_cas", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Scalar compare-and-swap of one global-memory element";
+  let description = [{
+    Atomically read ``old = *ptr``. Write ``value`` only when ``old`` equals
+    ``compare``; otherwise leave the element unchanged. Always return ``old``.
+
+    The address is a ``gm`` ``!tla.ptr`` before ``tla-lower-ptr``, and an i64
+    byte address afterwards. Only ``ui32`` (4-byte aligned) and ``ui64``
+    (8-byte aligned) are supported. The op runs on the scalar unit of AIC or
+    AIV and must not appear inside ``tla.vec.func``.
+  }];
+  let arguments = (ins AnyTypeOf<[Tla_PtrType, I64]>:$ptr,
+                       Tla_ScalarValueType:$compare,
+                       Tla_ScalarValueType:$value);
+  let results = (outs Tla_ScalarValueType:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = [{
+    $ptr `,` $compare `,` $value attr-dict `:`
+    qualified(type($ptr)) `,` type($compare) `,` type($value) `->` type($result)
+  }];
+}
+
+// Scalar GM atomic max/min on PIPE_S. These are not Pure: each one is a
+// read-modify-write of one global address, and CSE or LICM must not merge or
+// hoist repeated updates. ``tla-lower-ptr`` rewrites the ``!tla.ptr`` operand
+// to an i64 byte address; ``tla-lower-scalar-ops`` then emits an ALWAYS_INLINE
+// call into ``bc/Scalar/atomic.cpp``. The value type selects the signed,
+// unsigned, or floating-point implementation.
+def Tla_ArchAtomicMaxOp : Tla_Op<"arch.atomic_max", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Scalar atomic maximum of one global-memory element";
+  let description = [{
+    Atomically replace the global element ``ptr`` addresses with the maximum of
+    its current value and ``value``, using the signed, unsigned, or float
+    comparison of the element type, and return the previous value.
+
+    The address is a ``gm`` ``!tla.ptr`` before ``tla-lower-ptr``, and an i64
+    byte address afterwards. The op runs on the scalar unit
+    of AIC or AIV and must not appear inside ``tla.vec.func``.
+  }];
+  let arguments = (ins AnyTypeOf<[Tla_PtrType, I64]>:$ptr,
+                       Tla_ScalarValueType:$value);
+  let results = (outs Tla_ScalarValueType:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = [{
+    $ptr `,` $value attr-dict `:` qualified(type($ptr)) `,` type($value) `->` type($result)
+  }];
+}
+
+def Tla_ArchAtomicMinOp : Tla_Op<"arch.atomic_min", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Scalar atomic minimum of one global-memory element";
+  let description = [{
+    Atomically replace the global element ``ptr`` addresses with the minimum of
+    its current value and ``value``, using the signed, unsigned, or float
+    comparison of the element type, and return the previous value.
+
+    Address and placement rules match ``tla.arch.atomic_max``.
+  }];
+  let arguments = (ins AnyTypeOf<[Tla_PtrType, I64]>:$ptr,
+                       Tla_ScalarValueType:$value);
+  let results = (outs Tla_ScalarValueType:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = [{
+    $ptr `,` $value attr-dict `:` qualified(type($ptr)) `,` type($value) `->` type($result)
+  }];
+}
+
+//===----------------------------------------------------------------------===//
+// Runtime system resource and variable queries.
+//===----------------------------------------------------------------------===//
+
+def Tla_ArchDynamicUbSizeOp : Tla_Op<"arch.dynamic_ub_size", [Pure]> {
+  let summary = "Return the launch-time dynamic Unified Buffer size in bytes";
+  let description = [{
+    Return the dynamic Unified Buffer size in bytes requested at kernel launch
+    (``ub=``) as a signless ``i32``.
+
+    ``tla-lower-ptr`` folds this op to ``0`` when the kernel declares no dynamic
+    UB region (``tla.dynamic_ub_base``), or lowers it to a hidden ``i64`` kernel
+    argument carrying the launch ``ub=`` byte count truncated to ``i32``.
+
+    The value is constant for the lifetime of a kernel launch, so the op is
+    marked ``Pure`` and repeated reads may be merged or hoisted.
+  }];
+  let results = (outs I32:$size);
+  let hasVerifier = 1;
+  let assemblyFormat = [{ attr-dict `->` type($size) }];
+}
+
+def Tla_ArchGetProgramCounterOp : Tla_Op<"arch.get_program_counter", []> {
+  let summary = "Read the issuing core's scalar program counter (low 48 bits)";
+  let description = [{
+    Return the issuing core's current scalar program counter with the low 48
+    bits preserved and upper 16 bits zeroed as a signless ``i64``.
+
+    Keep this op non-``Pure`` to preserve PC reads during IR lowering.
+    The backend may share a PC read instruction across source call sites.
+  }];
+  let results = (outs I64:$pc);
+  let hasVerifier = 1;
+  let assemblyFormat = [{ attr-dict `->` type($pc) }];
 }

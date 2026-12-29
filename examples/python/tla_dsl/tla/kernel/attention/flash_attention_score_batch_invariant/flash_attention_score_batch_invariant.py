@@ -3206,7 +3206,31 @@ def _softmax_wrap_mask(
 
 
 _NPU_ARCH = "--npu-arch 3510"
-_ARTIFACTS: dict = {}
+
+
+@dataclass(frozen=True)
+class CompileKey:
+    """Everything that changes one flash_attention_score compiled artifact.
+
+    ``dtypes``/``device`` are part of the key so that fp16, bf16 and fp32 runs
+    (or different NPUs) never share an artifact, even when shapes match.
+    """
+
+    shapes: tuple
+    dtypes: tuple
+    is_fp16: bool
+    uniform_q: int
+    uniform_kv: int
+    tasks_per_batch: int
+    head_dim: int
+    dense_mask: bool
+    mask_stride: int
+    sparse: int
+    head_major: bool
+    device: str
+
+
+_ARTIFACTS: dict[CompileKey, object] = {}
 
 
 def _tla_tensor(buf: torch.Tensor):
@@ -3242,7 +3266,9 @@ def _bind(buf: torch.Tensor):
 _BLOCK_NUM: dict = {}
 
 
-def _block_num(device: int = 0) -> int:
+def _block_num(device: int = None) -> int:
+    if device is None:
+        device = torch.npu.current_device()
     cores = _BLOCK_NUM.get(int(device))
     if cores is None:
         props = torch.npu.get_device_properties(int(device))
@@ -3329,9 +3355,12 @@ def _compile(
     mask_stride,
     sparse,
     head_major,
+    dtypes,
+    device,
 ):
-    key = (
+    key = CompileKey(
         tuple(tuple(t.shape) for t in targs),
+        dtypes,
         is_fp16,
         uniform_q,
         uniform_kv,
@@ -3341,6 +3370,7 @@ def _compile(
         mask_stride,
         sparse,
         head_major,
+        device,
     )
     art = _ARTIFACTS.get(key)
     if art is None:
@@ -3536,10 +3566,12 @@ def _launch(
         int(mask_stride),
         sparse,
         head_major,
+        (q2d.dtype, k2d.dtype, v2d.dtype, out.dtype, smax.dtype, ssum.dtype),
+        str(device),
     )
     if os.environ.get("FA_COMPILE_ONLY") == "1":
         return out[:, :d_in], smax, ssum
-    art(*args, block_num=_block_num())
+    art(*args, block_num=_block_num(q2d.device.index))
     return out[:, :d_in], smax, ssum
 
 

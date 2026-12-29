@@ -130,6 +130,17 @@ def _binary_op(
         if flip:
             lhs_ir, rhs_ir = rhs_ir, lhs_ir
 
+        # arith uses signless integers. Keep the original bit width for UInt values.
+        has_unsigned_operands = (
+            mlir_ir.IntegerType.isinstance(lhs_ir.type) and mlir_ir.IntegerType(lhs_ir.type).is_unsigned
+        )
+        if has_unsigned_operands:
+            from ..core_api import _as_signless_int_ssa
+
+            width = type(lhs).width
+            lhs_ir = _as_signless_int_ssa(lhs_ir, width, what="left operand", loc=loc)
+            rhs_ir = _as_signless_int_ssa(rhs_ir, width, what="right operand", loc=loc)
+
         if op in _COMPARE_OPS:
             # Inside a SIMT region a comparison is a TLA op like the arithmetic
             # ones; tla-vector-region-simt lowers it back to the arith op below.
@@ -251,9 +262,13 @@ def _binary_op(
         result = mlir_ir.Operation.create(
             name,
             operands=[lhs_ir, rhs_ir],
-            results=[_scalar_mlir_type(res_type)],
+            results=[lhs_ir.type if has_unsigned_operands else _scalar_mlir_type(res_type)],
             loc=loc,
         ).results[0]
+        if has_unsigned_operands:
+            from ..core_api import _as_unsigned_view
+
+            result = _as_unsigned_view(result, res_type.width, loc=loc)
         return res_type(result)
 
     return wrapper
@@ -467,11 +482,26 @@ class DslType(type):
         return cls._is_abstract
 
 
-def _emit_scalar_cast(cast_name, src, dst_ty, loc):
-    """Emit a scalar conversion, as tla.simt_cast inside a SIMT region.
+def _emit_arith_cast(cast_name, src, dst_ty, loc):
+    """Use signless integers for arith and restore the requested unsigned view."""
+    from ..core_api import _as_signless_int_ssa, _as_unsigned_view
 
-    Outside one this stays a plain arith op, the way it always was.
-    """
+    src_int = mlir_ir.IntegerType(src.type) if mlir_ir.IntegerType.isinstance(src.type) else None
+    if src_int is not None and src_int.is_unsigned:
+        src = _as_signless_int_ssa(src, src_int.width, what=cast_name, loc=loc)
+
+    dst_int = mlir_ir.IntegerType(dst_ty) if mlir_ir.IntegerType.isinstance(dst_ty) else None
+    unsigned = dst_int is not None and dst_int.is_unsigned
+    result_ty = mlir_ir.IntegerType.get_signless(dst_int.width) if unsigned else dst_ty
+    # Changing only signedness needs no bitcast once both types are signless.
+    result = src
+    if src.type != result_ty:
+        result = mlir_ir.Operation.create(cast_name, operands=[src], results=[result_ty], loc=loc).results[0]
+    return _as_unsigned_view(result, dst_int.width, loc=loc) if unsigned else result
+
+
+def _emit_scalar_cast(cast_name, src, dst_ty, loc):
+    """Emit a scalar conversion, as tla.simt_cast inside a SIMT region."""
     from ..runtime import _in_simt_vec_func
 
     if _in_simt_vec_func():
@@ -482,7 +512,7 @@ def _emit_scalar_cast(cast_name, src, dst_ty, loc):
             attributes={"kind": mlir_ir.StringAttr.get(cast_name.split(".")[1])},
             loc=loc,
         ).results[0]
-    return mlir_ir.Operation.create(cast_name, operands=[src], results=[dst_ty], loc=loc).results[0]
+    return _emit_arith_cast(cast_name, src, dst_ty, loc)
 
 
 def _round_f32_encoding_to_bf16(bits: int) -> int:
@@ -673,22 +703,7 @@ class NumericMeta(DslType):
         **kwargs: Any,
     ) -> Any:
         del kwargs
-
-        def _extract_mlir_values(self: "Numeric") -> tuple[mlir_ir.Value, ...]:
-            return (self.ir_value(),)
-
-        def _new_from_mlir_values(self: "Numeric", values: list[Any] | tuple[Any, ...]) -> "Numeric":
-            if len(values) != 1:
-                raise TypeError(f"Numeric expects 1 MLIR value after dynamic if, got {len(values)}")
-            return type(self)(values[0])
-
-        new_attrs = {
-            "__extract_mlir_values__": _extract_mlir_values,
-            "__new_from_mlir_values__": _new_from_mlir_values,
-        }
-        # Prefer explicit methods defined on the class body.
-        new_attrs.update(attrs)
-        new_cls = super().__new__(cls, name, bases, new_attrs, is_abstract=is_abstract)
+        new_cls = super().__new__(cls, name, bases, attrs, is_abstract=is_abstract)
         new_cls.width = width
         new_cls.dtype = dtype
         new_cls.signed = signed
@@ -1091,6 +1106,7 @@ class Numeric(metaclass=NumericMeta, is_abstract=True):
     dtype: ClassVar[str] = ""
     width: ClassVar[int] = 0
     signed: ClassVar[bool] = True
+    _scf_value_count: ClassVar[int] = 1
 
     def __new__(cls, value: Any = None, *args: Any, **kwargs: Any) -> Any:
         del args, kwargs
@@ -1099,6 +1115,14 @@ class Numeric(metaclass=NumericMeta, is_abstract=True):
         if value is None:
             raise TypeError(f"{cls.__name__}() missing required argument: 'value'")
         return object.__new__(cls)
+
+    def __extract_mlir_values__(self) -> tuple[mlir_ir.Value, ...]:
+        return (self.ir_value(),)
+
+    def __new_from_mlir_values__(self, values: list[mlir_ir.Value] | tuple[mlir_ir.Value, ...]) -> Numeric:
+        if len(values) != 1:
+            raise TypeError(f"Numeric expects 1 MLIR value after dynamic if, got {len(values)}")
+        return type(self)(values[0])
 
     def __init__(
         self,
@@ -1191,6 +1215,8 @@ class Numeric(metaclass=NumericMeta, is_abstract=True):
             # Storage / flat GM->L1 VectorLayout staging only. Cast and AVE paths
             # still refuse f64; do not treat this as a compute type.
             token = "f64"
+        elif isinstance(ty, mlir_ir.ComplexType):
+            token = str(ty)
         elif isinstance(ty, mlir_ir.Float8E4M3FNType):
             token = "f8e4m3fn"
         elif isinstance(ty, mlir_ir.Float8E5M2Type):
@@ -1453,15 +1479,7 @@ class Numeric(metaclass=NumericMeta, is_abstract=True):
                 f"vs {dtype.__name__}({dtype.width})"
             )
         src = self.ir_value(loc=loc)
-        if src.type == _scalar_mlir_type(dtype):
-            return dtype(src)
-        result = mlir_ir.Operation.create(
-            "arith.bitcast",
-            operands=[src],
-            results=[_scalar_mlir_type(dtype)],
-            loc=loc,
-        ).results[0]
-        return dtype(result)
+        return dtype(_emit_arith_cast("arith.bitcast", src, _scalar_mlir_type(dtype), loc))
 
     def __repr__(self) -> str:
         if isinstance(self.value, mlir_ir.Value):
@@ -1711,6 +1729,272 @@ class Float(Numeric, metaclass=FloatMeta, width=32, mlir_type=_mlir_f32, is_abst
         result = mlir_ir.Operation.create(name, operands=[v], results=[v.type], loc=loc).results[0]
         return type(self)(result)
 
+    @dsl_user_op
+    def floor(self, *, loc: mlir_ir.Location | None = None) -> "Float":
+        """Directory: Scalar Compute
+
+        Description:
+            Round a scalar float toward negative infinity.
+
+            Parameters:
+            - (none besides `self`)
+
+            Constraints:
+            - Must be called inside a `@tla.kernel` body.
+            - For a runtime scalar, only supported inside
+              `tla.vec.func(mode="simt")` (f16/f32/bf16); calling it outside
+              this region raises `TypeError`.
+            - Float constants of f16/f32/bf16 are converted to the declared
+              element type first, then rounded with Python `math.floor()`;
+              NaN and +/-Inf are returned unchanged, and `-0.0` returns `+0.0`.
+            - Other float types (e.g. `Float64`) raise `TypeError` for both
+              runtime scalars and constants.
+
+            Example:
+            ```python
+            with tla.vec.func(mode="simt", thread_block_dim=64):
+                tid, _, _ = tla.arch.thread_idx()
+                out[tid] = tla.Float32(-1.5).floor()
+            ```
+        """
+        if type(self).dtype not in ("f16", "f32", "bf16"):
+            raise TypeError(f"floor requires f16, f32, or bf16 element type, got {type(self).dtype}")
+        if isinstance(self.value, (int, float, bool)):
+            # Fold at the declared precision so a literal and the materialized
+            # device constant agree (e.g. BFloat16(9.99) is already 10.0).
+            value = _round_host_float_to_dtype(float(self.value), type(self))
+            if not math.isfinite(value):
+                return type(self)(value)
+            return type(self)(math.floor(value))
+        if _current_frontend_state() is None:
+            raise RuntimeError("Float.floor on SSA requires frontend context")
+        from ..runtime import _in_simt_vec_func
+
+        if not _in_simt_vec_func():
+            raise TypeError(
+                "floor on a scalar is only available inside a "
+                "tla.vec.func(mode='simt'); got "
+                f"{type(self).__name__}. Use a SIMT region, or pass a "
+                "VectorSSA for the whole-vector form"
+            )
+        v = self.ir_value(loc=loc)
+        result = mlir_ir.Operation.create("tla.simt_floor", operands=[v], results=[v.type], loc=loc).results[0]
+        return type(self)(result)
+
+    @dsl_user_op
+    def trunc(self, *, loc: mlir_ir.Location | None = None) -> "Float":
+        """Directory: Scalar Compute
+
+        Description:
+            Round a scalar float toward zero.
+
+            Same operation as `tla.math.trunc` (also callable as
+            `tla.trunc`; both are the same function object), applied to a
+            scalar value.
+
+            Parameters:
+            - (none besides `self`)
+
+            Constraints:
+            - Must be called inside a `@tla.kernel` body for runtime values.
+            - Only `Float16`, `Float32` and `BFloat16` are supported; other
+              float types raise `TypeError`.
+            - The runtime form is supported only inside
+              `tla.vec.func(mode="simt")`. Calling it outside a SIMT region
+              is rejected: a direct call raises `TypeError`, while compiling
+              a kernel reports the failure as `UnsupportedExecutionLowering`.
+            - A float constant folds at compile time: the value is first
+              materialized at the declared type's precision (`BFloat16(1.999)`
+              becomes `2.0`), then rounded toward zero. `1.7` folds to `1.0`,
+              `-1.3` to `-1.0`, `0.25` and `-0.25` to `0.0`. A zero result is
+              `+0.0`, so `-0.0` and `-0.5` fold to `+0.0`. NaN returns NaN,
+              `+Inf` returns `+Inf`, and `-Inf` returns `-Inf`. Constant folding
+              uses the default non-saturating special-value behavior; the
+              global float saturation setting applies to runtime values only.
+            - For runtime values, a result that rounds to zero is `+0.0`. f32
+              keeps NaN, `+Inf` and `-Inf` unchanged. f16/bf16 follow the
+              global float saturation setting: with saturation enabled, NaN
+              returns `0`, `+Inf` returns the largest finite value, and `-Inf`
+              returns the most negative finite value; with saturation disabled
+              (the default), NaN returns NaN, `+Inf` returns `+Inf`, and `-Inf`
+              returns `-Inf`.
+
+            Example:
+            ```python
+            with tla.vec.func(mode="simt", thread_block_dim=64):
+                tid, _, _ = tla.arch.thread_idx()
+                out[tid] = tla.Float32(1.7).trunc()
+            ```
+        """
+        if type(self).dtype not in ("f16", "f32", "bf16"):
+            raise TypeError(f"trunc requires f16, f32, or bf16 element type, got {type(self).dtype}")
+        if isinstance(self.value, (int, float, bool)):
+            # Materialize at the declared precision first: the device rounds
+            # the literal as encoded in its own type (Float16(0.99995) is 1.0),
+            # so folding the raw Python value would disagree with the device.
+            value = _round_host_float_to_dtype(float(self.value), type(self))
+            if not math.isfinite(value):
+                return type(self)(value)
+            from ..params import ScalarRoundMode
+
+            return type(self)(_round_host_float(value, ScalarRoundMode.TRUNC))
+        if _current_frontend_state() is None:
+            raise RuntimeError("Float.trunc on SSA requires frontend context")
+        from ..runtime import _in_simt_vec_func
+
+        if not _in_simt_vec_func():
+            raise TypeError(
+                "trunc on a scalar is only available inside a "
+                "tla.vec.func(mode='simt'); got "
+                f"{type(self).__name__}. Use a SIMT region, or pass a "
+                "VectorSSA for the whole-vector form"
+            )
+        v = self.ir_value(loc=loc)
+        result = mlir_ir.Operation.create("tla.simt_trunc", operands=[v], results=[v.type], loc=loc).results[0]
+        return type(self)(result)
+
+    @dsl_user_op
+    def roundeven(self, *, loc: mlir_ir.Location | None = None) -> "Float":
+        """Directory: Scalar Compute
+
+        Description:
+            Round a scalar float to the nearest integer, ties to even.
+
+            Same operation as `tla.math.roundeven` (also callable as
+            `tla.roundeven`; both are the same function object), applied to a
+            scalar value.
+
+            Parameters:
+            - (none besides `self`)
+
+            Constraints:
+            - Must be called inside a `@tla.kernel` body for runtime values.
+            - Only `Float16`, `Float32` and `BFloat16` are supported; other
+              float types raise `TypeError`.
+            - The runtime form is supported only inside
+              `tla.vec.func(mode="simt")`. Calling it outside a SIMT region
+              is rejected: a direct call raises `TypeError`, while compiling
+              a kernel reports the failure as `UnsupportedExecutionLowering`.
+            - A float constant folds at compile time: the value is first
+              materialized at the declared type's precision (`Float16(1.4999)`
+              becomes `1.5`), then rounded to nearest with ties to even. A zero
+              result is `+0.0`, so `-0.0` and `-0.5` fold to `+0.0`. NaN
+              returns NaN, `+Inf` returns `+Inf`, and `-Inf` returns `-Inf`.
+              Constant folding uses the default non-saturating special-value
+              behavior; the global float saturation setting applies to runtime
+              values only.
+            - For runtime values, a result that rounds to zero is `+0.0`. f32
+              keeps NaN, `+Inf` and `-Inf` unchanged. f16/bf16 follow the
+              global float saturation setting: with saturation enabled, NaN
+              returns `0`, `+Inf` returns the largest finite value, and `-Inf`
+              returns the most negative finite value; with saturation disabled
+              (the default), NaN returns NaN, `+Inf` returns `+Inf`, and `-Inf`
+              returns `-Inf`.
+
+            Example:
+            ```python
+            with tla.vec.func(mode="simt", thread_block_dim=64):
+                tid, _, _ = tla.arch.thread_idx()
+                out[tid] = tla.Float32(1.5).roundeven()
+            ```
+        """
+        if type(self).dtype not in ("f16", "f32", "bf16"):
+            raise TypeError(f"roundeven requires f16, f32, or bf16 element type, got {type(self).dtype}")
+        if isinstance(self.value, (int, float, bool)):
+            # Materialize at the declared precision first: the device rounds the
+            # literal as encoded in its own type (Float16(1.4999) is 1.5), so
+            # folding the raw Python value would disagree with the instruction.
+            value = _round_host_float_to_dtype(float(self.value), type(self))
+            return type(self)(value if not math.isfinite(value) else round(value))
+        if _current_frontend_state() is None:
+            raise RuntimeError("Float.roundeven on SSA requires frontend context")
+        from ..runtime import _in_simt_vec_func
+
+        if not _in_simt_vec_func():
+            raise TypeError(
+                "roundeven on a scalar is only available inside a "
+                "tla.vec.func(mode='simt'); got "
+                f"{type(self).__name__}. Use a SIMT region, or pass a "
+                "VectorSSA for the whole-vector form"
+            )
+        v = self.ir_value(loc=loc)
+        result = mlir_ir.Operation.create("tla.simt_roundeven", operands=[v], results=[v.type], loc=loc).results[0]
+        return type(self)(result)
+
+    @dsl_user_op
+    def round(self, *, loc: mlir_ir.Location | None = None) -> "Float":
+        """Directory: Scalar Compute
+
+        Description:
+            Round a scalar float to the nearest integer, with midpoints rounded
+            away from zero.
+
+            Same operation as `tla.math.round` (also callable as `tla.round`;
+            both are the same function object), applied to a scalar value.
+
+            Parameters:
+            - (none besides `self`)
+
+            Constraints:
+            - Must be called inside a `@tla.kernel` body for runtime values.
+            - Only `Float16`, `Float32` and `BFloat16` are supported; other
+              float types raise `TypeError`.
+            - The runtime form is supported only inside
+              `tla.vec.func(mode="simt")`. Calling it outside a SIMT region
+              is rejected: a direct call raises `TypeError`, while compiling
+              a kernel reports the failure as `UnsupportedExecutionLowering`.
+            - A float constant folds at compile time: the value is first
+              materialized at the declared type's precision (`Float16(0.4999)`
+              becomes `0.5`), then rounded to the nearest integer with
+              midpoints away from zero (`0.5` becomes `1`, `-0.5` becomes `-1`,
+              `2.5` becomes `3`, `-2.5` becomes `-3`). A zero result is `+0.0`,
+              so `-0.0` and `-0.4` fold to `+0.0`. NaN returns NaN, `+Inf`
+              returns `+Inf`, and `-Inf` returns `-Inf`. Constant folding
+              uses the default non-saturating special-value behavior; the
+              global float saturation setting applies to runtime values only.
+            - For runtime values, a result that rounds to zero is `+0.0`. f32
+              keeps NaN, `+Inf` and `-Inf` unchanged. f16/bf16 follow the
+              global float saturation setting: with saturation enabled, NaN
+              returns `0`, `+Inf` returns the largest finite value, and `-Inf`
+              returns the most negative finite value; with saturation disabled
+              (the default), NaN returns NaN, `+Inf` returns `+Inf`, and `-Inf`
+              returns `-Inf`.
+
+            Example:
+            ```python
+            with tla.vec.func(mode="simt", thread_block_dim=64):
+                tid, _, _ = tla.arch.thread_idx()
+                out[tid] = tla.Float32(0.5).round()
+            ```
+        """
+        if type(self).dtype not in ("f16", "f32", "bf16"):
+            raise TypeError(f"round requires f16, f32, or bf16 element type, got {type(self).dtype}")
+        if isinstance(self.value, (int, float, bool)):
+            # Materialize at the declared precision first: the device rounds the
+            # literal as encoded in its own type (Float16(0.4999) is 0.5), so
+            # folding the raw Python value would disagree with the instruction.
+            value = _round_host_float_to_dtype(float(self.value), type(self))
+            if not math.isfinite(value):
+                return type(self)(value)
+            from ..params import ScalarRoundMode
+
+            # Midpoints go away from zero; Python round() goes to even.
+            return type(self)(_round_host_float(value, ScalarRoundMode.NEAREST_AWAY))
+        if _current_frontend_state() is None:
+            raise RuntimeError("Float.round on SSA requires frontend context")
+        from ..runtime import _in_simt_vec_func
+
+        if not _in_simt_vec_func():
+            raise TypeError(
+                "round on a scalar is only available inside a "
+                "tla.vec.func(mode='simt'); got "
+                f"{type(self).__name__}. Use a SIMT region, or pass a "
+                "VectorSSA for the whole-vector form"
+            )
+        v = self.ir_value(loc=loc)
+        result = mlir_ir.Operation.create("tla.simt_round", operands=[v], results=[v.type], loc=loc).results[0]
+        return type(self)(result)
+
     def __c_pointers__(self) -> list[int]:
         cls = type(self)
         if isinstance(self.value, mlir_ir.Value):
@@ -1878,6 +2162,51 @@ class Float64(Float, metaclass=FloatMeta, width=64, dtype="f64", mlir_type=_mlir
         if bits >= 1 << 63:
             bits -= 1 << 64
         return bits
+
+
+class _ComplexScalar(Numeric, is_abstract=True):
+    _component_type: ClassVar[type[Float]]
+    _scf_value_count: ClassVar[int] = 2
+
+    def __new__(cls, real: Float | int | float, imag: Float | int | float) -> Any:
+        return super().__new__(cls, real)
+
+    def __init__(self, real: Float | int | float, imag: Float | int | float) -> None:
+        component_type = self._component_type
+        for component in (real, imag):
+            if not isinstance(component, component_type) and type(component) not in (int, float):
+                raise TypeError(f"{type(self).__name__} components require {component_type.__name__} or a real literal")
+        self.value = (component_type(real), component_type(imag))
+
+    def __extract_mlir_values__(self) -> tuple[mlir_ir.Value, ...]:
+        real, imag = self.value
+        return real.ir_value(), imag.ir_value()
+
+    def __new_from_mlir_values__(self, values: list[mlir_ir.Value] | tuple[mlir_ir.Value, ...]) -> Numeric:
+        if len(values) != 2:
+            raise TypeError(f"Complex scalar expects 2 MLIR values after dynamic if, got {len(values)}")
+        real, imag = values
+        component_type = self._component_type
+        return type(self)(component_type(real), component_type(imag))
+
+    def ir_value(self, *, loc: mlir_ir.Location | None = None) -> mlir_ir.Value:
+        raise TypeError("complex scalars require a complex SIMD arithmetic or broadcast operation")
+
+
+class ComplexFloat16(
+    _ComplexScalar, width=32, dtype="complex<f16>", mlir_type=lambda: mlir_ir.ComplexType.get(_mlir_f16())
+):
+    """Interleaved real and imaginary Float16 components."""
+
+    _component_type = Float16
+
+
+class ComplexFloat32(
+    _ComplexScalar, width=64, dtype="complex<f32>", mlir_type=lambda: mlir_ir.ComplexType.get(_mlir_f32())
+):
+    """Interleaved real and imaginary Float32 components."""
+
+    _component_type = Float32
 
 
 class Float8E4M3FN(Float, metaclass=FloatMeta, width=8, dtype="f8e4m3fn", mlir_type=_mlir_f8e4m3fn):
@@ -2074,6 +2403,8 @@ __all__ = [
     "Float16",
     "BFloat16",
     "Float32",
+    "ComplexFloat16",
+    "ComplexFloat32",
     "Pointer",
     "TypedPointer",
     "Constexpr",

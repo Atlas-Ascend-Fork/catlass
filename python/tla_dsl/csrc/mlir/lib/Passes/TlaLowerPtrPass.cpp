@@ -30,6 +30,69 @@
 namespace tla {
 namespace {
 
+static bool isSsbufKernel(ModuleOp module, func::FuncOp function)
+{
+    if (getFunctionCoreType(function) != hivm::TFuncCoreType::MIX || !hasC310TargetAttrs(module))
+        return false;
+    auto ratio = function->getAttrOfType<DenseI64ArrayAttr>(kCoreRatioAttrName);
+    return ratio && ratio.size() == 2 && ratio[0] == 1 && ratio[1] == 2;
+}
+
+static bool isSsbufScalarRegion(Operation* op)
+{
+    return !op->getParentOfType<::tla::VecFuncOp>() &&
+           (op->getParentOfType<::tla::CubeOp>() || op->getParentOfType<::tla::VectorOp>());
+}
+
+static LogicalResult validateSsbuf(ModuleOp module)
+{
+    auto result = module.walk([&](Operation* op) -> WalkResult {
+        if (auto alloc = dyn_cast<::tla::AllocPtrOp>(op)) {
+            if (alloc.getPtr().getType().getAddrspace() != ::AddressSpace::ssbuf)
+                return WalkResult::advance();
+            auto function = dyn_cast<func::FuncOp>(op->getParentOp());
+            if (!function || op->getBlock() != &function.front() || !isSsbufKernel(module, function))
+                return op->emitOpError("SSBuf allocation requires the top level of an Ascend 950 C1V2 MIX kernel"),
+                       WalkResult::interrupt();
+            if (!llvm::all_of(
+                    alloc.getPtr().getUsers(), [](Operation* user) { return isa<::tla::MakeTensorOp>(user); }))
+                return op->emitOpError("SSBuf pointers can only be used by tla.make_tensor"), WalkResult::interrupt();
+        } else if (auto view = dyn_cast<::tla::MakeTensorOp>(op)) {
+            auto pointerType = view.getPtr().getType();
+            auto resultType = view.getResult().getType();
+            if (pointerType.getAddrspace() != ::AddressSpace::ssbuf &&
+                resultType.getPtr().getAddrspace() != ::AddressSpace::ssbuf)
+                return WalkResult::advance();
+            auto alloc = view.getPtr().getDefiningOp<::tla::AllocPtrOp>();
+            if (pointerType != resultType.getPtr() || !alloc)
+                return op->emitOpError("SSBuf tensor must directly reference a matching SSBuf allocation"),
+                       WalkResult::interrupt();
+            auto info = parseTensorInfo(resultType);
+            const int64_t one = 1;
+            const int64_t zero = 0;
+            if (failed(info) || info->layoutTag != ::LayoutTag::VectorLayout || info->shape.size() != 1 ||
+                info->shape.front() <= 0 || info->originShape != info->shape ||
+                ArrayRef<int64_t>(info->strides) != ArrayRef<int64_t>(one) ||
+                ArrayRef<int64_t>(info->coord) != ArrayRef<int64_t>(zero) ||
+                view.getLayout().getType() != resultType.getLayout() ||
+                view.getCoord().getType() != resultType.getCoord())
+                return op->emitOpError(
+                           "SSBuf requires a static rank-1 VectorLayout with unit stride, matching origin shape and "
+                           "zero coordinate"),
+                       WalkResult::interrupt();
+            if (info->shape.front() > alloc.getSizeBytesAttr().getInt() / kSsbufSlotBytes)
+                return op->emitOpError("SSBuf view exceeds its allocation"), WalkResult::interrupt();
+            for (Operation* user : view.getResult().getUsers()) {
+                if (!isa<::tla::ScalarLoadOp, ::tla::ScalarStoreOp>(user) || !isSsbufScalarRegion(user))
+                    return user->emitOpError("SSBuf tensors only support scalar access inside tla.cube or tla.vector"),
+                           WalkResult::interrupt();
+            }
+        }
+        return WalkResult::advance();
+    });
+    return failure(result.wasInterrupted());
+}
+
 static LogicalResult resolveTensorPtrOps(ModuleOp module)
 {
     SmallVector<::tla::TensorPtrOp, 8> tensorPtrOps;
@@ -429,6 +492,26 @@ struct LowerRecastPtrPattern : public OpConversionPattern<::tla::RecastPtrOp> {
     }
 };
 
+// Scalar atomics survive this pass. Only the address operand changes: a
+// !tla.ptr becomes the i64 byte address tla-lower-scalar-ops calls with.
+template <typename AtomicOp>
+struct LowerScalarAtomicPtrPattern : public OpConversionPattern<AtomicOp> {
+    using OpConversionPattern<AtomicOp>::OpConversionPattern;
+
+    LogicalResult matchAndRewrite(
+        AtomicOp op, typename OpConversionPattern<AtomicOp>::OpAdaptor adaptor,
+        ConversionPatternRewriter& rewriter) const override
+    {
+        if (!adaptor.getPtr().getType().isInteger(64)) {
+            op.emitOpError("address did not lower to an i64 byte address");
+            return failure();
+        }
+        rewriter.replaceOpWithNewOp<AtomicOp>(
+            op, TypeRange{op.getResult().getType()}, adaptor.getOperands(), op->getAttrs());
+        return success();
+    }
+};
+
 struct LowerPrefetchPattern : public OpConversionPattern<ArchDcachePrefetchOp> {
     using OpConversionPattern::OpConversionPattern;
     LogicalResult matchAndRewrite(
@@ -512,6 +595,7 @@ static constexpr StringRef kUbProgrammableAttrName = "tla.ub_programmable_bytes"
 static constexpr StringRef kUbDynamicBaseAttrName = "tla.ub_dynamic_base";
 // Set by the host before lowering: the caller took the compiler's UB reserve.
 static constexpr StringRef kUbReserveReleasedAttrName = "tla.ub_reserve_released";
+static constexpr StringRef kDynamicUbSizeArgAttrName = "tla.dynamic_ub_size";
 
 static bool moduleHasSimtVecFunc(ModuleOp module)
 {
@@ -591,6 +675,74 @@ static LogicalResult declareUbBudget(ModuleOp module, uint64_t ubBytes)
     return success();
 }
 
+static BlockArgument getOrAppendDynamicUbSizeArg(func::FuncOp funcOp)
+{
+    MLIRContext* ctx = funcOp.getContext();
+    for (BlockArgument arg : funcOp.getArguments()) {
+        if (funcOp.getArgAttr(arg.getArgNumber(), kDynamicUbSizeArgAttrName))
+            return arg;
+    }
+
+    FunctionType oldType = funcOp.getFunctionType();
+    SmallVector<Type, 8> inputs(oldType.getInputs().begin(), oldType.getInputs().end());
+    Type argType = IntegerType::get(ctx, 64);
+    inputs.push_back(argType);
+    funcOp.setType(FunctionType::get(ctx, inputs, oldType.getResults()));
+
+    Block& entry = funcOp.getBody().front();
+    unsigned argIndex = entry.getNumArguments();
+    BlockArgument sizeArg = entry.addArgument(argType, funcOp.getLoc());
+    funcOp.setArgAttr(argIndex, kDynamicUbSizeArgAttrName, UnitAttr::get(ctx));
+    return sizeArg;
+}
+
+static LogicalResult lowerDynamicUbSizeOps(ModuleOp module)
+{
+    SmallVector<::tla::ArchDynamicUbSizeOp, 4> allOps;
+    module.walk([&](::tla::ArchDynamicUbSizeOp op) { allOps.push_back(op); });
+    if (allOps.empty())
+        return success();
+
+    auto baseAttr = module->getAttrOfType<IntegerAttr>(kUbDynamicBaseAttrName);
+    int64_t dynamicBase = baseAttr ? baseAttr.getInt() : -1;
+    if (dynamicBase < 0) {
+        for (::tla::ArchDynamicUbSizeOp op : allOps) {
+            OpBuilder builder(op);
+            Value zero = builder.create<arith::ConstantIntOp>(op.getLoc(), 0, 32);
+            op.replaceAllUsesWith(zero);
+            op.erase();
+        }
+        return success();
+    }
+
+    DenseMap<func::FuncOp, SmallVector<::tla::ArchDynamicUbSizeOp, 4>> opsByFunc;
+    SmallVector<func::FuncOp, 2> funcOrder;
+    for (::tla::ArchDynamicUbSizeOp op : allOps) {
+        auto func = op->getParentOfType<func::FuncOp>();
+        if (!func || func.getBody().empty()) {
+            op->emitOpError("must be nested inside a kernel function");
+            return failure();
+        }
+        auto& bucket = opsByFunc[func];
+        if (bucket.empty())
+            funcOrder.push_back(func);
+        bucket.push_back(op);
+    }
+
+    Type i32Ty = IntegerType::get(module.getContext(), 32);
+    for (func::FuncOp func : funcOrder) {
+        BlockArgument sizeArgI64 = getOrAppendDynamicUbSizeArg(func);
+        auto& ops = opsByFunc[func];
+        OpBuilder builder(&func.getBody().front(), func.getBody().front().begin());
+        Value sizeI32 = builder.create<arith::TruncIOp>(ops.front().getLoc(), i32Ty, sizeArgI64);
+        for (::tla::ArchDynamicUbSizeOp op : ops) {
+            op.replaceAllUsesWith(sizeI32);
+            op.erase();
+        }
+    }
+    return success();
+}
+
 class TlaLowerPtrPass : public PassWrapper<TlaLowerPtrPass, OperationPass<ModuleOp>> {
 public:
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TlaLowerPtrPass)
@@ -621,6 +773,10 @@ public:
         ModuleOp module = getOperation();
         MLIRContext* context = &getContext();
 
+        if (failed(validateSsbuf(module))) {
+            signalPassFailure();
+            return;
+        }
         FailureOr<TlaScratchAllocationPlan> allocationPlan = planTlaScratchAllocations(module);
         if (failed(allocationPlan)) {
             signalPassFailure();
@@ -670,7 +826,9 @@ public:
         patterns.add<LowerDynamicUbBasePattern>(converter, context, *ubBytes);
         patterns.add<
             LowerIntToPtrPattern, LowerRecastPtrPattern, LowerPtrAddPattern, LowerPrefetchPattern,
-            LowerExternOperandsPattern>(converter, context);
+            LowerExternOperandsPattern, LowerScalarAtomicPtrPattern<::tla::ArchAtomicCasOp>,
+            LowerScalarAtomicPtrPattern<::tla::ArchAtomicMaxOp>, LowerScalarAtomicPtrPattern<::tla::ArchAtomicMinOp>>(
+            converter, context);
         scf::populateSCFStructuralTypeConversionsAndLegality(converter, patterns, target);
         populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(patterns, converter);
         populateCallOpTypeConversionPattern(patterns, converter);
@@ -684,6 +842,12 @@ public:
             ArchDcachePrefetchOp, ::tla::AllocPtrOp, ::tla::DynamicUbBaseOp, ::tla::RecastPtrOp, ::tla::PtrAddOp>();
         target.addDynamicallyLegalOp<::tla::TensorPtrOp>([](::tla::TensorPtrOp op) { return op.use_empty(); });
         target.addDynamicallyLegalOp<::tla::IntToPtrOp>(isPointerConsumerBoundary);
+        auto scalarAtomicAddressIsI64 = [](Operation* op) {
+            return op->getNumOperands() > 0 && op->getOperand(0).getType().isInteger(64);
+        };
+        target.addDynamicallyLegalOp<::tla::ArchAtomicCasOp>(scalarAtomicAddressIsI64);
+        target.addDynamicallyLegalOp<::tla::ArchAtomicMaxOp>(scalarAtomicAddressIsI64);
+        target.addDynamicallyLegalOp<::tla::ArchAtomicMinOp>(scalarAtomicAddressIsI64);
         target.addDynamicallyLegalOp<::tla::CallExternOp>(
             [&](::tla::CallExternOp op) { return converter.isLegal(op.getOperandTypes()); });
         // Leave memref↔tensor scaffolding legal so tla-finalize-memref can DCE
@@ -737,6 +901,11 @@ public:
         });
         for (::tla::TensorPtrWithCoordOp op : deadTensorPtrWithCoords)
             op.erase();
+
+        if (failed(lowerDynamicUbSizeOps(module))) {
+            signalPassFailure();
+            return;
+        }
     }
 };
 

@@ -17,6 +17,72 @@ Do not regenerate this file from a glossary.
 `tla.arch` 提供布局标签、向量长度选项和 block 辅助接口，`tla.pipes` 提供 pipe 标识，
 `tla.AddressSpace` 提供片上地址空间。
 
+## 本页符号
+
+| 符号 | 说明 |
+|------|------|
+| [`tla.arch.block_idx`](#tlaarchblock_idx) | 返回当前 AI 核在本次 launch 中的 block 索引（`Int32`）。 |
+| [`tla.arch.sub_block_idx`](#tlaarchsub_block_idx) | 返回当前 block 内的 sub-block 索引（`Int32`）。 |
+| [`tla.arch.warp_reduce_sync`](#tlaarchwarp_reduce_sync) | 对活跃 warp 线程执行标量归约，包括不足 32 个线程的 warp。 |
+| [`tla.arch.dcache_prefetch`](#tlaarchdcache_prefetch) | 在 Ascend 950 的标量 AIV 或 AIC 上，请求包含目标 GM 地址的一条数据缓存行。 |
+| [`tla.arch.dcci_cacheline`](#tlaarchdcci_cacheline) | 清理并失效持有 `address` 的那一条 dcache 行。 |
+| [`tla.arch.dcci_cachelines`](#tlaarchdcci_cachelines) | 清理并失效本核上某一个域内所有有效的 dcache 行。 |
+| [`tla.arch.get_saturation_mode`](#tlaarchget_saturation_mode) | 读取当前执行核上指定的全局饱和标志，返回 `tla.Bool`。 |
+| [`tla.arch.set_saturation_mode`](#tlaarchset_saturation_mode) | 设置当前执行核上指定的全局饱和标志。 |
+| [`tla.arch.get_saturation_strategy`](#tlaarchget_saturation_strategy) | 读取当前执行核的饱和策略，返回 `StagedOverrideStrategy`。 |
+| [`tla.arch.set_saturation_strategy`](#tlaarchset_saturation_strategy) | 将当前执行核的饱和策略设为 `USE_API` 或 `USE_GLOBAL`。 |
+| [`tla.arch.dci`](#tlaarchdci) | 失效本核整个 dcache，**不**写回。 |
+| [`tla.arch.load_bypass_dcache`](#tlaarchload_bypass_dcache) | 绕过 DCache，从 GM 读取一个整数标量。 |
+| [`tla.arch.store_bypass_dcache`](#tlaarchstore_bypass_dcache) | 绕过 DCache，向 GM 写入一个整数标量。 |
+| [`tla.arch.atomic_add`](#tlaarchatomic_add) | 对 `ptr` 指向的元素执行原子加（`tla.arch.atomic_add(ptr, value)`），返回该元素的旧值。 |
+| [`tla.arch.atomic_cas`](#tlaarchatomic_cas) | 对 `ptr` 指向的元素执行原子比较交换（`tla.arch.atomic_cas(ptr, compare, value)`），返回该元素的旧值。 |
+| [`tla.arch.atomic_sub`](#tlaarchatomic_sub) | 对 `ptr` 指向的元素原子减去 `value`（`tla.arch.atomic_sub(ptr, value)`），返回该元素的旧值：元素变为 `old - value`，并返回更新前的内容。 |
+| [`tla.arch.atomic_max`](#tlaarchatomic_max) | 对 `ptr` 指向的元素原子替换为 `max(old, value)`（`tla.arch.atomic_max(ptr, value)`），返回该元素的旧值。 |
+| [`tla.arch.atomic_or`](#tlaarchatomic_or) | 对 `ptr` 指向的元素与 `value` 执行原子按位或（`tla.arch.atomic_or(ptr, value)`），返回该元素的旧值：元素变为 `old \| value`，并返回更新前的内容。 |
+| [`tla.arch.atomic_exch`](#tlaarchatomic_exch) | 把 `ptr` 指向的元素原子替换为 `value`（`tla.arch.atomic_exch(ptr, value)`），返回该元素的旧值。 |
+| [`tla.arch.atomic_min`](#tlaarchatomic_min) | 把 `ptr` 指向的元素原子更新为它与 `value` 中的较小者（`tla.arch.atomic_min(ptr, value)`），返回该元素的旧值。 |
+| [`tla.arch.get_ctrl`](#tlaarchget_ctrl) | 读取本核 CTRL 寄存器。 |
+| [`tla.arch.set_ctrl`](#tlaarchset_ctrl) | 更新一个公开字段，或通过一次读改写更新 `tla.params.CTRLValue` 指定的多个字段。 |
+| [`tla.arch.warpsize`](#tlaarchwarpsize) | 返回 SIMT warp 大小，即 `Int32` 常量 32。 |
+| [`tla.arch.lane_idx`](#tlaarchlane_idx) | 返回调用线程在其 warp 内的 lane 索引，类型为 `Int32`。 |
+| [`tla.arch.activemask`](#tlaarchactivemask) | 查询当前 Warp 中执行到此指令的活跃 Lane。 |
+| [`tla.arch.vote_ballot_sync`](#tlaarchvote_ballot_sync) | 返回 Warp 投票掩码。 |
+| [`tla.arch.vote_all_sync`](#tlaarchvote_all_sync) | 判断当前执行指令的所有 Lane 的谓词是否均非零。 |
+| [`tla.arch.vote_any_sync`](#tlaarchvote_any_sync) | 判断当前执行指令的 Lane 中是否有任一谓词非零。 |
+| [`tla.arch.lanemask_eq`](#tlaarchlanemask_eq) | 返回 `UInt32` 掩码，当 `j == lane_idx()` 时第 `j` 位置位。 |
+| [`tla.arch.lanemask_lt`](#tlaarchlanemask_lt) | 返回 `UInt32` 掩码，当 `j < lane_idx()` 时第 `j` 位置位。 |
+| [`tla.arch.lanemask_le`](#tlaarchlanemask_le) | 返回 `UInt32` 掩码，当 `j <= lane_idx()` 时第 `j` 位置位。 |
+| [`tla.arch.lanemask_gt`](#tlaarchlanemask_gt) | 返回 `UInt32` 掩码，当 `j > lane_idx()` 时第 `j` 位置位。 |
+| [`tla.arch.lanemask_ge`](#tlaarchlanemask_ge) | 返回 `UInt32` 掩码，当 `j >= lane_idx()` 时第 `j` 位置位。 |
+| [`tla.arch.thread_idx`](#tlaarchthread_idx) | 返回调用线程在 thread block 内的索引 `(x, y, z)`。 |
+| [`tla.arch.sync_threads`](#tlaarchsync_threads) | 对当前 SIMT `tla.vec.func` 内线程做 barrier。 |
+| [`tla.arch.get_ar`](#tlaarchget_ar) | 读取当前 AIV 的 AR 特殊寄存器（`Int64`）。 |
+| [`tla.arch.clear_ar`](#tlaarchclear_ar) | 将当前 AIV 的 AR 特殊寄存器清零。 |
+| [`tla.arch.sub_block_num`](#tlaarchsub_block_num) | 返回当前配置中每个逻辑 AI Core 上与调用者同类型的核数。 |
+| [`tla.arch.block_num`](#tlaarchblock_num) | 返回本次 launch 的 block（AI 核）数量（`Int32`）。 |
+| [`tla.arch.get_arch_version`](#tlaarchget_arch_version) | 返回编译目标的 NPU 架构数字版本号（`int`，例如 Ascend 950 返回 `3510`）。 |
+| [`tla.arch.dynamic_ub_size`](#tlaarchdynamic_ub_size) | 返回核函数启动时通过 `ub=` 申请的动态 Unified Buffer（UB）字节数。 |
+| [`tla.arch.thread_block_dim`](#tlaarchthread_block_dim) | 返回当前 thread block 的 `(x, y, z)` 规模。 |
+| [`tla.arch.get_vec_len_in_bytes`](#tlaarchget_vec_len_in_bytes) | 以字节为单位返回向量寄存器的长度，返回类型为 Python `int`。 |
+| [`tla.arch.get_datablock_size_in_bytes`](#tlaarchget_datablock_size_in_bytes) | 以字节为单位返回一个 DataBlock 的大小，返回类型为 Python `int`。 |
+| [`tla.arch.get_capacity_in_bytes`](#tlaarchget_capacity_in_bytes) | 返回编译目标上某片上存储空间的物理字节容量。 |
+| [`tla.arch.get_dyn_ub`](#tlaarchget_dyn_ub) | 返回动态 UB 区域指针（长度由 launch 的 `ub=` 指定）。 |
+| [`tla.arch.bcnt0`](#tlaarchbcnt0) | 统计 `UInt64` 值二进制表示中 `0` 位的个数。 |
+| [`tla.arch.bcnt1`](#tlaarchbcnt1) | 统计 `UInt64` 值二进制表示中 `1` 位的个数。 |
+| [`tla.arch.clz`](#tlaarchclz) | 统计 `UInt64` 值的前导 `0` 位数，即从最高有效位到首个 `1` 位的 `0` 的个数。 |
+| [`tla.arch.bfind`](#tlaarchbfind) | 查找无符号标量中最高的 `1` 位，或有符号标量中与符号位不同的最高位。 |
+| [`tla.arch.sff0`](#tlaarchsff0) | 从最低有效位开始，查找 `UInt64` 值中首个 `0` 位的位置。 |
+| [`tla.arch.sff1`](#tlaarchsff1) | 从最低有效位开始，查找 `UInt64` 值中首个 `1` 位的位置。 |
+| [`tla.arch.popc`](#tlaarchpopc) | 统计逐线程 `UInt32` 或 `UInt64` 标量二进制表示中 `1` 的位数。 |
+| [`tla.arch.icache_prefetch`](#tlaarchicache_prefetch) | 从调用点的程序计数器地址预取指令。 |
+| [`tla.arch.get_icache_prefetch_status`](#tlaarchget_icache_prefetch_status) | 读取发起指令预取请求的当前核的状态。 |
+| [`tla.arch.shuffle_sync`](#tlaarchshuffle_sync) | 返回同一 warp 内 lane `src_lane` 所持有的 `value`，类型与 `value` 相同。 |
+| [`tla.arch.shuffle_sync_up`](#tlaarchshuffle_sync_up) | 返回比当前 lane 低 `delta` 个位置的 lane 所持有的 `value`，类型与 `value` 相同。 |
+| [`tla.arch.shuffle_sync_down`](#tlaarchshuffle_sync_down) | 返回比当前 lane 高 `delta` 个位置的 lane 所持有的 `value`，类型与 `value` 相同。 |
+| [`tla.arch.shuffle_sync_bfly`](#tlaarchshuffle_sync_bfly) | 返回 lane id 为当前 lane 异或 `lane_mask` 的那个 lane 所持有的 `value`，类型与 `value` 相同。 |
+| [`tla.arch.get_system_cycle`](#tlaarchget_system_cycle) | 读取当前核的系统周期计数器，返回保留 64 位位模式的 `Int64`。 |
+| [`tla.arch.get_program_counter`](#tlaarchget_program_counter) | 读取当前执行核的标量程序计数器（`Int64`，低 48 位有效，高 16 位恒为 0）。 |
+
 ## 布局标签
 
 `tla.arch` 上的布局标签（`_LayoutTag`），供 `make_layout` / `make_tensor` /
@@ -31,6 +97,8 @@ Do not regenerate this file from a glossary.
 | `tla.arch.VectorLayout` | 一维连续平铺 |
 | `tla.arch.zN` | 分形 zN（Cube A/B 暂存） |
 | `tla.arch.nZ` | 分形 nZ |
+| `tla.arch.zNSmallC0` | 行主序 GM 源在 L1 中按行紧凑存储 |
+| `tla.arch.nZSmallC0` | 列主序 GM 源在 L1 中按列紧凑存储 |
 | `tla.arch.L0Clayout` | L0C 累加器布局 |
 | `tla.arch.zNUnAlign` | 无 M 轴分形分块的 zN |
 | `tla.arch.zZMxScale` | L0A 片上 MX scale |
@@ -53,13 +121,9 @@ tag = tla.arch.RowMajor
 
 ## 向量长度
 
-在 SIMD 中，将 `tla.arch.VLx2` 传给 `length=`，为 `Int64` 或 `UInt64`
-选择双 VL（`RegTraitNumTwo`）。`tla.params.NormalLoadParams` 用它载入 `VectorSSA[dtype, 2]`。
-`tla.create_mask` 和 `tla.update_mask` 用它生成 64 lane 的 `MaskSSA`。
+在 SIMD 中，将 `tla.arch.VLx2` 传给 `length=`，为 `Int64`、`UInt64`、`ComplexFloat16` 或 `ComplexFloat32` 选择双 VL（`RegTraitNumTwo`）。`tla.params.NormalLoadParams` 用它载入 `VectorSSA[dtype, 2]`。`tla.create_mask` 和 `tla.update_mask` 为 `ComplexFloat16` 生成 128 个 lane 的 `MaskSSA`，为 `Int64`、`UInt64` 或 `ComplexFloat32` 生成 64 个 lane 的 `MaskSSA`。[复数寄存器布局](../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局)
 
-在 CANN toolkit 9.2.0 环境中不建议使用双 VL SIMD。使用 `length=None` 和单 VL 的 `VectorSSA`。
-在 BiSheng 构建 `20261015_201912253` 中，若 SIMD 循环先执行两次对齐双 VL 载入，再通过运行时分支选择载入值或分别写回，编译可能失败并报 `Unsupported Inst must be hoisted`。
-`$ASCEND_HOME_PATH/share/info/bisheng-compiler/version.info` 中的 `timestamp` 字段可用于确认编译器构建号。
+在 CANN toolkit 9.2.0 环境中，整数 SIMD 使用 `length=None` 和单 VL 的 `VectorSSA`。在 BiSheng 构建 `20261015_201912253` 中，若 SIMD 循环先执行两次对齐的整数双 VL 载入，再通过运行时分支选择载入值或分别写回，设备编译可能失败并报 `Unsupported Inst must be hoisted`。`$ASCEND_HOME_PATH/share/info/bisheng-compiler/version.info` 中的 `timestamp` 字段可用于确认编译器构建号。
 
 `VectorSSA[dtype]` 和 `VectorSSA[dtype, 1]` 都表示单个向量寄存器。
 
@@ -114,6 +178,7 @@ pipe = tla.pipes.MTE2
 | `tla.AddressSpace.l0c` | L0C |
 | `tla.AddressSpace.ub` | UB |
 | `tla.AddressSpace.biasbuf` | Bias 表（C2），供 `mmad` / `mmad_mx` 的 `bias` |
+| `tla.AddressSpace.ssbuf` | [Ascend 950 C1V2 MIX kernel 的标量交接存储区](resources.md#tlaallocate) |
 
 约束说明：
 
@@ -270,7 +335,8 @@ with tla.vector():
 
 清理并失效持有 `address` 的那一条 dcache 行。
 
-该行先写回 Global Memory，随后被置为无效，之后再读该行会重新从内存取数。
+对于 GM 指针，该行先写回 Global Memory；对于 UB 指针，则写回 Unified Buffer。
+随后该行被置为无效，之后的标量读取会从相应存储重新加载。
 只影响一条行，即持有 `address` 的那一条，`address` 无需按行边界对齐。
 单次操作覆盖多大范围不在此约定：要维护多条行，请逐地址各调用一次，或改用
 `tla.arch.dcci_cachelines`。
@@ -286,7 +352,7 @@ tla.arch.dcci_cacheline(address: Pointer) -> None
 
 参数说明：
 
-- `address`（`Pointer`）：指向待维护数据的 GM 指针。必选。被维护的是持有该地址
+- `address`（`Pointer`）：指向待维护数据的 GM 或 UB 指针。必选。被维护的是持有该地址
   的那一条行，与指针由什么产生无关。
 
   张量的 `ptr` 是其背后的指针，因此 `t.ptr` 寻址元素 0，`t.ptr + i` 寻址元素
@@ -298,8 +364,12 @@ tla.arch.dcci_cacheline(address: Pointer) -> None
 
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.cube()` 或 `tla.vector()` 内，且在 `tla.vec.func` 之外。
-- `address` 须为 `gm` 地址空间的 `Pointer`。UB 寻址的行属于另一条原生指令，
-  此处不支持。
+- GM 地址对应的缓存维护在 AIC 和 AIV 上均可用；UB 地址对应的缓存维护仅限 AIV，
+  须在 `tla.vector()` 内调用。
+- UB 地址对应的缓存维护前须显式执行 `tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))`，
+  通过 CTRL[49] 启用 UB dcache。
+- UB 地址对应的缓存维护后、执行依赖该维护结果的标量读取前，须调用
+  `tla.data_sync_barrier(tla.params.DsbTarget.UB)`，等待缓存维护完成。
 - Ascend 950（架构 3510）。
 
 调用示例：
@@ -308,6 +378,10 @@ tla.arch.dcci_cacheline(address: Pointer) -> None
 with tla.vector():
     out[0] = tla.Int32(101)
     tla.arch.dcci_cacheline(out.ptr)
+    tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))
+    tla.arch.dcci_cacheline(ub.ptr)
+    tla.data_sync_barrier(tla.params.DsbTarget.UB)
+    value = ub[0]
 ```
 
 ---
@@ -325,7 +399,7 @@ with tla.vector():
 
 域由 `tla.params.DcciTarget` 选择：`ALL` 为本核整个 dcache，`GM_L2` 为持有 GM
 地址的行（原生 OUT），`ST_ATOMIC` 为标量原子存储使用的行，即文档所述原子饱和
-切换所要求的域。
+切换所要求的域。`UB` 表示清理当前 AIV 上所有对应 UB 地址的有效缓存行，并将其置为无效。
 
 与 `tla.arch.dcci_cacheline` 一样，本操作只做 cache 维护：既不是 pipe barrier，
 也不做跨核同步；`GM_L2` 不承诺刷新共享 L2。
@@ -346,8 +420,10 @@ tla.arch.dcci_cachelines(target: Any = None) -> None
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.cube()` 或 `tla.vector()` 内，且在 `tla.vec.func` 之外。
 - `target` 为编译期参数；不接受地址或行数。
-- `DcciTarget.UB` 被拒绝：原生整个 UB 的形式仅 AIV 可用，且依赖通过 CTRL[49]
-  启用 UB dcache。
+- `DcciTarget.UB` 仅限 AIV，须在 `tla.vector()` 内调用。操作前须显式执行
+  `tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))`，通过 CTRL[49] 启用 UB dcache。
+- UB 地址对应的缓存维护后、执行依赖该维护结果的标量读取前，须调用
+  `tla.data_sync_barrier(tla.params.DsbTarget.UB)`，等待缓存维护完成。
 - Ascend 950（架构 3510）。
 
 调用示例：
@@ -356,6 +432,139 @@ tla.arch.dcci_cachelines(target: Any = None) -> None
 with tla.vector():
     out[0] = tla.Int32(7)
     tla.arch.dcci_cachelines(tla.params.DcciTarget.GM_L2)
+    tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))
+    tla.arch.dcci_cachelines(tla.params.DcciTarget.UB)
+    tla.data_sync_barrier(tla.params.DsbTarget.UB)
+    value = ub[0]
+```
+
+---
+
+### `tla.arch.get_saturation_mode`
+
+**源码：** [`catlass.core_api.arch_get_saturation_mode`](../../../../catlass/core_api.py)
+
+功能说明：
+
+读取当前执行核上指定的全局饱和标志，返回 `tla.Bool`。
+
+函数原型：
+
+```python
+tla.arch.get_saturation_mode(mode: SaturationMode) -> Bool
+```
+
+参数说明：
+
+- `mode`：编译期 `tla.params.SaturationMode` 成员，可选 `FLOAT`、`FLOAT8`、`INT` 或 `CAST`。
+
+约束说明：
+
+- 仅用于 Ascend 950 的 `tla.vector()` 或 `tla.cube()` 标量代码。
+
+示例：
+
+```python
+with tla.vector():
+    flag = tla.arch.get_saturation_mode(tla.params.SaturationMode.CAST)
+```
+
+---
+
+### `tla.arch.set_saturation_mode`
+
+**源码：** [`catlass.core_api.arch_set_saturation_mode`](../../../../catlass/core_api.py)
+
+功能说明：
+
+设置当前执行核上指定的全局饱和标志。
+
+函数原型：
+
+```python
+tla.arch.set_saturation_mode(mode: SaturationMode, enabled: bool | Bool) -> None
+```
+
+参数说明：
+
+- `mode`：编译期 `tla.params.SaturationMode` 成员，可选 `FLOAT`、`FLOAT8`、`INT` 或 `CAST`。
+- `enabled`：Python `bool` 或运行期 `tla.Bool`。
+
+约束说明：
+
+- 仅用于 Ascend 950 的 `tla.vector()` 或 `tla.cube()` 标量代码。
+- 修改或恢复设置前，按指令的流水协议等待相关工作完成。
+- 写入 `FLOAT` 时，共用的 CTRL 更新逻辑会清理并失效原子存储缓存，并等待完成。
+
+示例：
+
+```python
+with tla.vector():
+    tla.arch.set_saturation_mode(tla.params.SaturationMode.CAST, False)
+```
+
+---
+
+### `tla.arch.get_saturation_strategy`
+
+**源码：** [`catlass.core_api.arch_get_saturation_strategy`](../../../../catlass/core_api.py)
+
+功能说明：
+
+读取当前执行核的饱和策略，返回 `StagedOverrideStrategy`。可与 `OverrideStrategy` 枚举成员比较，也可传给 `tla.arch.set_saturation_strategy()` 恢复原设置。
+
+函数原型：
+
+```python
+tla.arch.get_saturation_strategy() -> StagedOverrideStrategy
+```
+
+参数说明：
+
+- 无。
+
+约束说明：
+
+- 仅用于 Ascend 950 的 `tla.vector()` 或 `tla.cube()` 标量代码。
+
+示例：
+
+```python
+with tla.vector():
+    strategy = tla.arch.get_saturation_strategy()
+```
+
+---
+
+### `tla.arch.set_saturation_strategy`
+
+**源码：** [`catlass.core_api.arch_set_saturation_strategy`](../../../../catlass/core_api.py)
+
+功能说明：
+
+将当前执行核的饱和策略设为 `USE_API` 或 `USE_GLOBAL`。
+
+函数原型：
+
+```python
+tla.arch.set_saturation_strategy(strategy: OverrideStrategy | StagedOverrideStrategy) -> None
+```
+
+参数说明：
+
+- `strategy`：`tla.params.OverrideStrategy` 枚举成员或 getter 返回的 `tla.params.StagedOverrideStrategy`。
+
+约束说明：
+
+- 仅用于 Ascend 950 的 `tla.vector()` 或 `tla.cube()` 标量代码。
+- 修改或恢复设置前，按指令的流水协议等待相关工作完成。
+- Cast 保留当前策略。需要采用指令自身的饱和设置时，显式选择 `USE_API`。
+
+示例：
+
+```python
+with tla.vector():
+    tla.arch.set_saturation_strategy(tla.params.OverrideStrategy.USE_GLOBAL)
 ```
 
 ---
@@ -540,9 +749,271 @@ with tla.vector():
     old = tla.arch.atomic_add(out.ptr_with_coord, 1)
     out[0] = old  # 同类型直写：u32 -> u32，i32 -> i32
 
-with tla.vec.func(mode="simt", thread_block_dim=32):
-    tid, _, _ = tla.arch.thread_idx()
-    tla.arch.atomic_add(hist.ptr + tid, 1)
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        tla.arch.atomic_add(hist.ptr + tid, 1)
+```
+
+---
+
+### `tla.arch.atomic_cas`
+
+**源码：** [`catlass.core_api.arch_atomic_cas`](../../../../catlass/core_api.py)
+
+功能说明：
+
+对 `ptr` 指向的元素执行原子比较交换（`tla.arch.atomic_cas(ptr, compare, value)`）：
+读取元素旧值，旧值等于 `compare` 时写入 `value`，否则保持不变，并返回旧值。
+
+指针同时携带元素类型与地址空间。元素地址由调用方给出：`t.ptr` 是存储基址，
+`t.ptr + i` 指向第 `i` 个元素；对视图，`t.ptr_with_coord` 指向它的首元素。
+比较交换是原子的。多个线程或核以相同 `compare` 竞争同一元素时，只有在成功写入后
+元素值变为与 `compare` 不同、且在本轮竞争结束前保持不同时，才保证至多一个成功
+（例如用 `线程编号 + 1` 作为占用值，而不是 `线程编号`）。若 `value` 与 `compare`
+相同，所有竞争者都可能读到旧值并看起来成功。对整数指针，可用 `old == compare`
+（`compare` 须为元素类型）判断是否发生了替换；对 `f32`，请按原始 32 位位模式比较，
+因为特殊值在这里不遵循 IEEE 相等语义（见下文）。
+
+在 `tla.vec.func(mode="simt")` 内，每个线程独立执行比较交换。
+在标量代码中，AIC 或 AIV 通过 PIPE_S 每次更新一个 GM 元素。
+
+在当前 SIMT lowering 中，`f32` 操作数按原始 32 位位模式比较，而不是 IEEE 数值相等：
+位模式完全相同的 `NaN` 比较相等并会替换，`+0.0` 与 `-0.0` 则不相等。
+返回的旧值与写入的 `NaN` 都会保持原始位模式不变。
+
+函数原型：
+
+```python
+tla.arch.atomic_cas(ptr: Pointer, compare: Any, value: Any) -> Numeric
+```
+
+参数说明：
+
+- `ptr`（`Pointer`）：指向被比较和更新元素的指针。必填。
+- `compare`（`Numeric | int | float`）：元素期望值。宿主字面量会转换为指针的
+  元素类型；`Numeric` 必须已是该类型。必填。
+- `value`（`Numeric | int | float`）：旧元素等于 `compare` 时写入的替换值。
+  类型规则同 `compare`。必填。
+
+返回值：
+
+- `Numeric`：操作前该元素的值，类型同元素类型：`u32` 指针返回 `UInt32`，
+  `u64` 指针返回 `UInt64`。对整数指针，可将返回值与同元素类型的 `compare` 值比较以判断
+  是否发生替换（见示例）。Python 字面量会被推断为 `Int32` 或 `Int64`（例如 `0` 为
+  `Int32`、`2**40` 为 `Int64`）；`==` 要求两侧类型相同，因此当字面量推断出的类型与
+  元素类型不同时会比较失败：例如 `u32`/`u64` 返回 `UInt32`/`UInt64`，`i64` 与 `0`
+  比较失败，而 `2**40` 可以编译。对 `f32`，请按原始 32 位位模式比较。
+
+约束说明：
+
+- 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
+- 标量形态在 `tla.vector()` 或 `tla.cube()` 内调用。仅非 MIX 核允许顶层调用，以免拆分后 AIC 和 AIV 重复执行同一原子操作。
+- 标量 `ptr` 须指向 `gm` 中的 `u32`（4 字节对齐）或 `u64`（8 字节对齐）元素。动态偏移由调用方保证对齐。对 `f32` 做标量按位比较交换时，先用 `recast_ptr` 转成 `UInt32`。
+- 标量形态不得传入 PCIe 宿主内存。该指令绕过 DCache，更新前应清理对应的脏缓存行。跨流水依赖使用 `pipe_barrier` 或 `set_flag` / `wait_flag` 同步。
+- 不支持在 `tla.vec.func(mode="simd")` 内调用。
+- SIMT 形态：`ptr` 须指向 `gm` 或 `ub`。应在区域内通过 `tensor.ptr` /
+  `tensor.ptr_with_coord` 或 `tla.make_ptr` / `inttoptr` 构造；区域外构造的
+  指针会被拒绝，但由 `inttoptr` 产生的指针（例如在区域外通过 `tla.make_ptr`
+  构造）除外：其整数地址会被捕获，并由 SIMT pass 在区域内重建。元素类型须为
+  `i32`、`u32`、`i64`、`u64` 或 `f32`，其中 64 位类型仅支持 `gm`；不支持标量
+  `f16` / `bf16` 以及 packed x2 类型。
+- 仅 Ascend 950（架构 3510）。
+
+调用示例：
+
+```python
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        compare = tla.Int32(0)
+        old = tla.arch.atomic_cas(lock.ptr, compare, tla.Int32(1))
+        won = old == compare
+
+with tla.vector():
+    old = tla.arch.atomic_cas(owner.ptr, tla.UInt32(0), tla.UInt32(1))
+```
+
+---
+
+### `tla.arch.atomic_sub`
+
+**源码：** [`catlass.core_api.arch_atomic_sub`](../../../../catlass/core_api.py)
+
+功能说明：
+
+对 `ptr` 指向的元素原子减去 `value`（`tla.arch.atomic_sub(ptr, value)`），返回该元素的旧值：元素变为 `old - value`，并返回更新前的内容。
+
+指针同时携带元素类型与地址空间。元素地址由调用方给出：`t.ptr` 是存储基址，
+`t.ptr + i` 指向第 `i` 个元素；对视图，`t.ptr_with_coord` 指向它的首元素。
+读-改-写是原子的，任意多个核或线程同时命中同一元素都不会丢失更新。
+
+该公共入口在各执行区域间共享。当前仅支持 `tla.vec.func(mode="simt")` 内的 SIMT 形态：支持 `i32`、`u32`、`i64`、`u64`、`f32`、`f16`、`bf16`，可用 `gm`/`ub`（64 位类型仅支持 `gm`），`f16`/`bf16` 返回 `None`。标量 PIPE_S `atomic_sub` 暂未实现；`tla.vec.func(mode="simd")` 与 kernel 顶层调用不支持，会抛出明确错误。
+
+SIMT 形态：
+
+- 支持的元素类型：`i32`、`u32`、`i64`、`u64`、`f32`、`f16`、`bf16`。64 位类型仅支持 `gm`；32 位与浮点类型在 `gm` 与 `ub` 均可用。
+- 不支持 x2 packed 类型（如 `i4x2`、`f4e2m1x2`、`f4e1m2x2`）。
+- 无符号减法使用有符号原子指令（减法按位等价），下溢时按 `2**32`/`2**64` 取模回绕（在 Ascend 950（架构 3510）实测：`u32` 下 `5 - 10` 得到 `4294967291`，`u64` 下得到 `18446744073709551611`）。返回值类型与指针元素一致：`u32` 指针返回 `UInt32`，`u64` 指针返回 `UInt64`。
+- `f32` 形态的特殊值遵循 IEEE 754 算术（在 Ascend 950（架构 3510）实测：`NaN - 1 = NaN`、`+Inf - 1 = +Inf`、`-Inf - 1 = -Inf`、`5 - (-Inf) = +Inf`）。
+- 32/64 位整型与 `f32` 形态返回更新前元素的内容；`f16`/`bf16` 的硬件返回值不是原始元素，接口返回 `None`。
+
+函数原型：
+
+```python
+tla.arch.atomic_sub(ptr: Pointer, value: Any) -> Numeric | None
+```
+
+参数说明：
+
+- `ptr`（`Pointer`）：指向被更新元素的指针。必填。
+- `value`（`Numeric | int | float`）：减数。宿主字面量会转换为指针的元素类型；`Numeric` 必须已是该类型。必填。
+
+返回值：
+
+- `Numeric | None`：更新前该元素的值，类型同元素类型。SIMT 的 `f16`/`bf16` 形态返回 `None`。
+
+约束说明：
+
+- 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
+- 当前仅支持 `tla.vec.func(mode="simt")` 内的 SIMT 形态；标量 PIPE_S 形态暂未实现，`tla.vec.func(mode="simd")` 与 kernel 顶层调用会抛出明确错误。
+- SIMT 形态：`ptr` 须指向 `gm` 或 `ub`。应在区域内通过 `tensor.ptr` / `tensor.ptr_with_coord` 或 `tla.make_ptr` / `inttoptr` 构造；区域外构造的指针会被拒绝，但由 `inttoptr` 产生的指针（例如在区域外通过 `tla.make_ptr` 构造）除外：其整数地址会被捕获，并由 SIMT pass 在区域内重建。元素类型须为 `i32`、`u32`、`i64`、`u64`、`f32`、`f16` 或 `bf16`，64 位类型仅支持 `gm`。x2 packed 类型会被拒绝。
+- 仅 Ascend 950（架构 3510）。
+
+调用示例：
+
+```python
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        old = tla.arch.atomic_sub(counter.ptr + tid, 1)
+```
+
+---
+
+### `tla.arch.atomic_max`
+
+**源码：** [`catlass.core_api.arch_atomic_max`](../../../../catlass/core_api.py)
+
+功能说明：
+
+对 `ptr` 指向的元素原子替换为 `max(old, value)`（`tla.arch.atomic_max(ptr, value)`），返回该元素的旧值。
+
+指针同时携带元素类型与地址空间。元素地址由调用方给出：`t.ptr` 是存储基址，
+`t.ptr + i` 指向第 `i` 个元素；对视图，`t.ptr_with_coord` 指向它的首元素。
+读-改-写是原子的，任意多个核或线程同时命中同一元素都不会丢失更新。
+
+在 `tla.vec.func(mode="simt")` 内，每个线程独立执行更新。在标量代码中，AIC 或 AIV 通过 PIPE_S 每次更新一个 GM 元素。指针的元素类型决定采用有符号整数、无符号整数或浮点数比较。
+
+SIMT 形态：
+
+- 支持的元素类型：`i32`、`u32`、`i64`、`u64`、`f32`、`f16`、`bf16`。64 位类型仅支持 `gm`；32 位与浮点类型在 `gm` 与 `ub` 均可用。
+- 不支持 x2 packed 类型（如 `i4x2`、`f4e2m1x2`、`f4e1m2x2`）。
+- 有符号与无符号整数使用不同的原子指令：有符号类型按有符号比较（`i32`/`i64`），无符号类型按无符号比较（`u32`/`u64`），因此大于 `2**31 - 1` 的值会大于负的有符号值。
+- `f32` 结果遵循 maxNum 语义（在 Ascend 950（架构 3510）实测：NaN 输给任意非 NaN 操作数，因此 `max(-3, NaN) = -3`、`max(NaN, 1) = 1`；`max(+Inf, NaN) = +Inf`；两个操作数均为 NaN 时结果保持 NaN）。`+Inf`/`-Inf` 与有限操作数一样按值比较。
+- 单接口覆盖整型与浮点类型，不另设 `atomic_fmax`。返回值类型与指针元素一致：`u32` 指针返回 `UInt32`，`u64` 指针返回 `UInt64`。
+- 32/64 位整型与 `f32` 形态返回更新前元素的内容；`f16`/`bf16` 的硬件返回值不是原始元素，接口返回 `None`。
+
+函数原型：
+
+```python
+tla.arch.atomic_max(ptr: Pointer, value: Any) -> Numeric | None
+```
+
+参数说明：
+
+- `ptr`（`Pointer`）：指向被更新元素的指针。必填。
+- `value`（`Numeric | int | float`）：候选最大值。宿主字面量会转换为指针的元素类型；`Numeric` 必须已是该类型。必填。
+
+返回值：
+
+- `Numeric | None`：更新前该元素的值，类型同元素类型。SIMT 的 `f16`/`bf16` 形态返回 `None`。
+
+约束说明：
+
+- 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
+- 标量形态在 `tla.vector()` 或 `tla.cube()` 内调用。仅非 MIX 核允许顶层调用，以免拆分后 AIC 和 AIV 重复执行同一原子操作。
+- 标量 `ptr` 须指向 `gm` 中的 `i32`、`u32`、`f32`、`i64` 或 `u64` 元素。32 位元素要求 4 字节对齐，64 位元素要求 8 字节对齐。动态偏移由调用方保证对齐。
+- 标量形态不得传入 PCIe 宿主内存。该指令绕过 DCache，更新前应清理对应的脏缓存行。跨流水依赖使用 `pipe_barrier` 或 `set_flag` / `wait_flag` 同步。
+- 不支持在 `tla.vec.func(mode="simd")` 内调用。
+- SIMT 形态：`ptr` 须指向 `gm` 或 `ub`。应在区域内通过 `tensor.ptr` / `tensor.ptr_with_coord` 或 `tla.make_ptr` / `inttoptr` 构造；区域外构造的指针会被拒绝，但由 `inttoptr` 产生的指针（例如在区域外通过 `tla.make_ptr` 构造）除外：其整数地址会被捕获，并由 SIMT pass 在区域内重建。元素类型须为 `i32`、`u32`、`i64`、`u64`、`f32`、`f16` 或 `bf16`，64 位类型仅支持 `gm`。x2 packed 类型会被拒绝。
+- 仅 Ascend 950（架构 3510）。
+
+调用示例：
+
+```python
+with tla.vector():
+    old = tla.arch.atomic_max(scores.ptr, local_score)
+
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        old = tla.arch.atomic_max(peak.ptr + tid, score)
+```
+
+---
+
+### `tla.arch.atomic_or`
+
+**源码：** [`catlass.core_api.arch_atomic_or`](../../../../catlass/core_api.py)
+
+功能说明：
+
+对 `ptr` 指向的元素与 `value` 执行原子按位或（`tla.arch.atomic_or(ptr, value)`），返回该元素的旧值：元素变为 `old | value`，其先前内容作为返回值。
+
+指针同时携带元素类型与地址空间。元素地址由调用方给出：`t.ptr` 是存储基址，
+`t.ptr + i` 指向第 `i` 个元素；对视图，`t.ptr_with_coord` 指向它的首元素。
+读-改-写是原子的，任意多个线程同时命中同一元素都不会丢失更新。典型用途是
+功能位掩码与标志聚合。
+
+该公共入口在各执行区域间共享。当前仅支持 `tla.vec.func(mode="simt")` 内的
+SIMT 形态。按位或对有符号与无符号操作数位等价，因此有符号与无符号元素具有
+相同的按位语义；返回值类型同元素类型：`u32` 指针返回 `UInt32`，`u64` 指针返回
+`UInt64`。标量 PIPE_S `atomic_or` 暂未实现；`tla.vec.func(mode="simd")` 与 kernel
+顶层调用不支持，会抛出明确错误。
+
+SIMT 形态：
+
+- 支持的元素类型：`i32`、`u32`、`i64`、`u64`。64 位类型仅支持 `gm`；32 位类型在
+  `gm` 与 `ub` 均可用。不支持浮点类型（`f32`、`f16`、`bf16`）与 x2 packed 类型，
+  会被拒绝。
+- 所有支持的类型都返回更新前元素的值。
+
+函数原型：
+
+```python
+tla.arch.atomic_or(ptr: Pointer, value: Any) -> Numeric
+```
+
+参数说明：
+
+- `ptr`（`Pointer`）：指向被更新元素的指针。必填。
+- `value`（`Numeric | int`）：要或入的位掩码。宿主字面量会转换为指针的元素类型；
+  `Numeric` 必须已是该类型。必填。
+
+返回值：
+
+- `Numeric`：更新前该元素的值，类型同元素类型。
+
+约束说明：
+
+- 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
+- 当前仅支持 `tla.vec.func(mode="simt")` 内的 SIMT 形态；标量 PIPE_S 形态暂未实现，
+  `tla.vec.func(mode="simd")` 与 kernel 顶层调用会抛出明确错误。
+- SIMT 形态：`ptr` 须指向 `gm` 或 `ub`。应在区域内通过 `tensor.ptr` /
+  `tensor.ptr_with_coord` 或 `tla.make_ptr` / `inttoptr` 构造；区域内的 `ptr_add`
+  或 `recast_ptr` 不能洗白区域外构造的指针。区域外构造的指针会被拒绝，但由
+  `inttoptr` 产生的指针（例如在区域外通过 `tla.make_ptr` 构造）除外：其整数地址
+  会被捕获，并由 SIMT pass 在区域内重建。元素类型须为 `i32`、`u32`、`i64` 或
+  `u64`，64 位类型仅支持 `gm`。浮点与 x2 packed 类型会被拒绝。
+- 仅 Ascend 950（架构 3510）。
+
+调用示例：
+
+```python
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        old = tla.arch.atomic_or(flags.ptr + tid, tla.UInt32(1))
 ```
 
 ---
@@ -555,9 +1026,23 @@ with tla.vec.func(mode="simt", thread_block_dim=32):
 
 把 `ptr` 指向的元素原子替换为 `value`（`tla.arch.atomic_exch(ptr, value)`），返回该元素的旧值。
 
-交换是一次原子互换，不是 compare-and-swap：无论元素此前是什么，都会被写成 `value`，旧内容作为返回值给出。适合发布槽位或抢占位置而无需重试循环。与 `tla.arch.atomic_add` 一样，`tla.vector()` 与 `tla.cube()` 都可使用。
+交换是一次原子互换，不是 compare-and-swap：无论元素此前是什么，都会被写成 `value`，旧内容作为返回值给出。适合发布槽位或抢占位置而无需重试循环。
 
-返回值是交换前该元素的内容，类型与指针的元素类型一致：`u32` 返回 `UInt32`，`u64` 返回 `UInt64`。与 `tla.arch.atomic_add` 相同，旧值可直接同类型写回张量。
+指针同时携带元素类型与地址空间。元素地址由调用方给出：`t.ptr` 是存储基址，
+`t.ptr + i` 指向第 `i` 个元素；对视图，`t.ptr_with_coord` 指向它的首元素。
+对 `f32`，交换搬运原始 32 位位模式：写入值与返回的旧值都保持完全相同的位模式，
+包括 NaN payload 与 `-0.0`。
+
+该入口同时服务标量形态与 SIMT 形态：
+
+- 标量形态：位于 `tla.vector()` 或 `tla.cube()` 内、且不在任何 `tla.vec.func` 中。
+  原子单元是共享的，AIV/AIC 混合 kernel 可以从任一侧命中同一元素。`ptr` 须位于
+  `gm`，元素类型须为 `u32` 或 `u64`。返回值是交换前该元素的内容，类型与指针的
+  元素类型一致：`u32` 返回 `UInt32`，`u64` 返回 `UInt64`，且可直接同类型写回张量。
+- SIMT 形态：位于 `tla.vec.func(mode="simt")` 内，每个线程各自发起原子交换并拿到
+  旧值。指针须在区域内构造，可指向 `gm` 或 `ub`；元素类型为 `i32`、`u32`、`i64`、
+  `u64` 或 `f32`，其中 64 位类型仅支持 `gm`。所有支持类型都返回旧值（`u32` 返回
+  `UInt32`，`u64` 返回 `UInt64`）。
 
 函数原型：
 
@@ -567,19 +1052,28 @@ tla.arch.atomic_exch(ptr: Pointer, value: Any) -> Numeric
 
 参数说明：
 
-- `ptr`（`Pointer`）：指向被交换元素的 GM 指针。必选。
-- `value`（`Numeric | int`）：替换值。宿主字面量会转换为指针的元素类型；`Numeric` 必须已是该类型。必选。
+- `ptr`（`Pointer`）：指向被交换元素的指针。必选。
+- `value`（`Numeric | int | float`）：替换值。宿主字面量会转换为指针的元素类型；
+  `Numeric` 必须已是该类型。必选。
 
 返回值：
-- `Numeric`：交换前该元素的值，类型同元素类型。
+
+- `Numeric`：交换前该元素的值，类型同元素类型：`u32` 指针返回 `UInt32`，
+  `u64` 指针返回 `UInt64`。
 
 约束说明：
 
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
-- 须在 `tla.vector()` 或 `tla.cube()` 内，且不得位于任何 `tla.vec.func` 中：原子单元是标量指令，
-  不能作为向量函数的一部分执行。请直接写在 `tla.vector()` 的标量部分，或 `tla.cube()` 中的任意位置。
-- `ptr` 须为 `gm` 指针；原子单元没有 UB 形态。
-- 元素类型须为 `u32` 或 `u64`；交换指令没有有符号与浮点形态。
+- 标量形态：须在 `tla.vector()` 或 `tla.cube()` 内，且不得位于任何 `tla.vec.func`
+  中；`ptr` 须为 `gm` 指针；元素类型须为 `u32` 或 `u64`。
+- SIMT 形态：须在 `tla.vec.func(mode="simt")` 内；`ptr` 须位于 `gm` 或 `ub`，且
+  须在区域内通过 `tensor.ptr` / `tensor.ptr_with_coord` 或 `tla.make_ptr` /
+  `inttoptr` 构造。区域外构造的指针会被拒绝，但由 `inttoptr` 产生的指针（例如在
+  区域外通过 `tla.make_ptr` 构造）除外：其整数地址会被捕获，并由 SIMT pass 在区域内
+  重建。元素类型须为 `i32`、`u32`、`i64`、`u64` 或 `f32`，其中 64 位类型仅支持
+  `gm`；不支持标量 `f16` / `bf16` 以及 packed x2 类型。
+- 在 kernel 顶层或 `tla.vec.func(mode="simd")` 内调用会被拒绝，不会回退为标量或
+  SIMD op。
 - 仅 Ascend 950（架构 3510）。
 
 调用示例：
@@ -587,6 +1081,56 @@ tla.arch.atomic_exch(ptr: Pointer, value: Any) -> Numeric
 ```python
 with tla.vector():
     old = tla.arch.atomic_exch(flag.ptr_with_coord, tla.UInt32(1))
+
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        old = tla.arch.atomic_exch(slot.ptr + tid, tla.Float32(1.0))
+```
+
+---
+
+### `tla.arch.atomic_min`
+
+**源码：** [`catlass.core_api.arch_atomic_min`](../../../../catlass/core_api.py)
+
+功能说明：
+
+把 `ptr` 指向的元素原子更新为它与 `value` 中的较小者（`tla.arch.atomic_min(ptr, value)`），返回该元素的旧值。
+
+比较方式跟随元素类型：有符号整数、无符号整数或 `f32`。放置位置、对齐要求和返回的旧值与 `tla.arch.atomic_max` 的标量形态相同。
+
+函数原型：
+
+```python
+tla.arch.atomic_min(ptr: Pointer, value: Any) -> Numeric
+```
+
+参数说明：
+
+- `ptr`（`Pointer`）：指向该元素的 GM 指针。必选。
+- `value`（`Numeric | int | float`）：参与比较的候选最小值。宿主字面量会转换为指针的元素类型；`Numeric` 必须已是该类型。必选。
+
+返回值：
+
+- `Numeric`：更新前该元素的值。
+
+约束说明：
+
+- 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
+- 在 MIX 核中，必须在 `tla.vector()` 或 `tla.cube()` 内调用。编译器会拒绝顶层调用，以免拆分后 AIC 和 AIV 重复执行同一原子操作。非 MIX 核也允许在顶层调用。
+- 不得在 `tla.vec.func` 内调用，包括 `mode="simt"`。
+- `ptr` 须为 `gm` 指针。32 位元素要求 4 字节对齐，64 位元素要求 8 字节对齐。
+- 元素类型须为 `i32`、`u32`、`f32`、`i64` 或 `u64`。
+- 仅 Ascend 950（架构 3510）。
+- `gm` 指针不等同于 PCIe 宿主内存，不得传入 PCIe 地址；前端与 verifier 只检查地址空间。
+- 标量原子之间以及与后续 `PIPE_MTE2`、`PIPE_MTE3`、`PIPE_FIX` 之间没有隐式保序；跨流水依赖须显式插入 `pipe_barrier` 或 `set_flag` / `wait_flag`。
+- 该指令绕过 DCache；若同一地址在 DCache 中有脏数据，须在原子操作前清理缓存行。
+
+调用示例：
+
+```python
+with tla.vector():
+    old = tla.arch.atomic_min(indexes.ptr, local_index)
 ```
 
 ---
@@ -1317,6 +1861,90 @@ nblocks = tla.arch.block_num()
 
 ---
 
+### `tla.arch.get_arch_version`
+
+**源码：** [`catlass.core_api.arch_get_arch_version`](../../../../catlass/core_api.py)
+
+功能说明：
+
+返回编译目标的 NPU 架构数字版本号（`int`，例如 Ascend 950 返回 `3510`）。
+
+该接口为核内编译期常量，直接解析自当前编译的 `--npu-arch` 目标（不读取硬件寄存器）。在 `@tla.kernel` 中用于 `if` 条件判断时，未命中分支在 AST 翻译阶段直接裁剪，不生成运行期 IR。
+
+函数原型：
+
+```python
+tla.arch.get_arch_version() -> int
+```
+
+参数说明：
+
+- 无。
+
+返回值：
+
+- `int`：公开数字架构版本号（例如 `3510`）。
+
+约束说明：
+
+- 必须在 `@tla.kernel` 装饰的核函数内部调用，拒绝 Host 侧调用。
+- 在核内全区域均合法（`tla.cube()`、`tla.vector()`、`tla.vec.func` 及核函数顶层）。
+
+调用示例：
+
+```python
+@tla.kernel
+def arch_dispatch(out_gm: tla.Tensor):
+    if tla.arch.get_arch_version() == 3510:
+        out_gm[0] = tla.Int32(tla.arch.get_arch_version())
+```
+
+---
+
+### `tla.arch.dynamic_ub_size`
+
+**源码：** [`catlass.core_api.arch_dynamic_ub_size`](../../../../catlass/core_api.py)
+
+功能说明：
+
+返回核函数启动时通过 `ub=` 申请的动态 Unified Buffer（UB）字节数。
+
+该接口返回以 `tla.arch.get_dyn_ub()` 为起点的动态 UB 区域长度，不包含静态 UB 分配与对齐填充。当核函数未通过 `tla.arch.get_dyn_ub()` 声明动态 UB 区域，或启动时传入 `ub=0`（未传 `ub=`）时，返回 `0`。
+
+该值在同一次启动内为常量，多次查询可复用同一结果；支持在 SIMD、SIMT 及 MIX 核函数中使用，包括直接在 `tla.vec.func(mode="simd")` 与 `tla.vec.func(mode="simt")` 内调用。
+
+函数原型：
+
+```python
+tla.arch.dynamic_ub_size() -> Int32
+```
+
+参数说明：
+
+- 无。
+
+返回值：
+
+- `Int32`：本次启动通过 `ub=` 申请的动态 UB 字节数。
+
+约束说明：
+
+- 必须在 `@tla.kernel` 装饰的核函数内部调用，Host 侧调用报错。
+- 仅当核函数通过 `tla.arch.get_dyn_ub()` 声明了动态 UB 区域且启动时传入正值 `ub=` 时返回正值，否则返回 `0`。
+- 未通过 `tla.arch.get_dyn_ub()` 声明动态 UB 区域时，启动核函数不允许传入正值 `ub=`。
+- Ascend 950（架构 3510）。
+
+调用示例：
+
+```python
+with tla.vector():
+    dyn_ub = tla.arch.get_dyn_ub(tla.Float16, byte_alignment=256)
+    dyn_bytes = tla.arch.dynamic_ub_size()
+    max_elems = dyn_bytes // 2  # 每个 Float16 元素占 2 字节。
+```
+
+---
+
 ### `tla.arch.thread_block_dim`
 
 **源码：** [`catlass.core_api.arch_thread_block_dim`](../../../../catlass/core_api.py)
@@ -1325,9 +1953,11 @@ nblocks = tla.arch.block_num()
 
 返回当前 thread block 的 `(x, y, z)` 规模。
 
-即 `tla.vec.func(thread_block_dim=...)` 声明的值，读回为 `Int32`，供索引
-运算（常见作 `tla.range` 的步长）。这是单 block 的线程几何，不是 grid；
-launch 的 block 数见 `tla.arch.block_num()`。
+编译器将用到的各个分量折叠为 `tla.vec.func(thread_block_dim=...)` 声明的值。
+即使循环没有指定展开提示，也会进行折叠。接口返回的 `Int32` 值可用于索引计算，
+例如作为每个线程遍历所分配元素时的循环步长。
+
+本次启动的 block 数量见 `tla.arch.block_num()`。
 
 函数原型：
 
@@ -1428,7 +2058,13 @@ datablock_bytes = tla.arch.get_datablock_size_in_bytes()
 
 功能说明：
 
-返回编译目标上某片上存储空间的字节容量。
+返回编译目标上某片上存储空间的物理字节容量。
+
+在 Ascend 950 上，查询 `tla.AddressSpace.ub` 返回 256 KiB 的物理 UB 容量。默认的通用预留区占 2 KiB，VF 栈占 6 KiB，纯 SIMD 核函数可用 `256 - 2 - 6 = 248` KiB。同时启用 `--cce-disable-asc-reserved-ubuf` 和 `--cce-disable-vf-stack-reserved-ubuf` 可释放全部 8 KiB 预留空间。
+
+包含 SIMT 代码的核函数还需要至少 32 KiB 的 Data Cache。按默认预留量计算，可用 UB 的上界为 `256 - 32 - 8 = 216` KiB。Host 还为 SIMT 运行时开销预留 2 KiB。在核函数内查询启动时通过 `ub=` 申请的动态 UB 字节数，请使用 `tla.arch.dynamic_ub_size()`。
+
+在 Host 侧，`compiled.get_kernel_ub_size()` 返回静态占用量。未声明动态区时，`compiled.max_ub_bytes` 为 0。声明动态区后，该属性返回 `max(0, ub_programmable_bytes - ub_dynamic_base)`，即从可编程预算中扣除对齐后的动态区起始偏移，单位为字节。
 
 函数原型：
 
@@ -1616,6 +2252,46 @@ with tla.vector():
 
 ---
 
+### `tla.arch.bfind`
+
+**源码：** [`catlass.core_api.arch_bfind`](../../../../catlass/core_api.py)
+
+功能说明：
+
+查找无符号标量中最高的 `1` 位，或有符号标量中与符号位不同的最高位。
+
+`bfind` 将 `UInt32` 零扩展为 `UInt64`，将 `Int32` 符号扩展为 `Int64`。
+对无符号输入，统计前导零的个数。对有符号输入，从符号位的下一位开始，统计连续与符号位相同的位数。
+最后将得到的 `Int64` 计数换算为 `UInt32` 位下标。
+
+函数原型：
+
+```python
+tla.arch.bfind(value: Int32 | UInt32 | Int64 | UInt64) -> UInt32
+```
+
+参数说明：
+
+- `value`：`Int32`、`UInt32`、`Int64` 或 `UInt64` 标量。
+
+返回值：
+
+- `UInt32`：位下标，最低位的下标为 0。输入为零或有符号的 `-1` 时返回 `0xffffffff`。
+
+约束：
+
+- 须在 `@tla.kernel` 的 `tla.cube()` 或 `tla.vector()` 区域内、`tla.vec.func` 之外调用。仅支持 Ascend 950（3510）。
+
+示例：
+
+```python
+with tla.vector():
+    pos = tla.arch.bfind(tla.Int64(-2))  # 0
+    high = tla.arch.bfind(tla.UInt32(0x80000000))  # 31
+```
+
+---
+
 ### `tla.arch.sff0`
 
 **源码：** [`catlass.core_api.arch_sff0`](../../../../catlass/core_api.py)
@@ -1690,6 +2366,47 @@ tla.arch.sff1(value: Any) -> Int64
 ```python
 with tla.vector():
     pos = tla.arch.sff1(value)
+```
+
+---
+
+### `tla.arch.popc`
+
+**源码：** [`catlass.core_api.arch_popc`](../../../../catlass/core_api.py)
+
+功能说明：
+
+统计逐线程 `UInt32` 或 `UInt64` 标量二进制表示中 `1` 的位数。
+
+32 位输入的结果范围为 `[0, 32]`，64 位输入的结果范围为 `[0, 64]`。该查询即 SIMT `__popc`，每个线程调用一次，仅在 SIMT 区域内可用，不在核的标量单元上运行。
+
+函数原型：
+
+```python
+tla.arch.popc(value: Any) -> Int32
+```
+
+参数说明：
+
+- `value`：`UInt32` 或 `UInt64` 标量、可放入 64 位的非负 Python `int`，或该类型的运行时标量入参。小于 `2**32` 的 Python `int` 按 `UInt32` 处理，否则按 `UInt64` 处理。非字面量整数须使用对应的无符号类型构造。
+
+返回值：
+
+- `Int32`：输入中 `1` 的位数。
+
+约束：
+
+- 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
+- 仅在 `tla.vec.func(mode="simt")` 内可用。
+- 32 位输入调用 Ascend C SIMT `__popc(unsigned int)`；64 位输入调用 `__popc(unsigned long long)`。
+
+示例：
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=32):
+    tid, _, _ = tla.arch.thread_idx()
+    mask = tla.arch.vote_ballot_sync(tid % 2 == 0)
+    n = tla.arch.popc(mask)
 ```
 
 ---
@@ -2023,4 +2740,48 @@ with tla.vector():
     before = tla.arch.get_system_cycle()
     after = tla.arch.get_system_cycle()
     ticks = after - before
+```
+
+---
+
+### `tla.arch.get_program_counter`
+
+**源码：** [`catlass.core_api.arch_get_program_counter`](../../../../catlass/core_api.py)
+
+功能说明：
+
+读取当前执行核的标量程序计数器（`Int64`，低 48 位有效，高 16 位恒为 0）。
+
+PC 是生成代码中实际执行的读取指令的地址。编译器可能让源码中的多个调用共用同一条读取指令，因此循环内和循环结束后的采样可能返回相同的 PC。地址不保证按执行顺序递增。
+
+函数原型：
+
+```python
+tla.arch.get_program_counter() -> Int64
+```
+
+参数说明：
+
+- 无。
+
+返回值：
+
+- `Int64`：低 48 位有效、高 16 位为 0 的程序计数器位模式。
+
+约束说明：
+
+- 必须在 `@tla.kernel` 装饰的核函数内部调用。
+- 在 `tla.cube()`、`tla.vector()` 或核函数顶层（AIV、AIC 及 MIX 核函数）标量代码中均合法。
+- Host 侧与 `tla.vec.func`（包括 `mode="simd"` 与 `mode="simt"`）内不可用：SIMD 向量函数运行在向量单元定序器上，不支持标量 PC 读取指令，且若外提到调用方会读到外层地址而非向量函数内的采样点。
+- Ascend 950（架构 3510）。
+
+调用示例：
+
+```python
+with tla.vector():
+    pc_start = tla.arch.get_program_counter()
+    ...
+    pc_end = tla.arch.get_program_counter()
+    pc_out_gm[0] = pc_start
+    pc_out_gm[1] = pc_end
 ```

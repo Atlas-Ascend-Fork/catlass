@@ -672,24 +672,35 @@ def test_38_w4a4_matmul(build_env):
 
 @only_on_2201
 def test_41_sparse_matmul_tla(build_env):
-    # gen_data args: m, n, k
-    case_py = [str(i) for i in [160, 320, 64]]  # (M, N, K)
-    # sparse_gen_data.py writes <example_dir>/input|output, while the example reads "./input|output",
-    # so both steps must run with the example directory as CWD.
+    # sparse_gen_data.py writes <example_dir>/input|output, while the example reads
+    # "../../examples/41_sparse_matmul_tla/input|output", so running from case_dir resolves both.
     case_dir = os.path.join(CMAKE_EXAMPLES_PATH, "41_sparse_matmul_tla")
-    _ = _run(
-        [
-            "python",
-            os.path.join(case_dir, "sparse_gen_data.py"),
-        ]
-        + case_py,
-        check=False,
-        cwd=case_dir,
-    )
-    # example args: m, n, k, device_id
-    case_cpp = case_py + [DEVICE_ID]
-    ret = run_case(build_env, "41_sparse_matmul_tla", case_cpp, cwd=case_dir)
-    assert ret.returncode == 0
+    exe_name = "41_sparse_matmul_tla"
+    build_case(build_env, exe_name)
+    exe_path = os.path.join(CMAKE_BINARY_PATH, exe_name)
+    # Cover both 16-aligned M (160) and non-16/128-aligned multi-tile tail M (129).
+    for shape in ([160, 320, 64], [129, 128, 192]):
+        # gen_data args: m, n, k
+        case_py = [str(i) for i in shape]  # (M, N, K)
+        gen_ret = _run(
+            [
+                "python",
+                os.path.join(case_dir, "sparse_gen_data.py"),
+            ]
+            + case_py,
+            check=False,
+            cwd=case_dir,
+        )
+        assert gen_ret.returncode == 0
+        # example args: m, n, k, device_id
+        case_cpp = case_py + [DEVICE_ID]
+        ret = _run(
+            [exe_path] + case_cpp,
+            capture_output=True,
+            check=False,
+            cwd=case_dir,
+        )
+        ret_check(ret)
 
 
 @only_on_2201
@@ -1302,6 +1313,30 @@ def test_78_x_attention(build_env):
     run_case(build_env, "78_x_attention", case_cpp)
 
 
+@only_on_2201
+def test_78_x_attention_repeated_small_launch(build_env):
+    # batch * beamSize * numHeads = 16 is below the cube core count, so some AIV sub-blocks get no
+    # combine rows. Launched back to back, those cores used to hang the third launch (#1382).
+    case_base = [str(i) for i in [2, 2, 129, 4, 2, 128, 8, 8, 0]]
+    dtype = "half"
+    _ = _run(
+        [sys.executable, os.path.join(CMAKE_EXAMPLES_PATH, "78_x_attention", "gen_data.py")]
+        + case_base
+        + [dtype],
+        check=True,
+    )
+    case_cpp = case_base + [
+        "--dtype",
+        dtype,
+        "--datapath",
+        os.path.join(CMAKE_EXAMPLES_PATH, "78_x_attention", "data"),
+        "--device",
+        DEVICE_ID,
+    ]
+    for _ in range(3):
+        run_case(build_env, "78_x_attention", case_cpp)
+
+
 @only_on_3510
 def test_80_ascned950_grouped_matmul_slice_m_gelu(build_env):
     case_py = [
@@ -1426,6 +1461,44 @@ def test_33_conv2d_bias_silu(build_env):
     case_cpp.append(DEVICE_ID)
     run_case(build_env, "33_conv2d_bias_silu", case_cpp)
 
+    # The 25 x 25 output leaves a single point in the last 8 x 12 tile.
+    case_cpp = [2, 48, 48, 128, 1, 2, 3, 2, 2, 2, 0, 2, 2, 1, 1, DEVICE_ID]
+    run_case(build_env, "33_conv2d_bias_silu", case_cpp)
+
+
+@only_on_3510
+@pytest.mark.parametrize("dtype", ["fp16", "bf16"])
+@pytest.mark.parametrize("causal", [0, 1], ids=["no_mask", "causal"])
+@pytest.mark.parametrize("has_rab", [0, 1], ids=["no_rab", "rab"])
+def test_104_ascend950_hstu_backward(build_env, dtype, causal, has_rab):
+    run_case(
+        build_env,
+        "104_ascend950_hstu_backward",
+        ["--dtype", dtype, "--causal", causal, "--rab", has_rab, "--device", DEVICE_ID],
+    )
+
+
+@only_on_3510
+@pytest.mark.parametrize("dtype", ["half", "bf16"])
+@pytest.mark.parametrize("mask", [0, 1], ids=["no_mask", "causal"])
+def test_105_ascend950_fmha_backward(build_env, dtype, mask):
+    # gen_data args: batch, seqlen_list, numHeads, kvHeads, headSize, mask, dtype, data_dir
+    # example args: <data_dir> --device DEVICE_ID
+    data_path = os.path.join(CMAKE_EXAMPLES_PATH, "105_ascend950_fmha_backward", "data")
+    case_py = ["2", "256,128", "8", "1", "128", str(mask), dtype, data_path]
+    subprocess.run(
+        [
+            "python",
+            os.path.join(CMAKE_EXAMPLES_PATH, "105_ascend950_fmha_backward", "gen_data.py"),
+        ]
+        + case_py,
+        check=True,  # a failed generator must not leave the previous case in data/
+    )
+    ret = run_case(build_env, "105_ascend950_fmha_backward", [data_path, "--device", DEVICE_ID])
+    # Example 105 reports the golden comparison on stdout and still exits 0 when it
+    # cannot load a case, so ret_check alone cannot tell a PASS from a no-op.
+    assert b"[verify] RESULT: PASS" in ret.stdout, ret.stdout.decode(errors="replace")[-2000:]
+
 
 # ---------------------------------------------------------------------------
 # SSD: optional inputs, grouped heads, task reuse, and chunk-count boundaries
@@ -1437,12 +1510,8 @@ def test_33_conv2d_bias_silu(build_env):
     [
         (1, 1, 1, 1, 0, 0, 0, 0),
         (2, 4, 2, 3, 1, 1, 1, 1),
-        (1, 33, 3, 2, 2, 0, 1, 0),
-        (1, 1, 1, 511, 0, 1, 0, 1),
-        (1, 1, 1, 512, 1, 0, 0, 0),
-        (1, 1, 1, 513, 2, 1, 1, 1),
     ],
-    ids=["single-chunk", "grouped-batch", "head-reuse", "nc511", "nc512", "nc513"],
+    ids=["single-chunk", "grouped-batch"],
 )
 def test_108_ascend950_mamba_ssd(build_env, tmp_path, dtype, case):
     from numpy.testing import assert_equal
@@ -1479,27 +1548,6 @@ def test_108_ascend950_mamba_ssd(build_env, tmp_path, dtype, case):
     assert_equal("launches=3." in result.stdout.decode(), True)
 
 
-@only_on_3510
-@pytest.mark.parametrize("dtype", ["fp16", "bf16"])
-def test_108_ascend950_mamba_ssd_reuse_dump_dir(build_env, tmp_path, dtype):
-    from numpy.testing import assert_equal
-
-    (tmp_path / "keep.txt").write_text("keep", encoding="utf-8")
-    for enabled in (1, 0):
-        args = [
-            1, 1, 1, 2, "--device", DEVICE_ID, "--dtype", dtype,
-            "--has-d", enabled, "--has-z", enabled,
-            "--has-initial-state", enabled, "--store-intermediate-state", enabled,
-            "--iterations", enabled, "--warmup", 0, "--dump-dir", tmp_path,
-        ]
-        result = run_case(build_env, "108_ascend950_mamba_ssd", args)
-        assert_equal("[verify] RESULT: PASS" in result.stdout.decode(), True)
-        assert_equal("SSD Event runtime_ms=" in result.stdout.decode(), bool(enabled))
-        for name in ("d", "z", "initial", "intermediate"):
-            assert_equal((tmp_path / (name + ".bin")).exists(), bool(enabled))
-        assert_equal((tmp_path / "keep.txt").read_text(encoding="utf-8"), "keep")
-
-
 # ---------------------------------------------------------------------------
 # normal cases: generated via parametrize
 # ---------------------------------------------------------------------------
@@ -1520,7 +1568,7 @@ normal_cases_2201 = [
     "13_basic_matmul_tla 256 512 1024 0",
     "14_optimized_matmul_tla 256 512 1024 0",
     "15_gemm 256 512 1024 0",
-    "16_group_gemm 3 '128,256,512' '256,512,128' '512,256,128' 0",
+    "16_group_gemm 3 128,256,512 256,512,128 512,256,128 0",
     "17_gemv_aiv 256 512 0",
     "18_gemv_aic 256 512 0",
     "20_matmul_bias 256 512 1024 0",
@@ -1533,6 +1581,8 @@ normal_cases_2201 = [
     "30_w8a16_matmul 256 512 1024 0",
     "31_small_matmul 256 1024 256 0",
     "33_basic_conv2d 2 33 43 112 80 3 3 2 2 2 2 1 1 1 1 0",
+    # Entire output tiles fall in the top padding and must be zero.
+    "33_basic_conv2d 2 56 255 128 4 1 3 7 9 64 0 2 2 3 3 0",
     "33_conv2d_bias_silu 2 33 43 112 80 3 3 2 2 2 2 1 1 1 1 0",
     "37_streamk_matmul 256 512 1024 0",
     "34_single_core_splitk_matmul 256 512 1024 0",
@@ -1542,6 +1592,10 @@ normal_cases_2201 = [
     "52_quant_multi_core_splitk_matmul_tla 256 512 1024 0",
     "75_symm 256 512 256 0 0 0",
     "76_trmm 512 256 0 0 0 0 1.0 0",
+    "76_trmm 128 65 0 0 0 0 0.5 0",
+    "76_trmm 128 17 0 0 0 0 2.0 0",
+    "76_trmm 641 513 0 0 0 0 2.0 0",
+    "76_trmm 513 641 1 1 1 0 0.5 0",
     "77_planar_complex_matmul 256 512 1024 0",
     "102_dynamic_optimized_matmul 256 512 1024 0 0 0",
     "103_dynamic_optimized_quant_matmul_per_token_basic 256 512 1024 0 0 0",

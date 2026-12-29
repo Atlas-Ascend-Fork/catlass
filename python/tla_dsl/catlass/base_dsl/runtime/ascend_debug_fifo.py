@@ -12,12 +12,13 @@
 
 Allocates the CANN print FIFO, swaps workspace sentinels into launch args,
 then D2H-decodes scalar / tensor records to stdout with the same text formats
-e2e tests capture (``TLA printf:`` / ``DumpTensor:``).
+e2e tests capture (``TLA printf:`` / ``tla.print:``).
 """
 
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import struct
 from dataclasses import dataclass
@@ -58,6 +59,8 @@ _PRINT_TENSOR_TLV_SIZE = 72
 _PRINT_SHAPE_TLV_SIZE = 48
 _MAX_SHAPE_DIM = 8
 _TENSOR_PAYLOAD_ALIGNMENT = 32
+_L0C_FRACTAL_SHAPE = (16, 16)
+_L0C_FRACTAL_BYTES = 16 * 16 * 4
 # FIFO payload capacity leaves at most 262112 f32 values (see print_tensor.cpp).
 _MAX_TENSOR_ELEMENTS = 262112
 _PRINT_SLOT_BYTES = 8
@@ -613,6 +616,14 @@ def _print_tensor_dtype(code: int) -> tuple[str, int] | None:
         6: ("int16", 2),
         7: ("uint16", 2),
         8: ("uint32", 4),
+        9: ("int64", 8),
+        10: ("uint64", 8),
+        12: ("bool", 1),
+        27: ("bfloat16", 2),
+        34: ("hifloat8", 1),
+        35: ("float8_e5m2", 1),
+        36: ("float8_e4m3fn", 1),
+        37: ("float8_e8m0", 1),
     }.get(code)
 
 
@@ -628,7 +639,7 @@ def _decode_subblock(descriptor: int) -> int:
 
 
 def _is_supported_scalar_printf_format(fmt: bytes) -> bool:
-    """Match RuntimeWrapper: literals plus ``%d`` / ``%u`` / ``%f`` / ``%%``."""
+    """Accept the compiler-generated scalar conversions and escaped percent."""
     i = 0
     n = len(fmt)
     while i < n:
@@ -638,6 +649,11 @@ def _is_supported_scalar_printf_format(fmt: bytes) -> bool:
         if i + 1 >= n:
             return False
         spec = fmt[i + 1]
+        if spec == ord("l"):
+            if i + 2 >= n or fmt[i + 2] not in (ord("d"), ord("u")):
+                return False
+            i += 3
+            continue
         if spec not in (ord("%"), ord("d"), ord("u"), ord("f")):
             return False
         i += 2
@@ -668,7 +684,11 @@ def _format_scalar_body(fmt: bytes, args: bytes) -> str | None:
             continue
         if arg_offset + _PRINT_SLOT_BYTES > len(args):
             return None
-        if spec == ord("d"):
+        if spec == ord("l"):
+            (slot,) = struct.unpack_from("<Q", args, arg_offset)
+            parts.append(str(ctypes.c_int64(slot).value if fmt[i] == ord("d") else slot))
+            i += 1
+        elif spec == ord("d"):
             (slot,) = struct.unpack_from("<Q", args, arg_offset)
             parts.append(str(ctypes.c_int32(slot & 0xFFFFFFFF).value))
         elif spec == ord("u"):
@@ -746,6 +766,41 @@ def _print_scalar_records(host: memoryview, fifo: _FifoData) -> None:
         _write_stdout("TLA debug: no records captured\n")
 
 
+def _decode_float8(code: int, bits: int) -> float:
+    if code == 37:
+        return math.nan if bits == 255 else math.ldexp(1.0, bits - 127)
+    sign = -1 if bits & 0x80 else 1
+    magnitude = bits & 0x7F
+    if code == 34:
+        if magnitude == 0:
+            return math.nan if sign < 0 else 0.0
+        if magnitude == 0x6F:
+            return sign * math.inf
+        if magnitude < 8:
+            return sign * math.ldexp(1.0, magnitude - 23)
+        width, exponent_sign = (
+            (3, 1) if magnitude < 32 else (3, 2) if magnitude < 64 else (2, 4) if magnitude < 96 else (1, 8)
+        )
+        field = magnitude >> width
+        exponent = (field & (exponent_sign - 1)) | exponent_sign
+        if magnitude < 16:
+            exponent = 0
+        elif field & exponent_sign:
+            exponent = -exponent
+        fraction = (magnitude & ((1 << width) - 1)) / (1 << width)
+        return sign * math.ldexp(1.0 + fraction, exponent)
+    width, bias = (2, 15) if code == 35 else (3, 7)
+    exponent, fraction = divmod(magnitude, 1 << width)
+    if code == 35 and exponent == 31:
+        return math.nan if fraction else sign * math.inf
+    if code == 36 and magnitude == 0x7F:
+        return math.nan
+    significand = fraction / (1 << width)
+    if exponent:
+        return sign * math.ldexp(1.0 + significand, exponent - bias)
+    return sign * math.ldexp(significand, 1 - bias)
+
+
 def _format_tensor_value(data_type: int, payload: bytes, index: int) -> str:
     dtype = _print_tensor_dtype(data_type)
     assert dtype is not None
@@ -769,6 +824,17 @@ def _format_tensor_value(data_type: int, payload: bytes, index: int) -> str:
         return str(struct.unpack_from("<H", chunk, 0)[0])
     if data_type == 8:
         return str(struct.unpack_from("<I", chunk, 0)[0])
+    if data_type == 9:
+        return str(struct.unpack_from("<q", chunk, 0)[0])
+    if data_type == 10:
+        return str(struct.unpack_from("<Q", chunk, 0)[0])
+    if data_type == 12:
+        return str(int(bool(chunk[0])))
+    if data_type == 27:
+        value = struct.unpack("<f", bytes(2) + chunk)[0]
+        return f"{value:.9g}"
+    if data_type in (34, 35, 36, 37):
+        return f"{_decode_float8(data_type, chunk[0]):.9g}"
     raise AscDebugFifoError(f"unsupported tensor dtype code {data_type}")
 
 
@@ -778,6 +844,7 @@ def _render_tensor(
     logical_block: int,
     *,
     subblock: int | None = None,
+    user_tag: int | None = None,
 ) -> None:
     data_type = struct.unpack_from("<I", tlv, 12)[0]
     desc = struct.unpack_from("<I", tlv, 16)[0]
@@ -798,7 +865,9 @@ def _render_tensor(
         _LEVEL0C_MEMORY_POSITION: "L0C",
         _REGISTER_POSITION: "REG",
     }[position]
-    parts = [f"DumpTensor: call={desc & 0xFFFF}, block={logical_block}, "]
+    parts = [f"tla.print: call={desc & 0xFFFF}, block={logical_block}, "]
+    if user_tag is not None:
+        parts.append(f"desc={user_tag}, ")
     if subblock is None:
         subblock = _decode_subblock(desc)
     if subblock >= 0:
@@ -870,7 +939,16 @@ def _validate_tensor_tlv(tlv: memoryview, total: int, shape_tlv: memoryview) -> 
     if dump_size == 0 or dump_size % width != 0 or dump_size > _MAX_TENSOR_ELEMENTS * width:
         raise AscDebugFifoError("malformed tensor print FIFO: invalid tensor dump size")
     expected_total = _PRINT_TENSOR_TLV_SIZE + _align_up(dump_size, _TENSOR_PAYLOAD_ALIGNMENT)
-    if total != expected_total:
+    # CANN can reserve the entire B32 Fixpipe fractal even when dump_size
+    # describes a narrow typed view. Rendering still consumes dump_size bytes.
+    full_l0c_transfer = (
+        position == _LEVEL0C_MEMORY_POSITION
+        and dim == 2
+        and tensor_shape[:2] == _L0C_FRACTAL_SHAPE
+        and dump_size <= _L0C_FRACTAL_BYTES
+        and total == _PRINT_TENSOR_TLV_SIZE + _L0C_FRACTAL_BYTES
+    )
+    if total != expected_total and not full_l0c_transfer:
         raise AscDebugFifoError("malformed tensor print FIFO: tensor payload size does not match record")
     if any(extent == 0 for extent in tensor_shape[:dim]):
         raise AscDebugFifoError("malformed tensor print FIFO: tensor shape extents must be set")
@@ -962,8 +1040,9 @@ def _decode_tensor_records(host: memoryview, fifo: _FifoData) -> None:
         _render_tensor(tlv, shape_tlv, logical)
 
 
-def read_print_fifo(fifo: _FifoData) -> None:
+def read_print_fifo(fifo: _FifoData, *, tensor_tags: tuple[tuple[bool, int, int], ...] = ()) -> None:
     """Decode a shared FIFO record by record, without taking resource ownership."""
+    tags_by_call = {(aiv, call): tag for aiv, call, tag in tensor_tags}
     host_ptr = _acl_malloc_host(fifo.region_size)
     try:
         _acl_memcpy(host_ptr, fifo.device_ptr, fifo.region_size, _ACL_MEMCPY_DEVICE_TO_HOST)
@@ -1001,6 +1080,11 @@ def read_print_fifo(fifo: _FifoData) -> None:
                         shape,
                         block,
                         subblock=subblock if subblock >= 0 else None,
+                        user_tag=(
+                            None
+                            if descriptor & _VF_RECORD_TAG
+                            else tags_by_call.get((subblock >= 0, descriptor & 0xFFFF))
+                        ),
                     )
                     printed = True
                 else:

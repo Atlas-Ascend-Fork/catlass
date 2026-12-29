@@ -16,11 +16,16 @@ Module-level ``load_binary`` / ``launch_kernel``.
 from __future__ import annotations
 
 import ctypes
+import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 
 from ...execution import TlaRuntimeUnavailableError
+from ..ast_helpers import DSLOptimizationWarning
+from . import op_profiling
 from .print_config import _PrintLaunchConfig
 
 # acl_rt.h — PyACL does not export these macros; pass numeric literals.
@@ -105,11 +110,17 @@ def _binary_load_options_for_mode(kernel_mode: str) -> list[dict[str, int]]:
     ]
 
 
-def _register_kernel_binary(*, kernel_binary_path: Path, entrypoint: str, kernel_mode: str) -> _LoadedKernel:
+def _register_kernel_binary(
+    *,
+    kernel_binary_path: Path,
+    entrypoint: str,
+    kernel_mode: str,
+    kernel_binary_data: bytes | None = None,
+) -> _LoadedKernel:
     """Load ``kernel.o`` via ``acl.rt.binary_load_from_data`` + mode magic."""
     import acl
 
-    raw = kernel_binary_path.read_bytes()
+    raw = kernel_binary_data if kernel_binary_data is not None else kernel_binary_path.read_bytes()
     host_buf = (ctypes.c_char * len(raw)).from_buffer_copy(raw)
     opts = _binary_load_options_for_mode(kernel_mode)
     binary_handle, load_ret = acl.rt.binary_load_from_data(ctypes.addressof(host_buf), len(raw), opts)
@@ -128,24 +139,32 @@ def _register_kernel_binary(*, kernel_binary_path: Path, entrypoint: str, kernel
     )
 
 
-def load_binary(*, entrypoint: str, kernel_mode: str, kernel_binary_path: Path) -> tuple[int, int]:
+def load_binary(
+    *,
+    entrypoint: str,
+    kernel_mode: str,
+    kernel_binary_path: Path,
+    kernel_binary_data: bytes | None = None,
+) -> tuple[int, int]:
     """Load ``kernel.o`` in the current context and return its handles."""
     resolved = kernel_binary_path.resolve()
     loaded = _register_kernel_binary(
         kernel_binary_path=resolved,
         entrypoint=entrypoint,
         kernel_mode=kernel_mode,
+        **({"kernel_binary_data": kernel_binary_data} if kernel_binary_data is not None else {}),
     )
     return loaded.binary_handle, loaded.function_handle
 
 
-# ``ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE`` from ``acl_rt.h``. PyACL marshals
+# Launch attributes from ``acl_rt.h``. PyACL marshals
 # ``cfg`` as a list of ``{"id", "value"}`` dicts, so both go in as plain ints.
+_ACL_LAUNCH_ATTR_SCHEM_MODE = 1
 _ACL_LAUNCH_ATTR_DYN_UBUF_SIZE = 2
 
 
-def _launch_config(dyn_ubuf_bytes: int) -> list[dict[str, int]]:
-    """Ask the launch for ``dyn_ubuf_bytes`` of UB beyond what the binary declares.
+def _launch_config(dyn_ubuf_bytes: int, *, batch_schedule: bool = False) -> list[dict[str, int]]:
+    """Encode batch scheduling and the requested UB bytes beyond the static footprint.
 
     The size of the launch-sized region, not where it ends: the runtime adds it
     to the static footprint recorded in the binary. An empty list leaves the
@@ -153,9 +172,37 @@ def _launch_config(dyn_ubuf_bytes: int) -> list[dict[str, int]]:
     full wants -- and on SIMT it also leaves the Data Cache its full extent,
     since the cache takes whatever UB goes unclaimed.
     """
-    if dyn_ubuf_bytes <= 0:
-        return []
-    return [{"id": _ACL_LAUNCH_ATTR_DYN_UBUF_SIZE, "value": int(dyn_ubuf_bytes)}]
+    config = []
+    if batch_schedule:
+        config.append({"id": _ACL_LAUNCH_ATTR_SCHEM_MODE, "value": 1})
+    if dyn_ubuf_bytes > 0:
+        config.append({"id": _ACL_LAUNCH_ATTR_DYN_UBUF_SIZE, "value": int(dyn_ubuf_bytes)})
+    return config
+
+
+def _profiled_launch(
+    launch: Callable[..., int],
+    profiling: op_profiling.ProfilingSpec,
+    block_num: int,
+    *args: object,
+) -> int:
+    """Measure only the ACL call. The caller handles ACL errors on both paths."""
+    begin = op_profiling.profiler_time()
+    ret = launch(*args)
+    if not begin:
+        return ret
+    end = op_profiling.profiler_time()
+    if int(ret) != 0:
+        return ret
+    try:
+        op_profiling.report_profile(profiling, block_num=block_num, begin=begin, end=end)
+    except Exception as exc:
+        warnings.warn(
+            f"profiling report failed: {exc}",
+            category=DSLOptimizationWarning,
+            stacklevel=2,
+        )
+    return ret
 
 
 def launch_kernel(
@@ -165,12 +212,18 @@ def launch_kernel(
     block_num: int,
     payload: bytes,
     dyn_ubuf_bytes: int = 0,
+    batch_schedule: bool = False,
     print_config: _PrintLaunchConfig = _PrintLaunchConfig(),
     device_id: int | None = None,
+    profiling: op_profiling.ProfilingSpec | None = None,
 ) -> None:
     """Launch via PyACL ``acl.rt.launch_kernel_with_host_args`` (Host args blob).
 
     ``cfg`` / ``placeHolderArray`` must be lists (``None`` fails PyACL parse).
+
+    When ``profiling`` carries a compiled profiling plan, the launch start time
+    is captured before the ACL call and the profiler reports the op and its
+    tensor metadata after the launch.
     """
     uses_scalar_print = print_config.uses_scalar_print
     uses_tensor_print = print_config.uses_tensor_print
@@ -184,14 +237,19 @@ def launch_kernel(
     import acl
 
     block_num = int(block_num)
-    cfg = _launch_config(dyn_ubuf_bytes)
+    cfg = _launch_config(dyn_ubuf_bytes, batch_schedule=batch_schedule)
+
+    if profiling is None or not op_profiling.PROF_INFO_ENABLED:
+        launch = acl.rt.launch_kernel_with_host_args
+    else:
+        launch = partial(_profiled_launch, acl.rt.launch_kernel_with_host_args, profiling, block_num)
 
     def _acl_launch(launch_payload: bytes) -> None:
         # Empty payload still needs a non-null host buffer (8-byte pad).
         launch_payload = launch_payload or (b"\x00" * ctypes.sizeof(ctypes.c_uint64))
         host_buf = (ctypes.c_uint8 * len(launch_payload)).from_buffer_copy(launch_payload)
         check_acl_errors(
-            acl.rt.launch_kernel_with_host_args(
+            launch(
                 int(function_handle),
                 int(block_num),
                 int(stream),

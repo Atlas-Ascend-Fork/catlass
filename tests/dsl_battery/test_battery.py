@@ -145,6 +145,7 @@ GM_L1_BOOL_HIF8_CASES = (
     "nd2nz-hif8",
     "nd2nz-i8",
 )
+GM_L1_COMPLEX_CASE_ID = "gm-l1-complex-copy"
 GM_L1_BOOL_HIF8_CASE_IDS = {f"gm-l1-bool-hif8-{case}" for case in GM_L1_BOOL_HIF8_CASES}
 HOST_DLPACK_GM_L1_CASES = {
     f"host-dlpack-{layout.lower()}-gm-l1": layout
@@ -266,7 +267,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             "tla/kernel/matmul/basic_mmad/basic_matmul_bias.py",
             "--m", "96", "--n", "128", "--k", "641",
             "--dtype-a", "hif8", "--dtype-b", "hif8",
-            "--block-num", "4", "--device", str(device),
+            "--bias", "--block-num", "4", "--device", str(device),
         ]],
     )
 
@@ -370,9 +371,9 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
                 yield (
                     f"mx-mmad-bias-{case.replace(',', '-')}-{la}{lb}-{shape_label}",
                     [[
-                        "tla/kernel/matmul/mx_mmad/mx_matmul_bias.py", "--case", case,
+                        "tla/kernel/matmul/mx_mmad/mx_matmul.py", "--case", case,
                         "--layout-a", la, "--layout-b", lb,
-                        *shape_args, *dev,
+                        *shape_args, "--bias", *dev,
                     ]],
                 )
 
@@ -411,20 +412,33 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "simd-atomic-add-exch",
         [["end_to_end/simd_atomic_add_exch.py", *dev]],
     )
+    # PIPE_S scalar atomic CAS over u32/u64 (lock, spin counter, recast, coord) on AIV and AIC.
+    yield (
+        "scalar-atomic-cas",
+        [["end_to_end/scalar_atomic_cas.py", *dev]],
+    )
 
-    # --- basic_matmul_bias: a required 1 x N bias operand, loaded GM -> L1 ->
+    # PIPE_S scalar atomic max/min over i32/u32/f32/i64/u64 on AIV and AIC.
+    yield (
+        "scalar-atomic-max-min",
+        [["end_to_end/scalar_atomic_max_min.py", *dev]],
+    )
+
+    # --- basic_matmul_bias: an optional 1 x N bias operand, loaded GM -> L1 ->
     # biasbuf through the flat VectorLayout routes and consumed by the first MMAD of
-    # every block. Operand dtypes follow basic_matmul.py, and the output follows
-    # from them, so there is no --dtype-c to vary: i8 x i8 writes an i32
+    # every block when --bias is given; without --bias, gm_bias is None and the
+    # plain MMAD path runs. Operand dtypes follow the example, and the output
+    # follows from them, so there is no --dtype-c to vary: i8 x i8 writes an i32
     # accumulator, every other route keeps fp32.
-    yield ("mmad-bias-default", [["tla/kernel/matmul/basic_mmad/basic_matmul_bias.py", *dev]])
+    yield ("mmad-bias-default", [["tla/kernel/matmul/basic_mmad/basic_matmul_bias.py", "--bias", *dev]])
+    yield ("mmad-bias-disabled", [["tla/kernel/matmul/basic_mmad/basic_matmul_bias.py", *dev]])
     for dtype in ("f16", "bf16", "f32", "i8"):
         yield (
             f"mmad-bias-{dtype}",
             [[
                 "tla/kernel/matmul/basic_mmad/basic_matmul_bias.py",
                 *MMAD_MNK,
-                "--dtype-a", dtype, "--dtype-b", dtype, *dev,
+                "--dtype-a", dtype, "--dtype-b", dtype, "--bias", *dev,
             ]],
         )
 
@@ -559,6 +573,10 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "sync-data-sync-barrier",
         [["end_to_end/data_sync_barrier.py", *dev]],
     )
+    yield (
+        "sync-ssbuf-scalar-handoff",
+        [["end_to_end/ssbuf_scalar_handoff.py", *dev]],
+    )
 
     # --- reduce_mean_batch_invariant: axis x dtype over the ragged paths ---
     for axis, shapes in REDUCE_MEAN_SHAPES:
@@ -635,6 +653,50 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         [["dsl_tutorials/extern_op/extern_simd_vf_add.py", *dev]],
     )
 
+    address_types = (
+        "Bool", "Int8", "UInt8", "HiFloat8", "Float8E4M3FN", "Float8E5M2",
+        "Float8E8M0", "Float4E2M1x2", "Float4E1M2x2", "Int4x2", "Int16",
+        "UInt16", "Float16", "BFloat16", "Int32", "UInt32", "Float32",
+        "Int64", "UInt64", "Float64",
+    )
+    address_cases = {
+        **{mode: address_types for mode in ("aligned", "dual", "stream", "stream-pair", "mask")},
+        "scalar": ("UInt8", "Float16", "Float32"),
+        "short": ("Float32", "Int64"),
+        "dynamic": ("Float32", "Int64"),
+        "negative": ("Float32",),
+        "zero": ("Float32",),
+        "mask-us-pack": ("UInt8",),
+        "mask-ds-pack": ("UInt8",),
+        "masked": ("Int64", "Float64"),
+        "one": ("Float32",),
+        "two": ("Float32",),
+        "slide": ("Float32",),
+        "unaligned": ("Float32",),
+        "wide": ("Int64", "UInt64"),
+        "partial": ("Float32",),
+        "no-advance": ("Float32",),
+        "conditional": ("Float32",),
+        "guarded-rows": ("Float32",),
+        "resume-zero": ("Float32",),
+        "resume-two": ("Float32",),
+        "e2b": ("Float16",),
+        "rebase": ("Float32",),
+        "coord": ("Float32",),
+        "nonunit": ("Float32",),
+        "runtime-step": ("Float32",),
+        "branches": ("Float32",),
+        **{f"count-{trips}": ("Float32",) for trips in (0, 1, 32767, 32768, 65535, 65536)},
+        "zn": ("Float32",),
+        "zn-unalign": ("Float32",),
+    }
+    for mode, dtypes in address_cases.items():
+        for dtype in dtypes:
+            yield (
+                f"addr-mode-{mode}-{dtype}",
+                [["end_to_end/addr_mode.py", "--dtype", dtype, "--mode", mode, *dev]],
+            )
+
     # --- DINTLV_B8: integer HIVM loads and typed low-precision SDK helpers ---
     for dtype in (
         "Int8", "UInt8", "Float8E4M3FN", "Float8E5M2", "HiFloat8", "Float8E8M0",
@@ -690,6 +752,8 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         [["end_to_end/l2_cache_hint.py", *dev, "--n", "256", "--block-num", "1"]],
     )
 
+    yield ("rmem-tensor", [["end_to_end/rmem_tensor.py", *dev]])
+
     # Both GM → UB layouts, followed by UB ↔ register and RowMajor writeback.
     for movement_dtype in ("i64", "u64", "f64"):
         for movement_layout in ("row", "vector"):
@@ -719,14 +783,18 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         [["end_to_end/gm_ub_copy_pad.py", *dev]],
     )
     yield "gm-ub-compact-copy", [["end_to_end/gm_ub_compact_copy.py", *dev]]
+    yield "gm-ub-complex-copy", [["end_to_end/complex_gm_ub_copy.py", *dev]]
 
     # --- scalar dcache maintenance: dcci_cacheline / dcci_cachelines / dci ---
-    # Each case dirties one GM word from the kernel and the host reads it back,
-    # so the dcci cases must publish it and the dci case must discard it. One
-    # core, one buffer per case.
+    # The GM cases dirty one GM word from the kernel and the host reads it back,
+    # so the dcci cases must publish it and the dci case must discard it. The UB
+    # cases check explicit CTRL[49] setup and a UB roundtrip. One core per command.
     yield (
         "dcache-maintenance",
-        [["dsl_tutorials/dcache_maintenance/dcache_maintenance.py", *dev]],
+        [
+            ["dsl_tutorials/dcache_maintenance/dcache_maintenance.py", *dev],
+            ["end_to_end/dcache_maintenance_ub.py", *dev],
+        ],
     )
 
 
@@ -777,6 +845,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
     )
     yield "sub-block-num", [["end_to_end/sub_block_num.py", *dev]]
     yield "ceil-div", [["end_to_end/ceil_div.py", *dev]]
+    yield "ceil", [["end_to_end/ceil_op.py", *dev]]
     # Host make_ptr/make_layout/make_tensor Torch bind (no DLPack), vector add.
     yield (
         "host-make-tensor-torch-vadd",
@@ -867,17 +936,6 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             "--cases", "--poison-padding", *dev,
         ]],
     )
-    # One runnable example covers SIMT, SIMD, mixed callbacks and sparse tails.
-    for name, flags in (
-        ("simt", ["--head-dim", "64", "--no-lse"]),
-        ("simd", ["--simd", "--sparse", "--dtype", "bf16"]),
-        ("simd-score", ["--simd-score", "--sparse", "--q-len", "257", "--kv-len", "129"]),
-        ("simd-mask", ["--simd-mask", "--head-dim", "96"]),
-    ):
-        yield (
-            f"flex-attention-{name}",
-            [["experimental/kernel/attention/flex_attention/example.py", *flags, *dev]],
-        )
 
     # flash_attention_infer routes --mask to two independently compiled
     # kernels: causal -> flash_attention_mask_kernel (TileMask + fine mask),
@@ -965,6 +1023,15 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             f"flash-attention-score-grad-batch-consistent-{suffix}",
             [[fa_grad, "--batch", "2", *options, *dev]],
         )
+    bsa = "tla/kernel/attention/block_sparse_attention/block_sparse_attention.py"
+    yield ("block-sparse-attention-bnsd", [[bsa, *dev]])
+    yield (
+        "block-sparse-attention-bnsd-varlen",
+        [[
+            bsa, "--varlen", "--batch", "2", "--dtype", "bf16",
+            "--qseqlen", "257", "--effective-x", "114", "--effective-y", "97", "--lse", *dev,
+        ]],
+    )
     yield (
         "lazy-conditions",
         [["dsl_tutorials/lazy_conditions/lazy_conditions.py", *dev]],
@@ -1005,6 +1072,70 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "simt-atomic-add",
         [["end_to_end/simt_atomic_add.py", *dev]],
     )
+    # tla.arch.atomic_cas: SIMT compare-and-swap contention, old-value chain and
+    # f32 raw-bit contract.
+    yield (
+        "simt-atomic-cas",
+        [["end_to_end/simt_atomic_cas.py", *dev]],
+    )
+    # tla.arch.atomic_sub / atomic_max: contention, per-thread old-value checks
+    # and special-value behavior on GM and UB.
+    yield (
+        "simt-atomic-sub-max",
+        [["end_to_end/simt_atomic_sub_max.py", *dev]],
+    )
+    # tla.arch.atomic_or: SIMT bitwise-or contention, old-value checks and the
+    # GM/UB type matrix.
+    yield (
+        "simt-atomic-or",
+        [["end_to_end/simt_atomic_or.py", *dev]],
+    )
+    # tla.arch.atomic_exch: every supported pointee type on both GM and UB,
+    # the per-thread old-value check, contention over one address, and f32
+    # bit-pattern preservation.
+    yield (
+        "simt-atomic-exch",
+        [["end_to_end/simt_atomic_exch.py", *dev]],
+    )
+    # floor: f32/f16/bf16 on the SIMT and whole-vector paths, including the
+    # non-saturating and saturating f16/bf16 contracts and the -0.0 sign.
+    yield (
+        "simt-floor",
+        [["end_to_end/simt_floor.py", *dev]],
+    )
+    # trunc: f32/f16/bf16 on the SIMT and whole-vector paths, including the
+    # non-saturating and saturating f16/bf16 contracts and the -0.0 sign.
+    yield (
+        "simt-trunc",
+        [["end_to_end/simt_trunc.py", *dev]],
+    )
+    # tla.round / tla.math.round: the SIMT and AVE forms over f16/f32/bf16,
+    # midpoints away from zero, signed zero, non-finite values, and both global
+    # float saturation settings.
+    yield (
+        "simt-round",
+        [["end_to_end/simt_round.py", *dev]],
+    )
+    # log1p and rsqrt: formal tla.math.* names and top-level aliases for
+    # f32 SIMT scalars, including subnormal and special inputs.
+    for op in ("log1p", "rsqrt"):
+        yield (
+            f"simt-{op}",
+            [["end_to_end/simt_f32_math.py", "--op", op, *dev]],
+        )
+    for dtype in ("f16", "bf16"):
+        yield (
+            f"simt-rsqrt-{dtype}",
+            [["end_to_end/simt_f32_math.py", "--op", "rsqrt", "--dtype", dtype, *dev]],
+        )
+    yield "simt-float-predicates", [["end_to_end/simt_float_predicates.py", *dev]]
+    # tla.roundeven / tla.math.roundeven: the SIMT and AVE forms over
+    # f16/f32/bf16, ties, signed zero, non-finite values, and both global
+    # float saturation settings.
+    yield (
+        "simt-roundeven",
+        [["end_to_end/simt_roundeven.py", *dev]],
+    )
 
     yield "dcache-prefetch", [["end_to_end/dcache_prefetch.py", *dev]]
     yield "system-cycle", [[
@@ -1013,11 +1144,13 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
     ]]
     yield "gm-bypass-dcache", [["end_to_end/gm_bypass_dcache.py", *dev]]
     yield "icache-prefetch", [["end_to_end/icache_prefetch.py", *dev]]
+    yield "scalar-saturation", [["end_to_end/scalar_saturation.py", *dev]]
     yield (
         "simt-warp-activemask",
         [["end_to_end/warp_activemask.py", *dev]],
     )
     yield "scalar-ctrl", [["end_to_end/scalar_ctrl.py", *dev]]
+    yield "sys-var-queries", [["end_to_end/sys_var_queries.py", *dev]]
     yield (
         "simt-warp-vote-ballot",
         [["end_to_end/warp_vote_ballot.py", *dev], ["end_to_end/warp_vote_predicate.py", *dev]],
@@ -1039,6 +1172,9 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "u64-scalar-ops-batch",
         [["end_to_end/u64_scalar_ops.py", *dev, "--batch-run"]],
     )
+    yield ("arch-bfind", [["end_to_end/arch_bfind.py", *dev]])
+
+    yield "nop-op", [["end_to_end/nop_op.py", "--count", "4", *dev]]
 
     # --- end_to_end: fast unsigned division (magic/shift) and SIMD // / % ---
     # Action1 precomputes the asc-devkit magic/shift pair; Action2 consumes it
@@ -1057,6 +1193,9 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "fast-divmod-simt",
         [["end_to_end/fast_divmod_simt.py", *dev]],
     )
+
+    yield "simt-mul-hi", [["end_to_end/simt_mul_hi.py", *dev]]
+    yield "simt-unroll", [["end_to_end/simt_unroll.py", *dev]]
 
     # --- multi_core_splitk_matmul and tail_multi_core_splitk_matmul ---
     for script in ("multi_core_splitk_matmul.py", "tail_multi_core_splitk_matmul.py"):
@@ -1172,6 +1311,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             "--shape", "400", "--batch-size", "4", *dev,
         ]],
     )
+    yield ("simd-x2-reduce", [["dsl_tutorials/vector_simd_ops/reduction_ops.py", "--vlx2", "reduce", *dev]])
     yield ("vector-reduction-ops", [["dsl_tutorials/vector_simd_ops/reduction_ops.py", "--batch-run", *dev]])
     yield (
         "vector-reduce-intra-block-ops",
@@ -1207,10 +1347,13 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "vector-log-algo",
         [["end_to_end/log_algo.py", "--batch-run", *dev]],
     )
+    yield "log-bases", [["end_to_end/log_bases.py", *dev]]
     yield (
         "vector-load-store-scalar-after-reduction",
         [["dsl_tutorials/vector_simd_ops/load_and_store_scalar_after_reduction.py", *dev]],
     )
+    yield ("simd-x2-duplicate", [["end_to_end/full_scalar_broadcast_op.py", "--vlx2", "duplicate", *dev]])
+    yield ("simd-x2-cmps", [["dsl_tutorials/vector_simd_ops/compare_mask.py", "--vlx2", "cmps", *dev]])
     # tla.full across the AscendC Duplicate element-type matrix (bool, 8/16/32/64
     # integers, f16/bf16/f32, fp8, hif8, e8m0, packed fp4 pairs), including the
     # one-lane fragment source where tla.reduce supports the element type.
@@ -1224,6 +1367,10 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             "dsl_tutorials/vector_simd_ops/compare_mask.py", "--batch-run", *COMPARE_MASK_OPS,
             "--all-dtypes", "--shape", "512", "--batch-size", "4", *dev,
         ]],
+    )
+    yield (
+        "vector-compare-mask-x2",
+        [["dsl_tutorials/vector_simd_ops/compare_mask.py", "--vlx2", "cmp", *dev]],
     )
     yield (
         "vector-unary-ops",
@@ -1246,6 +1393,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "vector-arange-float-edge",
         [["end_to_end/arange_edge_op.py", *dev, "--block-num", "1"]],
     )
+    yield ("simd-x2-arange", [["end_to_end/arange_int64_op.py", "--vlx2", "arange", *dev]])
     yield (
         "vector-arange-int64",
         [["end_to_end/arange_int64_op.py", *dev]],
@@ -1275,10 +1423,12 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
                 "--part", part,
                 *dev,
             ]
-            for mask_width in ("64", "128")
+            for mask_width in ("32", "64", "128", "256")
             for part in ("low", "high")
         ],
     )
+    yield ("simd-x2-deinterleave", [["dsl_tutorials/vector_simd_ops/interleave_op.py", "--vlx2", "deinterleave", *dev]])
+    yield ("simd-x2-select", [["dsl_tutorials/vector_simd_ops/mask_select_op.py", "--vlx2", "select", *dev]])
     # Vector Pack/UnPack: 16/32-bit truncation and sign/zero-extension, both
     # register halves, both the signed-unpack and bitcast-through-unsigned
     # routes.
@@ -1298,6 +1448,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             for signed_unpack in (False, True)
         ],
     )
+    yield ("simd-x2-interleave", [["dsl_tutorials/vector_simd_ops/interleave_op.py", "--vlx2", "interleave", *dev]])
     # UnPack 32-bit sources -> 64-bit destinations: the composed (no native
     # vunpack) sign/zero-extension route, both register halves; the script
     # also regresses the 8/16-bit native paths. Battery-only script under
@@ -1321,10 +1472,12 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "vector-load-dintlv-op",
         [["dsl_tutorials/vector_simd_ops/load_dintlv_op.py", "dintlv_b32", "--sweep", "--shapes", "512", *dev]],
     )
+    yield ("simd-x2-load", [["dsl_tutorials/vector_simd_ops/load_store_unalign.py", "--vlx2", "load", *dev]])
     yield (
         "vector-load-us-b8-op",
         [["dsl_tutorials/vector_simd_ops/load_us_b8_op.py", "us_b8", "--sweep", "--shapes", "512", *dev]],
     )
+    yield ("simd-x2-load-align", [["end_to_end/load_align_modes.py", "--vlx2", "load-align", *dev]])
     yield (
         "vector-load-dist-ops",
         [
@@ -1360,14 +1513,19 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             f"vector-ssa-x2-control-flow-{dtype}",
             [["end_to_end/vector_ssa_x2_add.py", "--dtype", dtype, "--n", "104", "--control-flow", *dev]],
         )
+    yield ("vector-complex-add", [["end_to_end/complex_add.py", *dev]])
+    yield ("vector-complex-register-transfer", [["end_to_end/complex_register_transfer.py", *dev]])
+    yield ("vector-complex-ub-copy", [["end_to_end/complex_ub_to_ub.py", *dev]])
     yield (
         "vector-ssa-x2-ub-ordering",
         [["end_to_end/vector_ssa_x2_ub_ordering.py", *dev]],
     )
+    yield ("simd-x2-store-align", [["end_to_end/load_store_parity.py", "--vlx2", "store-align", *dev]])
     yield (
         "vector-store-pack",
         [["dsl_tutorials/vector_simd_ops/store_pack.py", "store_pack", "--all-dtypes", *dev]],
     )
+    yield ("simd-x2-store", [["dsl_tutorials/vector_simd_ops/load_store_unalign.py", "--vlx2", "store", *dev]])
     yield (
         "vector-store-first-element",
         [["dsl_tutorials/vector_simd_ops/store_first_element_op.py", "store_first_element", "--all-dtypes", *dev]],
@@ -1417,8 +1575,14 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "vector-basic-arithmetic-logical",
         [["end_to_end/basic_arithmetic_logical.py", *dev]],
     )
+    for op in ("adds", "sub", "muls", "mul", "div"):
+        yield (
+            f"simd-x2-{op}",
+            [["end_to_end/basic_arithmetic_logical.py", "--vlx2", op, *dev]],
+        )
     # CAST_NONE / CAST_RINT / CAST_ODD: lossy NONE equals RINT, lossless NONE
     # widen drops rnd, f32->f16 ODD. Script under python/tla_dsl/tests/end_to_end/.
+    yield ("simd-x2-cast", [["end_to_end/register_casts_op.py", "--case", "vlx2", *dev]])
     yield (
         "vector-cast-round-modes",
         [
@@ -1528,6 +1692,13 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "vector-gather",
         [["dsl_tutorials/vector_simd_ops/gather_op.py", "--run", *dev]],
     )
+    yield (
+        "vector-gather-block",
+        [["end_to_end/gather_block_op.py", "--run", "--dtype", "all", *dev]],
+    )
+    yield ("simd-x2-mul-add-dst", [["end_to_end/mul_inplace_add_op.py", "--vlx2", "mul-add-dst", *dev]])
+    yield ("simd-x2-gather", [["dsl_tutorials/vector_simd_ops/gather_op.py", "--vlx2", "gather", *dev]])
+    yield ("simd-x2-scatter", [["end_to_end/scatter_op.py", "--vlx2", "scatter", *dev]])
     # Each scatter invocation checks a sparse permutation, nonzero UB subview
     # offsets, full/M3/zero masks, and bit-exact preservation of sentinel bytes.
     for scatter_dtype in ("f32", "f16", "bf16", "i8", "u8", "i16", "u16", "i32", "u32"):
@@ -1620,6 +1791,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "vector-load-store-block-update",
         [["dsl_tutorials/vector_simd_ops/load_store_block_update.py", "add", "--shape", "400", *dev]],
     )
+    yield ("simd-x2-load-unalign", [["dsl_tutorials/vector_simd_ops/load_store_unalign.py", "--vlx2", "load-unalign", *dev]])
     yield (
         "vector-load-store-unalign",
         [[
@@ -1634,6 +1806,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             *dev,
         ]],
     )
+    yield ("simd-x2-store-unalign", [["dsl_tutorials/vector_simd_ops/load_store_unalign.py", "--vlx2", "store-unalign", *dev]])
     yield (
         "vector-load-store-unalign-once",
         [[
@@ -1851,14 +2024,84 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "img2col-dst-layout",
         [["end_to_end/img2col_dst_layout.py", *dev]],
     )
+    # --- end_to_end: loadimg2local, the AIPP image load and the convolution after it ---
+    for case in (
+        "yuv400-i8",
+        "yuv400-u8",
+        "yuv400-f16-convert",
+        "yuv400-i8-single-line",
+        "yuv400-u8-color-conversion",
+        "rgb888-i8-crop-constant-pad",
+        "rgb888-u8-swap-rb-color-conversion",
+        "rgb888-f16-swap-rb",
+        "xrgb8888-i8-swap-rb",
+        "xrgb8888-u8-swap-ax-edge-pad",
+        "xrgb8888-f16-swap-csc-mirror-pad",
+        "yuv420sp-i8-swap-uv-block-pad",
+        "yuv420sp-f16-csc",
+        "yuv420sp-u8-color-conversion",
+        "yuv420sp-u8-mirror-pad-4-channels",
+        "yuv420sp-f16-4-channels",
+        "yuv420sp-i8-planes-2d",
+        "yuv420sp-f16-y-2d-uv-flat",
+        "yuv420sp-i8-y-flat-uv-2d",
+        "multi-load",
+    ):
+        yield f"loadimg2local-{case}", [["end_to_end/loadimg2local_pipeline.py", *dev, "--case", case]]
     yield (
         "fp4-l1-l0-unscaled",
         [["end_to_end/fp4_l1_to_l0_copy.py", *dev]],
     )
+    yield "small-c0-copy", [["end_to_end/small_c0_copy.py", *dev]]
     for target in ("ub", "bias"):
         yield (
             f"l1-{target}-block-copy",
             [["end_to_end/l1_block_copy.py", *dev, "--case", target]],
+        )
+    yield (
+        "complex-ub-to-l1-workspace",
+        [["end_to_end/complex_ub_to_l1_workspace.py", *dev]],
+    )
+
+    for m, n in ((64, 64), (32, 48)):
+        for dtype in ("f32", "i32"):
+            yield (
+                f"fixpipe-split-nz-{m}x{n}-{dtype}",
+                [["end_to_end/fixpipe_split_fp32_nz.py", "--m", str(m), "--n", str(n), "--dtype", dtype, *dev]],
+            )
+            yield (
+                f"fixpipe-nosplit-nz-{m}x{n}-{dtype}",
+                [
+                    [
+                        "end_to_end/fixpipe_split_fp32_nz.py",
+                        "--m", str(m), "--n", str(n), "--dtype", dtype, "--mode", "nosplit", *dev,
+                    ]
+                ],
+            )
+    for dtype in ("f32", "i32"):
+        yield (
+            f"fixpipe-splitn-nz-64x64-{dtype}",
+            [
+                [
+                    "end_to_end/fixpipe_split_fp32_nz.py",
+                    "--m", "64", "--n", "64", "--dtype", dtype, "--mode", "splitn", *dev,
+                ]
+            ],
+        )
+    yield (
+        "fixpipe-nosplit-nz-48x64-f32",
+        [
+            [
+                "end_to_end/fixpipe_split_fp32_nz.py",
+                "--m", "48", "--n", "64", "--dtype", "f32", "--mode", "nosplit", *dev,
+            ]
+        ],
+    )
+
+    for case in ("noquant-f32", "noquant-relu-f32-f16", "pertensor-f32-i8", "pertensor-i32-u8", "perchannel-f32-i8"):
+        yield (
+            f"fixpipe-gm-zn-{case}",
+            [["end_to_end/fixpipe_gm_zn.py", "--case", case, *dev]],
         )
 
     # --- end_to_end: GM↔UB bool + GM→L1 bool/hif8 (needs L1 debug readback) ---
@@ -1871,6 +2114,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             f"gm-l1-bool-hif8-{case}",
             [["end_to_end/gm_l1_bool_hif8_copy.py", *dev, "--case", case]],
         )
+    yield (GM_L1_COMPLEX_CASE_ID, [["end_to_end/gm_l1_complex_copy.py", *dev]])
 
 
     # --- print_tensor, local AIC storage ---
@@ -1913,6 +2157,26 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         ],
     )
 
+    yield ("simd-b64-extrema", [["end_to_end/test_simd_b64_extrema.py", *dev]])
+    yield ("simd-b64-transfer", [["end_to_end/test_simd_b64_transfer.py", *dev]])
+    yield ("simd-b64-logical", [["end_to_end/test_simd_b64_logical.py", *dev]])
+    yield ("simd-b64-compound", [["end_to_end/test_simd_b64_compound.py", *dev]])
+    yield ("simd-b64-cast", [["end_to_end/test_simd_b64_cast.py", *dev]])
+    yield ("simd-b64-reduce-min", [["end_to_end/test_simd_b64_reduce_min.py", *dev]])
+    yield ("simt-fma", [["end_to_end/simt_fma.py", *dev]])
+    yield ("simt-rem", [["end_to_end/simt_rem.py", *dev]])
+
+    # --- SIMT scalar trig: f32 sin/cos/tan, f16/bf16 sin/cos ---
+    yield ("simt-trig", [["end_to_end/simt_trig.py", *dev]])
+    yield ("simt-special-math", [["end_to_end/simt_special_math.py", *dev]])
+    yield ("simt-signbit", [["end_to_end/simt_signbit.py", *dev]])
+    yield ("simt-popc", [["end_to_end/simt_popc.py", *dev]])
+
+    # --- SIMT scalar hyperbolic: f32 sinh/cosh/tanh ---
+    yield ("simt-hyperbolic", [["end_to_end/simt_hyperbolic.py", *dev]])
+    # --- SIMT scalar inverse trig: f32 asin/acos/atan ---
+    yield ("simt-inverse-trig", [["end_to_end/simt_inverse_trig.py", *dev]])
+
 
 def battery_cases(device: int = 0) -> list[tuple[str, list[list[str]]]]:
     """The whole battery as data. Used for the tests, and to audit coverage."""
@@ -1933,6 +2197,7 @@ def test_case(case_id: str, device: int) -> None:
         or case_id in L1_FILL_CASE_IDS
         or case_id in VECTOR_LAYOUT_GM_L1_CASE_IDS
         or case_id in GM_L1_BOOL_HIF8_CASE_IDS
+        or case_id == GM_L1_COMPLEX_CASE_ID
         or case_id in HOST_DLPACK_GM_L1_CASES
     ):
         from catlass.base_dsl.runtime import ascend_debug_fifo

@@ -127,9 +127,10 @@ def test_disk_cache_restores_metadata_without_parsing_ir(
     assert manifest["runtime_metadata"]["print_argument_layout"] == ["user", "simt"]
     execution._MEMORY_COMPILE_CACHE.clear()
     # Cached assembly is a diagnostic artifact, not the source of launch facts.
-    (compiled.artifacts.cache_dir / "lowered.mlir").write_text(
-        "opaque diagnostic artifact"
-    )
+    lowered_path = compiled.artifacts.cache_dir / "lowered.mlir"
+    lowered_path.write_text("opaque diagnostic artifact")
+    manifest["artifact_sha256"]["lowered.mlir"] = execution._file_sha256(lowered_path)
+    (compiled.artifacts.cache_dir / "manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(
         execution,
         "_run_tla_lowering_to_mlir",
@@ -214,16 +215,11 @@ def test_stale_native_requires_matching_build(monkeypatch, tmp_path):
             lower_to_mlir=lambda *args: {"success": True, "lowered_mlir": "module {}"}
         ),
     )
-    monkeypatch.setattr(
-        execution,
-        "_resolve_tla_compile",
-        lambda: pytest.fail("must not mask stale native with CLI fallback"),
-    )
     with pytest.raises(
         execution.TlaKernelCompileError, match="rebuild the matching DSL native"
     ):
         execution._run_tla_lowering_to_mlir(
-            lowered_module=object(), tlair_mlir="", mlir_path=tmp_path / "lowered.mlir"
+            lowered_module=object(), mlir_path=tmp_path / "lowered.mlir"
         )
 
 

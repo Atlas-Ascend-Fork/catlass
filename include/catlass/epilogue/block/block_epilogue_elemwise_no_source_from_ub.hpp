@@ -1,13 +1,13 @@
 /**
- * This program is free software, you can redistribute it and/or modify.
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING
- * BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE. See LICENSE in the root of
- * the software repository for the full text of the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
  */
+
 #ifndef CATLASS_EPILOGUE_BLOCK_EPPILOGUE_ELEMWISE_NO_SOURCE_FROM_UB_HPP
 #define CATLASS_EPILOGUE_BLOCK_EPPILOGUE_ELEMWISE_NO_SOURCE_FROM_UB_HPP
 
@@ -20,11 +20,12 @@
 #include "catlass/epilogue/tile/tile_cast.hpp"
 
 namespace Catlass::Epilogue::Block {
-template <class CType_, class DType_, class TileElemWiseEpilogue_, class TileCopy_, class SrcUbShape_>
-class BlockEpilogue<EpilogueElemWiseNoSourceFromUB, CType_, DType_, TileElemWiseEpilogue_, TileCopy_, SrcUbShape_> {
+template <class ArchTag_, class CType_, class DType_, class TileElemWiseEpilogue_, class TileCopy_, class SrcUbShape_>
+class BlockEpilogue<
+    EpilogueElemWiseNoSourceFromUBArch<ArchTag_>, CType_, DType_, TileElemWiseEpilogue_, TileCopy_, SrcUbShape_> {
 public:
     // Type aliases
-    using DispatchPolicy = EpilogueElemWiseNoSourceFromUB;
+    using DispatchPolicy = EpilogueElemWiseNoSourceFromUBArch<ArchTag_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
     using ElementSrc = typename CType_::Element;
     using LayoutTagSrc = typename CType_::Layout;
@@ -55,11 +56,11 @@ public:
     // Fixpipe SPLIT_M writes one half of the MM output to each vector core. The
     // epilogue converts that float input to ElementDst in place, so every
     // epilogue stage must start at the corresponding MM-output stage boundary.
-    static constexpr uint32_t SRC_UB_SIZE_PING =
-        RoundUp<256>(CeilDiv<2>(UB_TILE_ROW) * UB_TILE_COL * sizeof(ElementSrc));
+    static constexpr uint32_t UB_ROWS_PER_AIV =
+        std::is_same_v<ArchTag, Arch::Ascend950> ? CeilDiv<2>(UB_TILE_ROW) : UB_TILE_ROW;
+    static constexpr uint32_t SRC_UB_SIZE_PING = RoundUp<256>(UB_ROWS_PER_AIV * UB_TILE_COL * sizeof(ElementSrc));
     static constexpr uint32_t SRC_UB_SIZE = SRC_UB_SIZE_PING * UB_STAGES;
-    static constexpr uint32_t GELU_OUT_SIZE_PING =
-        RoundUp<256>(CeilDiv<2>(UB_TILE_ROW) * UB_TILE_COL * sizeof(ElementDst));
+    static constexpr uint32_t GELU_OUT_SIZE_PING = RoundUp<256>(UB_ROWS_PER_AIV * UB_TILE_COL * sizeof(ElementDst));
     static constexpr uint32_t GELU_OUT_SIZE = GELU_OUT_SIZE_PING * UB_STAGES;
 
     static_assert(GELU_OUT_SIZE_PING <= SRC_UB_SIZE_PING, "In-place epilogue output must fit in its source stage");

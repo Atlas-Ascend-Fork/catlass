@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import catlass.tla as tla
+from catlass.tla.runtime import from_dlpack
 
 from vector_op_harness import (
     DirectVectorOpConfig,
@@ -25,6 +26,7 @@ VECTOR_ELE = 512
 VL_ELE = 64
 LOOPS = 8
 ALL_DTYPES = (
+    "bool",
     "i8",
     "i16",
     "i32",
@@ -236,6 +238,12 @@ def _make_inputs(args: Any, dtype_name: str, torch: Any) -> tuple[Any, Any]:
         b = values[(idx * 3 + 1) % len(values)].to(dtype)
         return a.to(device), b.to(device)
 
+    if dtype_name == "bool":
+        idx = torch.arange(VECTOR_ELE, dtype=torch.int64)
+        a = ((idx % 3) == 0).to(dtype)
+        b = ((idx % 5) == 1).to(dtype)
+        return a.to(device), b.to(device)
+
     if dtype_name in {"i8", "i16", "i32"}:
         idx = torch.arange(VECTOR_ELE, dtype=torch.int32, device=device)
         a = ((idx % 97) - 48).to(dtype)
@@ -330,8 +338,76 @@ HARNESS = DirectVectorOpHarness(
 )
 
 
+@tla.kernel
+def _rearrange_x2(src: tla.Tensor, rhs: tla.Tensor, dst: tla.Tensor, op: tla.Constexpr[str]) -> None:
+    src_ptr = tla.allocate(64, src.element_type, tla.AddressSpace.ub, 32)
+    src_ub = tla.make_tensor_like(src_ptr, src, tla.arch.RowMajor)
+    rhs_ptr = tla.allocate(64, rhs.element_type, tla.AddressSpace.ub, 32)
+    rhs_ub = tla.make_tensor_like(rhs_ptr, rhs, tla.arch.RowMajor)
+    dst_ptr = tla.allocate(128, dst.element_type, tla.AddressSpace.ub, 32)
+    dst_ub = tla.make_tensor_like(dst_ptr, dst, tla.arch.RowMajor)
+    loaded = tla.flag("loaded", tla.pipes.MTE2, tla.pipes.VECTOR)
+    stored = tla.flag("stored", tla.pipes.VECTOR, tla.pipes.MTE3)
+    with tla.vector():
+        tla.copy(src_ub, src)
+        tla.copy(rhs_ub, rhs)
+        tla.set_flag(loaded)
+        tla.wait_flag(loaded)
+        with tla.vec.func(mode="simd"):
+            wide = tla.params.NormalLoadParams(length=tla.arch.VLx2)
+            lhs_reg = src_ub.load(wide)
+            rhs_reg = rhs_ub.load(wide)
+            if tla.const_expr(op == "interleave"):
+                first, second = tla.interleave(lhs_reg, rhs_reg)
+            else:
+                first, second = tla.deinterleave(lhs_reg, rhs_reg)
+            all_lanes = tla.create_mask(pattern=tla.mask.ALL, dtype=dst.element_type, length=tla.arch.VLx2)
+            tla.tile_view(dst_ub, tla.make_shape(64), tla.make_coord(0)).store(first, mask=all_lanes)
+            tla.tile_view(dst_ub, tla.make_shape(64), tla.make_coord(1)).store(second, mask=all_lanes)
+        tla.set_flag(stored)
+        tla.wait_flag(stored)
+        tla.copy(dst, dst_ub)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+
+def _check_rearrange_x2(device: int, dtype: type[tla.Numeric], op: str) -> None:
+    import torch
+    import torch_npu  # noqa: F401
+
+    torch.npu.set_device(device)
+
+    lanes = torch.arange(64, dtype=torch.int64)
+    source = (lanes - 32) * ((1 << 34) + 7) + 3
+    other = (lanes + 67) * ((1 << 41) + 13)
+    if op == "interleave":
+        expected = torch.stack((source, other), dim=1).flatten()
+    else:
+        joined = torch.cat((source, other))
+        expected = torch.cat((joined[::2], joined[1::2]))
+    initial = torch.empty_like(expected)
+
+    device_buffers = tuple(buffer.npu() for buffer in (source, other, initial))
+    tensors = tuple(from_dlpack(buffer, layout_tag=tla.arch.RowMajor, element_type=dtype) for buffer in device_buffers)
+    artifact = tla.compile(_rearrange_x2, *tensors, op, options="--npu-arch 3510")
+    artifact(*tensors, block_num=1)
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(device_buffers[-1].cpu(), expected, rtol=0, atol=0)
+
+
+def _run_rearrange_x2(op: str, device: int) -> None:
+    for dtype in (tla.Int64, tla.UInt64):
+        _check_rearrange_x2(device, dtype, op)
+        print(f"PASS {op}_x2 dtype={dtype}")
+
+
 def main() -> int:
-    return HARNESS.main()
+    return HARNESS.main(
+        vlx2_cases={
+            "interleave": lambda device: _run_rearrange_x2("interleave", device),
+            "deinterleave": lambda device: _run_rearrange_x2("deinterleave", device),
+        },
+    )
 
 
 if __name__ == "__main__":

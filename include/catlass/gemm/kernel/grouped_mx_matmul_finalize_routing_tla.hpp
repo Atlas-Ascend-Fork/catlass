@@ -1,12 +1,11 @@
 /**
- * This program is free software, you can redistribute it and/or modify.
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING
- * BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE. See LICENSE in the root of
- * the software repository for the full text of the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
  */
 
 #ifndef CATLASS_GEMM_KERNEL_GROUPED_MX_MATMUL_FINALIZE_ROUTING_TLA_HPP
@@ -23,7 +22,7 @@
 
 namespace Catlass::Gemm::Kernel {
 
-#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 9201 || CATLASS_ARCH == 9202))
+#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512))
 
 template <
     class BlockMmad_, class BlockEpilogue_, class BlockScheduler_, class ElementGroupList_, class ElementSharedInput_>
@@ -229,6 +228,7 @@ public:
         ubGmmResList[ubListId] = resource.ubBuf.template GetBufferByByte<ElementC>(0);
 
         uint32_t lastGroupIdx = 0;
+        bool hasDispatchedTile = false;
         for (uint32_t groupIdx = 0; groupIdx < params.problemCount; ++groupIdx) {
             uint32_t groupValue = groupList.GetValue(groupIdx);
             uint32_t currentM = groupValue;
@@ -308,15 +308,16 @@ public:
                     auto tensorBlockBias =
                         GetTile(tensorBias, tla::MakeCoord(realNStart), tla::MakeShape(actualBlockShape.n()));
                     blockMmad.template operator()<AIC_SYNC_AIV_MODE_2>(
-                        tensorBlockA, tensorBlockB, tensorBlockC, actualBlockShape, (groupIdx != 0 || loopIdx != 0),
+                        tensorBlockA, tensorBlockB, tensorBlockC, actualBlockShape, hasDispatchedTile,
                         AIV_SYNC_AIC_FLAG + ubListId, AIC_SYNC_AIV_FLAG + ubListId, tensorBlockMxScaleA,
                         tensorBlockMxScaleB, tensorBlockBias);
                 } else {
                     blockMmad.template operator()<AIC_SYNC_AIV_MODE_2>(
-                        tensorBlockA, tensorBlockB, tensorBlockC, actualBlockShape, (groupIdx != 0 || loopIdx != 0),
+                        tensorBlockA, tensorBlockB, tensorBlockC, actualBlockShape, hasDispatchedTile,
                         AIV_SYNC_AIC_FLAG + ubListId, AIC_SYNC_AIV_FLAG + ubListId, tensorBlockMxScaleA,
                         tensorBlockMxScaleB);
                 }
+                hasDispatchedTile = true;
             }
 
             totalM += inGroupProblemShape.m();
@@ -328,7 +329,9 @@ public:
             gmGroupOffsetMxScaleB += mxScaleAlignedK * inGroupProblemShape.n();
         }
 
-        AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE_2>(AIV_SYNC_AIC_FLAG + ubListId);
+        if (hasDispatchedTile) {
+            AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE_2>(AIV_SYNC_AIC_FLAG + ubListId);
+        }
         if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
             blockMmad.template SynchronizeBlock<decltype(tensorC)>();
         }
@@ -346,6 +349,7 @@ public:
 
         uint32_t coreIdx = AscendC::GetBlockIdx();
         uint32_t coreNum = AscendC::GetBlockNum();
+        uint32_t subBlockNum = static_cast<uint32_t>(AscendC::GetTaskRation());
         int64_t gmGroupOffset = 0;
 
         AscendC::GlobalTensor<ElementGroupList> groupList;
@@ -412,13 +416,13 @@ public:
                 if (blockScheduler.GetIsTail(loopIdx)) {
                     realNStart += tailOffset;
                 }
-                uint32_t coreZeroN = CeilDiv(actualBlockShape.n(), 2);
+                uint32_t coreZeroN = CeilDiv(actualBlockShape.n(), subBlockNum);
                 uint32_t coreOneN = actualBlockShape.n() - coreZeroN;
                 uint32_t curN = AscendC::GetSubBlockIdx() == 0 ? coreZeroN : coreOneN;
                 uint32_t curNOffset = AscendC::GetSubBlockIdx() == 0 ? 0 : coreZeroN;
 
                 realNStart += curNOffset;
-                int64_t gmOffsetC = coreIdx / 2 * L1_TILE_M * L1_TILE_N + curNOffset;
+                int64_t gmOffsetC = static_cast<int64_t>(coreIdx) / subBlockNum * L1_TILE_M * L1_TILE_N + curNOffset;
                 int64_t gmOffsetLogit = gmGroupOffset + blockCoord.m() * L1_TILE_M;
                 GemmCoord workBlockShape = GemmCoord{actualBlockShape.m(), curN, 0};
                 GemmCoord gmmBlockShape = GemmCoord{actualBlockShape.m(), actualBlockShape.n(), 0};
@@ -451,7 +455,7 @@ private:
         CATLASS_DEVICE
         MatrixCoord GetTask(uint32_t batch, uint32_t coreIdx, uint32_t aicoreNum)
         {
-            uint32_t coreNum = aicoreNum * 2;
+            uint32_t coreNum = aicoreNum * static_cast<uint32_t>(AscendC::GetTaskRation());
             uint32_t perCoreRow = batch / coreNum;
             uint32_t remainRow = batch % coreNum;
             uint32_t rowStart = coreIdx * perCoreRow;
@@ -467,7 +471,7 @@ private:
     };
 };
 
-#endif // (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 9201 || CATLASS_ARCH == 9202))
+#endif // (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512))
 
 } // namespace Catlass::Gemm::Kernel
 

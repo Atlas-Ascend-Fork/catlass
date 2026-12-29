@@ -1,13 +1,21 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 //===----------------------------------------------------------------------===//
 // Scalar-unit ops: the ``scalar_*`` family, which runs on the core's own
 // scalar unit rather than on the vector or cube units.
 //
-// Like the arch.* queries these are not tied to one execution mode -- they are
-// valid in a tla.cube region, in a tla.vec.func in either mode, and in the
-// plain kernel body.
+// Placement depends on the op. Scalar bit queries run outside tla.vec.func.
 //
-// Lowered by TlaLowerScalarAccessPass (load/store and storage bytes) and TlaLowerScalarOpsPass
-// (round cast, uint64 bit queries).
+// Lowered by the RMEM and descriptor-based scalar access passes and by
+// TlaLowerScalarOpsPass (round cast, integer bit queries).
 //
 // Included by Dialect/Tla/IR/Tla.td, the file mlir-tblgen is run on.
 //===----------------------------------------------------------------------===//
@@ -15,10 +23,11 @@
 def Tla_ScalarLoadOp : Tla_Op<"scalar_load", [MemoryEffects<[MemRead]>]> {
   let summary = "Scalar tensor element read";
   let description = [{
-    Read one scalar from a GM or UB ``!tla.tensor``. Indices are relative to the
+    Read one scalar from a GM, UB, or RMEM ``!tla.tensor``. Indices are relative to the
     tensor view; its coordinate is applied while the descriptor is materialized
     as a memref. GM and UB support logical rank 1 or 2. UB accesses must be
     nested inside ``tla.vector`` and may also be nested inside ``tla.vec.func``.
+    RMEM uses one index per layout leaf, in layout tree order.
   }];
   let arguments = (ins Tla_TensorType:$source, Variadic<Index>:$indices);
   let results = (outs AnyType:$result);
@@ -31,10 +40,11 @@ def Tla_ScalarLoadOp : Tla_Op<"scalar_load", [MemoryEffects<[MemRead]>]> {
 def Tla_ScalarStoreOp : Tla_Op<"scalar_store", [MemoryEffects<[MemWrite]>]> {
   let summary = "Scalar tensor element write";
   let description = [{
-    Write one scalar to a GM or UB ``!tla.tensor``. Indices are relative to the
+    Write one scalar to a GM, UB, or RMEM ``!tla.tensor``. Indices are relative to the
     tensor view; its coordinate is applied while the descriptor is materialized
     as a memref. GM and UB support logical rank 1 or 2. UB accesses must be
     nested inside ``tla.vector`` and may also be nested inside ``tla.vec.func``.
+    RMEM uses one index per layout leaf, in layout tree order.
   }];
   let arguments = (ins Tla_TensorType:$dest, Variadic<Index>:$indices, AnyType:$value);
   let hasVerifier = 1;
@@ -189,6 +199,20 @@ def Tla_ScalarSimdFastMod : Tla_Op<"scalar_simd_fast_mod", [Pure]> {
   let assemblyFormat = [{
     $dividend `,` $divisor `,` $magic `,` $shift attr-dict `:` type($dividend) `,` type($divisor) `,` type($magic) `,` type($shift) `->` type($remainder)
   }];
+}
+
+def Tla_ScalarBfindOp : Tla_Op<"scalar_bfind", [Pure]> {
+  let summary = "Find the most significant non-sign bit of a scalar integer";
+  let description = [{
+    For unsigned input, find the highest set bit. For signed input, find
+    the highest bit different from the sign bit. Bit zero is the least
+    significant bit. The result is all ones when no such bit exists.
+    The is_unsigned attribute preserves signedness on the signless carrier.
+  }];
+  let arguments = (ins AnyTypeOf<[I32, I64]>:$value, BoolAttr:$is_unsigned);
+  let results = (outs I32:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = "$value attr-dict `:` type($value) `->` type($result)";
 }
 
 def Tla_ScalarBitOp : Tla_Op<"scalar_bit_op", [Pure]> {

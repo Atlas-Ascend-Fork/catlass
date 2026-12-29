@@ -32,6 +32,7 @@ from ..types import (
     TlaIndexTreeType,
     TlaLayoutDescriptor,
     TlaTensorTypeDescriptor,
+    _COMPLEX_COMPONENT_TYPES,
     _coerce_host_tensor_addrspace,
     _coerce_host_tensor_dtype,
     _deduce_compact_stride_order,
@@ -510,7 +511,9 @@ class _Tensor(TensorABC):
             different extents. Strides become dynamic except the leading dimension
             (stride stays `1`). Broadcast strides of `0` are kept. Matching
             `origin_shape` leaves become dynamic so the compile type no longer
-            depends on concrete DLPack extents.
+            depends on concrete DLPack extents. For GM MxScale layouts with the
+            default `leading_dim=None`, only the pitch leaf becomes dynamic;
+            broadcast `0`, unit stride `1`, and the scale C0 of `2` stay static.
 
             Parameters:
             - *`leading_dim`* (`int | None`): Index of the unit-stride (leading)
@@ -521,11 +524,14 @@ class _Tensor(TensorABC):
             - In-place; returns `self` (chainable).
             - All `coord` leaves must be `0`; sliced views are rejected.
             - `leading_dim` must have stride `1`.
+            - For GM MxScale with `leading_dim=None`, the pitch leaf is the only
+              dynamic stride.
             - For NZFamily layouts, each two-leaf physical shape group maps to one
               logical `origin_shape` axis.
 
             Example:
             ```python
+            # a is a contiguous device tensor. my_kernel takes one GM tensor.
             ta = from_dlpack(a.contiguous(), layout_tag=tla.arch.RowMajor)
             ta = ta.mark_layout_dynamic()
             artifact = tla.compile(my_kernel, ta, options="--npu-arch 3510")
@@ -610,6 +616,7 @@ class _Tensor(TensorABC):
 
             Example:
             ```python
+            # a is a contiguous device tensor.
             ta = from_dlpack(a.contiguous(), layout_tag=tla.arch.RowMajor)
             ta = ta.mark_compact_shape_dynamic(mode=0)
             ```
@@ -932,6 +939,8 @@ def _dlpack_dtype_map() -> dict[tuple[int, int], type]:
         from ..base_dsl.typing import (
             BFloat16,
             Bool,
+            ComplexFloat16,
+            ComplexFloat32,
             Float16,
             Float32,
             Int8,
@@ -956,6 +965,8 @@ def _dlpack_dtype_map() -> dict[tuple[int, int], type]:
             (DLDataTypeCode.kDLFloat, 16): Float16,
             (DLDataTypeCode.kDLFloat, 32): Float32,
             (DLDataTypeCode.kDLBfloat, 16): BFloat16,
+            (DLDataTypeCode.kDLComplex, 32): ComplexFloat16,
+            (DLDataTypeCode.kDLComplex, 64): ComplexFloat32,
             (DLDataTypeCode.kDLBool, 8): Bool,
         }
     return _DLPACK_DTYPE_MAP
@@ -1065,6 +1076,14 @@ def _derive_bind_metadata(
         # Bool has an i1 IR type but occupies one byte. Logical FP4 elements
         # are packed two-per-byte in the exported integer buffer.
         override_dtype = str(getattr(element_type, "dtype", "")).strip().lower()
+        if dtype_code == DLDataTypeCode.kDLComplex and element_type is not dtype:
+            raise RuntimeTensorError("from_dlpack complex buffers require the matching complex element type")
+        if override_dtype in _COMPLEX_COMPONENT_TYPES and dtype_code not in (
+            DLDataTypeCode.kDLComplex,
+            DLDataTypeCode.kDLInt,
+            DLDataTypeCode.kDLUInt,
+        ):
+            raise RuntimeTensorError("from_dlpack complex overrides require a complex or packed integer buffer")
         element_bits = dtype_size_bits(override_dtype) or declared_bits
         packed_sub_byte = (
             dtype_bits == 8
@@ -1085,6 +1104,10 @@ def _derive_bind_metadata(
         m0, m1, n0, n1 = phys_shape
         padded_origin = (m0 * m1, n0 * n1)
     layout_token = _resolve_arch_layout_tag(layout_tag, for_op="from_dlpack")
+    if dtype_token in _COMPLEX_COMPONENT_TYPES and (
+        layout_token != "RowMajor" or len(phys_shape) != 1 or phys_strides != (1,)
+    ):
+        raise RuntimeTensorError("from_dlpack complex buffers require a contiguous rank-1 RowMajor view")
     is_nz_family = layout_token in _NZ_FAMILY_LAYOUT_TOKENS
     is_mx_scale = layout_token in _MX_SCALE_GM_LAYOUT_TOKENS
     is_packed_nz_view = is_nz_family and not is_mx_scale and padded_origin is not None
@@ -1137,6 +1160,10 @@ def _derive_bind_metadata(
         # Already a canonical int tuple tree: _canonical_origin_shape normalizes
         # and validates it before the memo is keyed on it.
         logical_origin = origin_shape
+    if dtype_token in _COMPLEX_COMPONENT_TYPES and (
+        len(logical_origin) != 1 or not isinstance(logical_origin[0], int) or logical_origin[0] > phys_shape[0]
+    ):
+        raise RuntimeTensorError("from_dlpack complex origin_shape must be rank-1 and fit the exported buffer")
     # Now that the logical origin fixes the projected rank, check the buffer.
     _require_flat_1d_binding(
         layout_token,
@@ -1344,13 +1371,29 @@ def from_dlpack(
           flat, unit-stride run. The buffer must then read consecutive elements
           (`torch.arange(64)[::2]` is refused); this holds whatever rank the
           physical slice is spelled in, and `origin_shape` does not skip it.
-        - The default layout is static. Call `mark_layout_dynamic()` before
-          compiling with a packed NZ tensor as a GM kernel argument. For linear
-          layouts, `mark_layout_dynamic()` and `mark_compact_shape_dynamic()`
-          make extents dynamic when needed.
+        - A linear layout can be bound as rank-1 `RowMajor` or
+          `VectorLayout`, or as rank-2 `RowMajor` or `ColumnMajor`.
+          `from_dlpack` cannot derive a rank-1 `ColumnMajor` layout, and
+          cannot bind a rank-3 linear layout.
+        - `from_dlpack` binds `ComplexFloat16` / `ComplexFloat32` only as a
+          contiguous rank-1 `RowMajor` view. Rank-2, `VectorLayout`,
+          `ColumnMajor`, and strided views are refused. `origin_shape` must
+          be rank-1 and no longer than the exported buffer. A complex
+          DLPack export can be bound directly. An integer buffer whose
+          storage width matches the complex type requires the matching
+          `element_type`.
+        - The default layout is static. Before compiling with a packed NZ
+          tensor as a GM kernel argument, mark the layout dynamic with
+          `mark_layout_dynamic()` or `mark_compact_shape_dynamic()`. Linear
+          layouts can use these two APIs to make extents dynamic. Layouts
+          accepted as GM kernel arguments are listed in the
+          [`tla.kernel`](runtime/kernel_entry.md#tlakernel) table
+          "GM tensor arguments".
 
         Example:
         ```python
+        # x and y are device tensors. zn_buf and nz_buf are prepacked buffers.
+        # M and N are the logical sizes.
         tx = from_dlpack(x.contiguous(), layout_tag=tla.arch.RowMajor)
         ty = from_dlpack(
             y.permute(1, 0).contiguous(),
@@ -1569,19 +1612,45 @@ def make_fake_tensor(
         - *`shape`* (`int | tuple`): Shape tree (nested tuples for zN
           physical layouts). Required.
         - *`stride`* (`int | tuple | None`): Stride tree with the same structure
-          as `shape`. Pass `None` to derive it from the layout.
+          as `shape`. Pass `None` only when the layout remap can derive a stride
+          tree whose structure matches `shape`; otherwise pass the stride
+          explicitly. The omit rules are in the table "`tla.make_fake_tensor` omit rules".
         - *`layout_tag`*: `tla.arch` tag. Optional; default `tla.arch.RowMajor`.
         - *`addrspace`*: Address space. Optional; default `AddressSpace.gm`.
-        - *`origin_shape`* (`int | tuple | None`): Logical origin. Optional;
-          defaults to `shape` for linear layouts and to the padded `(M, N)`
-          for nested NZFamily layouts.
-        - *`coord`* (`int | tuple | None`): Coordinate tree. Optional; derived
-          from the layout when omitted (typically zeros).
+        - *`origin_shape`* (`int | tuple | None`): Logical origin. Optional
+          for linear layouts (defaults to `shape`) and for nested NZFamily
+          layouts (defaults to the padded `(M, N)`). A flat `zN` / `nZ`
+          `shape` such as `(32, 64)` must pass `origin_shape`. The omit
+          rules are in the table "`tla.make_fake_tensor` omit rules".
+        - *`coord`* (`int | tuple | None`): Coordinate tree. Optional. Omit it
+          only when the layout remap can derive the coordinate tree; otherwise
+          pass it explicitly. The omit rules are in the table "`tla.make_fake_tensor` omit rules".
         - *`assumed_align`* (`int | None`): Assumed pointer alignment in bytes.
           Optional. When omitted, defaults from the element storage width.
           The value enters the pointer type descriptor and the specialization
           cache key; the caller must ensure any later bound buffer meets that
           alignment. It does not relocate storage.
+
+        `rank` is the number of top-level axes in `shape`. Rank-1 is 1-D, for
+        example `(32,)`. Rank-2 is 2-D, for example `(32, 64)`. Rank-3 is 3-D,
+        for example `(2, 32, 64)`. A nested `zN` / `nZ` `shape` such as
+        `((16, 2), (16, 4))` still has two top-level axes; each axis is a pair
+        of leaves. Nested `zN` / `nZ` samples can also omit `origin_shape`; the
+        padded `(M, N)` is inferred. A flat `zN` / `nZ` `shape` such as
+        `(32, 64)` cannot infer `origin_shape` and must pass it.
+
+        Table: `tla.make_fake_tensor` omit rules
+
+        | Layout | `shape` | `origin_shape` | Omit `stride` | Omit `coord` |
+        | --- | --- | --- | --- | --- |
+        | Rank-1 and rank-2 `RowMajor` | `(32,)`, `(32, 64)` | Defaults to `shape` | Yes | Yes |
+        | Rank-2 `ColumnMajor` | `(32, 64)` | Defaults to `shape` | Yes | Yes |
+        | Rank-1 `VectorLayout` | `(32,)` | Defaults to `shape` | Yes | Yes |
+        | Nested `zN` / `nZ` | `((16, 2), (16, 4))` | May omit; inferred as padded `(M, N)` | Yes | Yes |
+        | Flat `zN` / `nZ` | `(32, 64)` | Must pass `(32, 64)` | No | Yes after `origin_shape` and `stride` are passed |
+        | Rank-1 `ColumnMajor` | `(32,)` | Defaults to `shape` | No | No |
+        | Rank-3 `RowMajor` | `(2, 32, 64)` | Defaults to `shape` | No | No |
+        | Rank-2 `VectorLayout` | `(32, 64)` | Defaults to `shape` | No | No |
 
         Constraints:
         - `shape` / `stride` / `origin_shape` / `coord` are Python int trees,
@@ -1591,16 +1660,67 @@ def make_fake_tensor(
         - Explicit `shape` / `stride` are kept. Like Host `make_tensor`,
           nested NZFamily layouts are checked against layout traits and use a
           flat logical origin. A trait-valid partial view is allowed.
+        - A flat `zN` / `nZ` fake tensor can be constructed and its metadata
+          can be read. Passing that object to `tla.compile` as a GM argument
+          fails for both the static form and the form after the layout is
+          marked dynamic. A `zN` / `nZ` sample used with `tla.compile` must
+          use a nested physical `shape`, and the layout must be marked dynamic.
 
         Example:
         ```python
-        fa = make_fake_tensor(tla.Float16, (128, 64), (64, 1))
+        # rank-2 RowMajor: omit stride and coord
+        fa = make_fake_tensor(tla.Float16, (32, 64), None)
+
+        # nested zN: omit stride, coord, and origin_shape
         fzn = make_fake_tensor(
             tla.Float16,
             ((16, 2), (16, 4)),
-            ((16, 256), (1, 512)),
+            None,
+            layout_tag=tla.arch.zN,
+        )
+
+        # nested nZ: omit stride and coord
+        fnz = make_fake_tensor(
+            tla.Float16,
+            ((16, 2), (16, 4)),
+            None,
+            layout_tag=tla.arch.nZ,
+            origin_shape=(32, 64),
+        )
+
+        # flat zN: pass origin_shape and stride; coord may be omitted.
+        # This object can be constructed; passing it to tla.compile as a GM argument fails.
+        fzn_flat = make_fake_tensor(
+            tla.Float16,
+            (32, 64),
+            (64, 1),
             layout_tag=tla.arch.zN,
             origin_shape=(32, 64),
+        )
+
+        # GM compile sample: nested physical shape, then mark dynamic
+        fzn_compile = make_fake_tensor(
+            tla.Float16,
+            ((16, 2), (16, 4)),
+            None,
+            layout_tag=tla.arch.zN,
+        ).mark_layout_dynamic()
+
+        # rank-1 ColumnMajor: pass stride and coord
+        fcm = make_fake_tensor(
+            tla.Float16,
+            (32,),
+            (1,),
+            layout_tag=tla.arch.ColumnMajor,
+            coord=(0,),
+        )
+
+        # rank-3 RowMajor: pass stride and coord
+        f3 = make_fake_tensor(
+            tla.Float16,
+            (2, 32, 64),
+            (2048, 64, 1),
+            coord=(0, 0, 0),
         )
         ```
     """

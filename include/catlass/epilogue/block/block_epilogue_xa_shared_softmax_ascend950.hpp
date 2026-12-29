@@ -1,12 +1,11 @@
 /**
- * This program is free software, you can redistribute it and/or modify.
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING
- * BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE. See LICENSE in the root of
- * the software repository for the full text of the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
  */
 
 #ifndef CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_XA_SHARED_SOFTMAX_ASCEND950
@@ -18,6 +17,7 @@
 #include "catlass/epilogue/dispatch_policy.hpp"
 #include "catlass/gemm_coord.hpp"
 #include "catlass/matrix_coord.hpp"
+#include "catlass/status.hpp"
 #include "tla/tensor.hpp"
 #include "tla/layout.hpp"
 
@@ -40,6 +40,17 @@ public:
     static constexpr int32_t HALF_SCM_BLOCK_SIZE = HALF_S1_BASE_SIZE * S2_BASE_SIZE * sizeof(ElementP);
     static constexpr int32_t HALF_BRCB_SIZE = S1_BASE_SIZE * 32;
     static constexpr uint32_t ELE_NUM_PER_C0 = BYTE_PER_C0 / sizeof(ElementP);
+
+    // A reduction reads at most two vectors. An update uses one vector per AIV.
+    CATLASS_HOST_DEVICE
+    static constexpr Status CanImplement(uint32_t m, uint32_t n, bool isUpdate)
+    {
+        if (n == 0 || n > S2_BASE_SIZE || n > DOUBLE_FLOAT_REP_SIZE || m > HALF_S1_BASE_SIZE ||
+            (isUpdate && m > FLOAT_REP_SIZE)) {
+            return Status::kInvalid;
+        }
+        return Status::kSuccess;
+    }
 
     CATLASS_DEVICE
     BlockEpilogue(Arch::Resource<ArchTag>& resource, uint32_t& ubBufAddrStart, ElementS scaleValue_, uint32_t qHeads_)

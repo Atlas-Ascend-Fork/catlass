@@ -17,6 +17,15 @@ language-boundary text lives in this generator (`CONSTEXPR_CALLABLE_DOC`).
 
 Compile a decorated kernel and launch it on the NPU. Use `tla.compile` to obtain a callable `JitCompiledFunction`; call it directly to lazily create and then reuse its executor. Cache / arch / IR-dump knobs that are not function arguments are in [Environment Variables](../../kernel_development/core_concepts/env_vars.md).
 
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.compile`](#tlacompile) | Compile a `@tla.kernel` function and return a callable `JitCompiledFunction`. |
+| [`tla.TlaJitFunction.compile`](#tlatlajitfunctioncompile) | Compile this `@tla.kernel` function and return a `JitCompiledFunction`. |
+| [`tla.JitCompiledFunction.__call__`](#tlajitcompiledfunction__call__) | Launch a compiled kernel on the NPU, passing runtime kernel arguments and launch options such as `block_num` and `stream`. |
+| [`tla.TlaJitFunction.dump_mlir`](#tlatlajitfunctiondump_mlir) | Return the TLA IR (`tlair`) MLIR text for this kernel. |
+
 ## Compile
 
 Build a device binary. Primary entry: `tla.compile`. `TlaJitFunction.compile` is a lower-level helper on the decorated function.
@@ -75,10 +84,10 @@ Parameters:
 
 Constraints:
 
-- Concurrent calls from multiple processes are not supported.
-  Invoke this interface from a single process. Concurrent compilation
-  of the same kernel in a shared cache directory can corrupt
-  compilation artifacts and cause compilation failures.
+- Multiple processes can compile the same kernel concurrently in a
+  shared cache directory on a file system that supports `flock` and
+  atomic file replacement. Processes that miss the same cache entry
+  may each compile the kernel.
 - `func` must be a `@tla.kernel` `TlaJitFunction`, or an instance of a
   class that declares one.
 - A kernel read off an instance (`instance.kernel`) carries that instance
@@ -148,10 +157,10 @@ Parameters:
 
 Constraints:
 
-- Concurrent calls from multiple processes are not supported.
-  Invoke this interface from a single process. Concurrent compilation
-  of the same kernel in a shared cache directory can corrupt
-  compilation artifacts and cause compilation failures.
+- Multiple processes can compile the same kernel concurrently in a
+  shared cache directory on a file system that supports `flock` and
+  atomic file replacement. Processes that miss the same cache entry
+  may each compile the kernel.
 - `type_args` are compile-time type samples; they need not be bound NPU
   buffers (`make_fake_tensor` is valid).
 - Pass the public chip name with `options="--npu-arch 3510"`;
@@ -186,7 +195,7 @@ binary are loaded lazily on the first call and reused thereafter.
 Prototype:
 
 ```python
-tla.JitCompiledFunction.__call__(*launch_args: Any, *, block_num: int | None = None, args: Sequence[Any] | None = None, **launch_kwargs: Any) -> TlaExecutionResult
+tla.JitCompiledFunction.__call__(*launch_args: Any, *, block_num: int | None = None, args: Sequence[Any] | None = None, batch_schedule: bool = False, **launch_kwargs: Any) -> TlaExecutionResult
 ```
 
 Parameters:
@@ -201,6 +210,10 @@ Parameters:
   `*launch_args`.
 - *`stream`* (`Any`, via `**launch_kwargs`): Optional ACL stream handle.
   When omitted, uses the current stream for the executor's device.
+- *`batch_schedule`* (`bool`): Optional, default `False` for common
+  scheduling. With `True`, the A5 launch waits until all requested
+  cores are available. Use it for launches that depend on an all-core
+  barrier while competing with other streams.
 - *`ub`* (`int`, via `**launch_kwargs`): Bytes of UB to back the
   kernel's `tla.arch.get_dyn_ub` region with, i.e. the size of the
   dynamic shared memory the launch provides. Optional, default
@@ -216,6 +229,7 @@ Constraints:
 - Launch args must be bound NPU buffers for tensors (`from_dlpack`);
   `make_fake_tensor` samples are for compile only.
 - `block_num` must be an `int` (default `1`).
+- `batch_schedule` must be a `bool` (default `False`).
 
 Example:
 

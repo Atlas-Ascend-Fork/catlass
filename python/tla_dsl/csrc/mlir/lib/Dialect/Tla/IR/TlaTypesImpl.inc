@@ -1,7 +1,19 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 // Custom parsers/printers for Tla TypeDefs. Storage and uniquing live in
 // TlaDialect.cpp (GET_TYPEDEF_CLASSES + Types.cpp.inc).
 #ifndef TLA_DIALECT_TLA_IR_TLATYPESIMPL_INC
 #define TLA_DIALECT_TLA_IR_TLATYPESIMPL_INC
+
+#include <limits>
 
 #include "Dialect/Tla/IR/TlaTypes.h"
 
@@ -256,6 +268,18 @@ LogicalResult LayoutType::verify(function_ref<InFlightDiagnostic()> emitError, S
   return success();
 }
 
+FailureOr<int64_t> getRmemStorageSize(ArrayRef<int64_t> shape, ArrayRef<int64_t> strides,
+                                      int64_t elementBytes) {
+  int64_t size = 1;
+  const int64_t maxElements = std::numeric_limits<int64_t>::max() / elementBytes;
+  for (auto [extent, stride] : llvm::zip_equal(shape, strides)) {
+    if (extent <= 0 || stride < 0 || (stride != 0 && extent - 1 > (maxElements - size) / stride))
+      return failure();
+    size += (extent - 1) * stride;
+  }
+  return size;
+}
+
 LogicalResult TlaTensorType::verify(function_ref<InFlightDiagnostic()> emitError, LayoutType layout,
                                     CoordType coord, PtrType ptr) {
   if (!layout || !coord || !ptr)
@@ -275,13 +299,39 @@ LogicalResult TlaTensorType::verify(function_ref<InFlightDiagnostic()> emitError
     return emitError() << "tla.tensor layout shape and stride must have the same leaf count";
   if (coordLeaves.size() != originLeaves.size())
     return emitError() << "tla.tensor coord and origin must have the same leaf count";
+  if (isSmallC0Layout(layout.getLayoutTag()) && ptr.getAddrspace() != AddressSpace::l1)
+    return emitError() << "SmallC0 requires an L1 tensor";
+  if (ptr.getAddrspace() == AddressSpace::rmem) {
+    Type element = ptr.getPointee();
+    auto integer = mlir::dyn_cast<IntegerType>(element);
+    bool supportedInteger = element.isSignlessInteger(1);
+    if (integer && !integer.isSigned()) {
+      unsigned width = integer.getWidth();
+      supportedInteger |= width == 8 || width == 16 || width == 32 || width == 64;
+    }
+    if (!(supportedInteger || element.isF16() || element.isBF16() || element.isF32() || element.isF64()))
+      return emitError() << "rmem tensor requires a supported scalar element type";
+    if (!isLinearLayout(layout.getLayoutTag()) || layout.getShape() != layout.getOrigin())
+      return emitError() << "rmem tensor requires a linear layout with origin equal to shape";
+    if (!llvm::all_of(coordLeaves, [](int64_t coord) { return coord == 0; }))
+      return emitError() << "rmem tensor requires zero coordinates";
+    int64_t elementBytes = elementStorageBytes(element);
+    unsigned alignment = ptr.getAlignment();
+    if (alignment < elementBytes || (alignment & (alignment - 1)) != 0)
+      return emitError() << "rmem tensor requires power-of-two alignment at least as large as its element";
+    if (failed(getRmemStorageSize(shapeLeaves, strideLeaves, elementBytes)))
+      return emitError() << "rmem tensor requires positive static extents, nonnegative static strides, "
+                         << "and a storage span that fits in int64";
+  }
   return success();
 }
 
 LogicalResult VectorSSAx2Type::verify(function_ref<InFlightDiagnostic()> emitError, Type elementType)
 {
-    if (!elementType.isSignlessInteger(64) && !elementType.isUnsignedInteger(64))
-        return emitError() << "vector_x2 requires i64 or ui64 elements, got " << elementType;
+    if (!elementType.isSignlessInteger(64) && !elementType.isUnsignedInteger(64) &&
+        !getComplexComponentType(elementType))
+        return emitError() << "vector_x2 requires i64, ui64, complex<f16> or complex<f32> elements, got "
+                           << elementType;
     return success();
 }
 
@@ -328,8 +378,8 @@ LogicalResult VectorSSAType::verify(function_ref<InFlightDiagnostic()> emitError
   if (!elementType)
     return emitError() << "tla.vector element type must be non-null";
   if (!mlir::isa<IntegerType, FloatType, Float8E8M0Type, HiFloat8Type, Float4E2M1x2Type, Float4E1M2x2Type,
-                    Int4x2Type>(elementType))
-    return emitError() << "tla.vector element type must be an integer or float, got "
+                    Int4x2Type>(elementType) && !getComplexComponentType(elementType))
+    return emitError() << "unsupported tla.vector element type "
                        << elementType;
 
   constexpr int64_t kVectorRegisterBytes = 256;

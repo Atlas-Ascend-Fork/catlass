@@ -1,12 +1,11 @@
 /**
- * This program is free software, you can redistribute it and/or modify.
  * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING
- * BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE. See LICENSE in the root of
- * the software repository for the full text of the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
  */
 
 #ifndef CATLASS_GEMM_KERNEL_SPARSE_MATMUL_TLA_HPP
@@ -60,6 +59,12 @@ public:
     using LayoutA = typename BlockMmad::LayoutA;
     using LayoutB = typename BlockMmad::LayoutB;
     using LayoutC = typename BlockMmad::LayoutC;
+
+    static_assert(
+        (tla::detail::isRowMajor<LayoutA>::value || tla::detail::isColumnMajor<LayoutA>::value) &&
+            (tla::detail::isRowMajor<LayoutB>::value || tla::detail::isColumnMajor<LayoutB>::value) &&
+            (tla::detail::isRowMajor<LayoutC>::value || tla::detail::isColumnMajor<LayoutC>::value),
+        "KernelSparseMatmul per-tile layouts require flat ND (RowMajor/ColumnMajor) GM layouts");
 
     /**
      * @struct BlockMmadArguments
@@ -366,9 +371,23 @@ public:
             auto cGlobalT = cGlobal_[offsetC];
             auto indexGlobalT = indexGlobal_[offsetIndex];
 
-            auto aGlobalTensor = tla::MakeTensor(aGlobalT, aTlaTensor_.layout(), Arch::PositionGM{});
-            auto bGlobalTensor = tla::MakeTensor(bGlobalT, bTlaTensor_.layout(), Arch::PositionGM{});
-            auto cGlobalTensor = tla::MakeTensor(cGlobalT, cTlaTensor_.layout(), Arch::PositionGM{});
+            auto blockShapeM = static_cast<uint32_t>(tla::get<0>(blockShape));
+            auto blockShapeN = static_cast<uint32_t>(tla::get<1>(blockShape));
+            auto blockShapeK = static_cast<uint32_t>(tla::get<2>(blockShape));
+
+            // Supported GM layouts for A/B/C are flat ND (RowMajor/ColumnMajor), whose full-matrix
+            // strides depend only on global matrix dimensions (independent of tile shape).
+            // CheckShape enforces k % 64 == 0 (2:4 sparsity) and BlockSchedulerIterateK keeps
+            // blockShapeK == k, so blockShapeK is always divisible by DENSE_MATRIX_B_OFFSET (2).
+            auto aBlockLayout = tla::MakeLayout(tla::MakeShape(blockShapeM, blockShapeK), aTlaTensor_.stride());
+            auto bBlockLayout =
+                tla::MakeLayout(tla::MakeShape(blockShapeK / DENSE_MATRIX_B_OFFSET, blockShapeN), bTlaTensor_.stride());
+            auto cBlockLayout = tla::MakeLayout(tla::MakeShape(blockShapeM, blockShapeN), cTlaTensor_.stride());
+
+            auto aGlobalTensor = tla::MakeTensor(aGlobalT, aBlockLayout, Arch::PositionGM{});
+            auto bGlobalTensor = tla::MakeTensor(bGlobalT, bBlockLayout, Arch::PositionGM{});
+            auto cGlobalTensor = tla::MakeTensor(cGlobalT, cBlockLayout, Arch::PositionGM{});
+            // Keep full-matrix n in indexLayout: CopyGmToL1BIdx derives GM row stride as (n - nPart) / 4.
             auto indexGlobalTensor = tla::MakeTensor(indexGlobalT, indexTlaTensor_.layout(), Arch::PositionGM{});
             blockMmadOp(cGlobalTensor, aGlobalTensor, bGlobalTensor, indexGlobalTensor, blockShape);
         }

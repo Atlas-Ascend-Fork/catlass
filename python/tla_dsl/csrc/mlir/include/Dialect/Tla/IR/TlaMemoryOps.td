@@ -1,3 +1,13 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 //===----------------------------------------------------------------------===//
 // Memory-to-memory data movement: copy, copy_mx, img2col and fill, plus the parameter
 // bundle tla.copy takes on the L0C->dst path.
@@ -24,6 +34,12 @@ def Tla_CopyL0C2DstParamsOp : Tla_Op<"CopyL0C2DstParams", [Pure, AttrSizedOperan
   let results = (outs Tla_CopyL0C2DstParamsType:$params);
 }
 
+def Tla_CopyL12UBParamsOp : Tla_Op<"CopyL12UBParams", [Pure]> {
+  let summary = "Select the destination vector core for an L1-to-UB copy.";
+  let arguments = (ins Tla_L12UBModeAttr:$l12ub_mode);
+  let results = (outs Tla_CopyL12UBParamsType:$params);
+}
+
 // Same pattern as CopyL0C2DstParams: a typed params SSA produced by a dedicated
 // op, then attached as tla.copy's single optional $params. left/right/value_bits
 // are required i64 so residual pad can be runtime SSA without putting Optional
@@ -48,7 +64,7 @@ def Tla_CopyOp : Tla_Op<"copy", []> {
   let summary = "Copy";
   let description = [{
     Copy between tensors/views in different address spaces. Cube data-path
-    copies (GM->L1, L1->L0A, L1->L0B, L0C->GM, L0C->UB, L0C->L1, L1->UB) must be nested
+    copies (GM->L1, L1->L0A, L1->L0B, L0C->GM, L0C->UB, L0C->L1, L1->UB, L1->BiasTable) must be nested
     inside a ``tla.cube`` region; vector staging copies (GM->UB, UB->GM, UB->L1)
     must be nested inside a ``tla.vector`` region.
 
@@ -61,13 +77,14 @@ def Tla_CopyOp : Tla_Op<"copy", []> {
     on the GM-side BC stub.
 
     Optional ``params`` is either ``!tla.copy_l0c2dst_params`` (L0C→dst fixpipe
-    knobs) or ``!tla.copy_pad_params`` (GM→UB DataCopyPad). The two are mutually
-    exclusive by route. Pad lowering appends
+    knobs), ``!tla.copy_l12ub_params`` (L1→UB core selection), or
+    ``!tla.copy_pad_params`` (DataCopyPad). Pad lowering appends
     ``pad_enable,left,right,value_bits`` after ``gmCachePolicy`` on normal GM→UB stubs.
 
     ``compact`` selects packed UB rows on the Ascend 950 RowMajor GM↔UB routes.
-    ``block_params`` carries block count, length, source gap, destination gap
-    and AIV ID for L1 to UB or BiasTable copies. Length and gaps use 32-byte units.
+    L1-to-UB block geometry comes from the tensor layouts. Paired VectorLayout
+    views copy a contiguous run, and paired RowMajor views copy one block per
+    row. L1-to-BiasTable also supports both of these layout pairs.
 
     A microscaling (MX) L1->L0A/L0B load is ``tla.copy_mx``, which carries the
     operand's e8m0 scale block. The frontend spells that as ``tla.copy`` with a
@@ -76,12 +93,11 @@ def Tla_CopyOp : Tla_Op<"copy", []> {
   }];
   let arguments = (ins
     Tla_TensorType:$dst, Tla_TensorType:$src,
-    Optional<AnyTypeOf<[Tla_CopyL0C2DstParamsType, Tla_CopyPadParamsType]>>:$params,
+    Optional<AnyTypeOf<[Tla_CopyL0C2DstParamsType, Tla_CopyL12UBParamsType, Tla_CopyPadParamsType]>>:$params,
     OptionalAttr<Tla_AtomicModeAttr>:$atomic_mode,
     OptionalAttr<Tla_CachePolicyAttr>:$src_cache_policy,
     OptionalAttr<Tla_CachePolicyAttr>:$dst_cache_policy,
-    UnitAttr:$compact,
-    OptionalAttr<DenseI32ArrayAttr>:$block_params);
+    UnitAttr:$compact);
   let assemblyFormat = [{
     $dst `,` $src (`,` $params^)? attr-dict `:`
     qualified(type($dst)) `,` qualified(type($src)) (`,` qualified(type($params))^)?
@@ -181,6 +197,93 @@ def Tla_Img2colOp : Tla_Op<"img2col", []> {
     `dilation` `(` $dilation_h `,` $dilation_w `)`
     `pad` `(` $pad_left `,` $pad_right `,` $pad_top `,` $pad_bottom `)`
     attr-dict `:` qualified(type($dst)) `,` qualified(type($src))
+  }];
+  let hasVerifier = 1;
+}
+
+def Tla_LoadImg2LocalOp : Tla_Op<"loadimg2local", []> {
+  let summary = "AIPP image load GM->L1";
+  let description = [{
+    Load a crop of a GM image into a contiguous L1 tensor, applying the
+    AIPP configuration. Must be nested inside a ``tla.cube`` region.
+
+    ``src`` is a GM ``u8`` image: the Y plane for ``YUV420SP_U8``, the packed
+    pixels for every other format. ``src_uv`` is the interleaved UV plane. It is
+    present exactly for ``YUV420SP_U8`` when the format is a constant, and
+    always with a runtime format, since the callee cannot tell whether it reads
+    the plane. Both are flat ``RowMajor`` or ``VectorLayout`` runs; the image
+    geometry comes from ``window``, not from the tensor shapes, which only
+    bound the storage.
+
+    ``window`` holds the fields of Ascend C's ``LoadImageToLocalParams`` in
+    pixels: source width, crop start x, crop start y, crop width, crop height,
+    then the top, bottom, left and right padding.
+
+    ``format`` and the configuration hold the arguments of Ascend C's
+    ``SetAippFunctions``. ``format`` is an ``AippInputFormat`` enumerator.
+    ``padding`` is the spatial padding mode followed by the constant fill value
+    of channels 0..3, as bit patterns of the destination type. ``swap`` is
+    ``[rb, uv, ax]`` as 0/1. ``channel_padding`` is the channel padding mode
+    followed by the fill value as a bit pattern of the destination type.
+    ``dtc`` is the type conversion: the ``u8`` mean of channels 0..2, then the
+    ``f16`` minimum and the ``f16`` scale of channels 0..2, the latter two as
+    ``f16`` bit patterns. ``csc`` is the color space conversion: 1 when enabled,
+    the nine ``int16`` matrix entries in row-major order, the three input biases
+    and the three output biases. ``single_line`` reads one source row for every
+    output row.
+
+    Every operand after the planes is a constant or a runtime value. A constant
+    out of range, or constants that break a rule, is rejected; a runtime value
+    must satisfy the same rules, and the crop must lie inside the source image.
+
+    The output is ``(rows, columns, channels)`` with ``rows = crop height + top
+    + bottom padding`` (1 in single-line mode, or without top/bottom padding in
+    constant padding mode) and ``columns = crop width + left + right padding``;
+    ``channels`` is 32 bytes per destination element, or 4, by the channel
+    padding mode. The scratch and the destination are checked against it where
+    the values it follows from are static. On 3510 the preprocessing runs as
+    scalar loops through a 256 KiB per-block GM scratch, so the output must fit
+    in that scratch.
+  }];
+  let arguments = (ins Tla_TensorType:$dst, Tla_TensorType:$src,
+                       Optional<Tla_TensorType>:$src_uv,
+                       Index:$src_w,
+                       Index:$crop_x, Index:$crop_y, Index:$crop_w, Index:$crop_h,
+                       Index:$pad_top, Index:$pad_bottom, Index:$pad_left, Index:$pad_right,
+                       Index:$format,
+                       Index:$padding_mode,
+                       Index:$padding_value_0, Index:$padding_value_1,
+                       Index:$padding_value_2, Index:$padding_value_3,
+                       Index:$swap_rb, Index:$swap_uv, Index:$swap_ax,
+                       Index:$channel_padding_mode, Index:$channel_padding_value,
+                       Index:$mean_0, Index:$mean_1, Index:$mean_2,
+                       Index:$min_0, Index:$min_1, Index:$min_2,
+                       Index:$var_0, Index:$var_1, Index:$var_2,
+                       Index:$csc_enable,
+                       Index:$csc_r0c0, Index:$csc_r0c1, Index:$csc_r0c2,
+                       Index:$csc_r1c0, Index:$csc_r1c1, Index:$csc_r1c2,
+                       Index:$csc_r2c0, Index:$csc_r2c1, Index:$csc_r2c2,
+                       Index:$csc_bias_in_0, Index:$csc_bias_in_1, Index:$csc_bias_in_2,
+                       Index:$csc_bias_out_0, Index:$csc_bias_out_1, Index:$csc_bias_out_2,
+                       Index:$single_line);
+  let assemblyFormat = [{
+    $dst `,` $src (`,` $src_uv^)?
+    `window` `(` $src_w `,` $crop_x `,` $crop_y `,` $crop_w `,` $crop_h `,`
+                  $pad_top `,` $pad_bottom `,` $pad_left `,` $pad_right `)`
+    `format` `(` $format `)`
+    `padding` `(` $padding_mode `,` $padding_value_0 `,` $padding_value_1 `,`
+                  $padding_value_2 `,` $padding_value_3 `)`
+    `swap` `(` $swap_rb `,` $swap_uv `,` $swap_ax `)`
+    `channel_padding` `(` $channel_padding_mode `,` $channel_padding_value `)`
+    `dtc` `(` $mean_0 `,` $mean_1 `,` $mean_2 `,` $min_0 `,` $min_1 `,` $min_2 `,`
+             $var_0 `,` $var_1 `,` $var_2 `)`
+    `csc` `(` $csc_enable `,` $csc_r0c0 `,` $csc_r0c1 `,` $csc_r0c2 `,`
+             $csc_r1c0 `,` $csc_r1c1 `,` $csc_r1c2 `,` $csc_r2c0 `,` $csc_r2c1 `,`
+             $csc_r2c2 `,` $csc_bias_in_0 `,` $csc_bias_in_1 `,` $csc_bias_in_2 `,`
+             $csc_bias_out_0 `,` $csc_bias_out_1 `,` $csc_bias_out_2 `)`
+    `single_line` `(` $single_line `)`
+    attr-dict `:`
+    qualified(type($dst)) `,` qualified(type($src)) (`,` qualified(type($src_uv))^)?
   }];
   let hasVerifier = 1;
 }

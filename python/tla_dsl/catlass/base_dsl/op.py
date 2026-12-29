@@ -31,6 +31,7 @@ from catlass._mlir import ir as mlir_ir  # type: ignore[assignment]
 from .. import _tla_type_bridge
 
 if TYPE_CHECKING:
+    from ..core_api import _TraceMarker
     from ..tla.ffi import ExternFunction
 
 _IdentityBinding = tuple[Any, Any]
@@ -57,6 +58,8 @@ class _FrontendEmitState:
     tensor_type_by_value: dict[Any, Any] = field(default_factory=dict)
     #: ``mlir.Value`` -> resolved tensor metadata fields (shape/stride/coord/origin_shape/...).
     tensor_metadata_by_value: dict[Any, dict[str, Any]] = field(default_factory=dict)
+    #: Pointer result -> input that preserves the same base alignment and relative byte offset.
+    pointer_alignment_sources: dict[mlir_ir.Value, mlir_ir.Value] = field(default_factory=dict)
     #: ``mlir.Value`` of every L0 tile written by ``tla.copy(..., scale=...)``.
     #: MX-ness is not visible in a tile's type -- an MX fp8 L0 tile looks exactly
     #: like a plain one -- so it is only knowable from how the tile was written.
@@ -66,6 +69,8 @@ class _FrontendEmitState:
     mutex_guard_depth: int = 0
     prof_started: bool = False
     prof_ended: bool = False
+    #: Kernel-level markers' issuing cores are known only after the whole body is emitted.
+    trace_markers: list[_TraceMarker] = field(default_factory=list)
     #: Stack of enclosing region wrappers, each one of "cube" / "vector" /
     #: "vec.func" (the wrapper's own name).
     active_regions: list[str] = field(default_factory=list)
@@ -88,6 +93,8 @@ class _FrontendEmitState:
     #: request looks fine; the bounds themselves live in
     #: :mod:`catlass.base_dsl.arch`.
     allocated_bytes_by_scope: dict[str, int] = field(default_factory=dict)
+    #: Active compile-target architecture token for ``tla.arch.get_arch_version``.
+    npu_arch: str | None = None
 
 
 _FRONTEND_EMIT_STATE: contextvars.ContextVar[_FrontendEmitState | None] = contextvars.ContextVar(
@@ -103,6 +110,7 @@ def _frontend_emission(
     tensor_host_by_value: dict[Any, Any] | None = None,
     module: Any | None = None,
     core_ratio: tuple[int, int] | None = None,
+    npu_arch: str | None = None,
 ) -> Iterator[_FrontendEmitState]:
     """Activate frontend direct-op emission context."""
     state = _FrontendEmitState(
@@ -111,6 +119,7 @@ def _frontend_emission(
         tensor_host_by_value=dict(tensor_host_by_value or {}),
         module=module,
         core_ratio=core_ratio,
+        npu_arch=npu_arch,
     )
     token = _FRONTEND_EMIT_STATE.set(state)
     try:

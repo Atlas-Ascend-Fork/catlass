@@ -258,10 +258,10 @@ struct EpilogueAscend950Fixpipe {
 // For Ascend950, full dequant
 template <QuantMode X1_QUANT_MODE_, QuantMode X2_QUANT_MODE_>
 struct BlockEpilogueDequant {
-#if defined(CATLASS_ARCH) && CATLASS_ARCH == 9201
-    using ArchTag = Arch::Ascend960DT;
-#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 9202
-    using ArchTag = Arch::Ascend960PR;
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3511
+    using ArchTag = Arch::Ascend950NX_RZ;
+#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 3512
+    using ArchTag = Arch::Ascend950NX_ZR;
 #else
     using ArchTag = Arch::Ascend950;
 #endif
@@ -272,10 +272,10 @@ struct BlockEpilogueDequant {
 // For Ascend950, dual-level quantization + MX format
 template <uint32_t UB_STAGES_>
 struct EpilogueAscend950DualLevelQuantMx {
-#if defined(CATLASS_ARCH) && CATLASS_ARCH == 9201
-    using ArchTag = Arch::Ascend960DT;
-#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 9202
-    using ArchTag = Arch::Ascend960PR;
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3511
+    using ArchTag = Arch::Ascend950NX_RZ;
+#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 3512
+    using ArchTag = Arch::Ascend950NX_ZR;
 #else
     using ArchTag = Arch::Ascend950;
 #endif
@@ -286,10 +286,10 @@ struct EpilogueAscend950DualLevelQuantMx {
 // For Ascend950, per block quant tla
 template <uint32_t UB_STAGES_>
 struct EpilogueAscend950PerBlockQuantTla {
-#if defined(CATLASS_ARCH) && CATLASS_ARCH == 9201
-    using ArchTag = Arch::Ascend960DT;
-#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 9202
-    using ArchTag = Arch::Ascend960PR;
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3511
+    using ArchTag = Arch::Ascend950NX_RZ;
+#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 3512
+    using ArchTag = Arch::Ascend950NX_ZR;
 #else
     using ArchTag = Arch::Ascend950;
 #endif
@@ -307,10 +307,10 @@ struct EpilogueVisitor {
 
 // For Ascend950, SwiGLU activation + MX quant output
 struct BlockEpilogueSwigluMxQuant {
-#if defined(CATLASS_ARCH) && CATLASS_ARCH == 9201
-    using ArchTag = Arch::Ascend960DT;
-#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 9202
-    using ArchTag = Arch::Ascend960PR;
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3511
+    using ArchTag = Arch::Ascend950NX_RZ;
+#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 3512
+    using ArchTag = Arch::Ascend950NX_ZR;
 #else
     using ArchTag = Arch::Ascend950;
 #endif
@@ -358,12 +358,14 @@ struct EpilogueAscend950PerTokenPerChannelQuant {
     static constexpr uint32_t UB_STAGES = UB_STAGES_;
 };
 
-struct EpilogueElemWiseNoSourceFromUB {
-    using ArchTag = Arch::Ascend950;
+template <class ArchTag_>
+struct EpilogueElemWiseNoSourceFromUBArch {
+    using ArchTag = ArchTag_;
     // Number of operands. Including Src, Dst 2 operands
     static constexpr uint32_t OPERANDS_NUM = 2;
-    static constexpr uint32_t UB_STAGES = 2;
+    static constexpr uint32_t UB_STAGES = std::is_same_v<ArchTag, Arch::Ascend950> ? 2 : 1;
 };
+using EpilogueElemWiseNoSourceFromUB = EpilogueElemWiseNoSourceFromUBArch<Arch::Ascend950>;
 
 template <LseMode LSE_MODE_>
 struct EpilogueAtlasA2XFAIOnlineSoftmax {
@@ -409,9 +411,19 @@ struct EpilogueAscend950Conv2dElemWise {
 };
 
 struct EpilogueSilu {
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3511
+    using ArchTag = Arch::Ascend950NX_RZ;
+#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 3512
+    using ArchTag = Arch::Ascend950NX_ZR;
+#else
     using ArchTag = Arch::Ascend950;
+#endif
     static constexpr uint32_t UB_STAGES = 2;
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512)
+    static constexpr uint32_t AIV_CORE_NUM = 1;
+#else
     static constexpr uint32_t AIV_CORE_NUM = 2;
+#endif
 };
 
 // For AtlasA2, FAG Pre

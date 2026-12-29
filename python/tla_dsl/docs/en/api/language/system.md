@@ -14,6 +14,72 @@ Do not edit manually. Update docstrings/Examples in catlass/core_api.py
 
 Layout tags, vector length selection, and block helpers on `tla.arch`, pipe identifiers on `tla.pipes`, and on-chip address spaces on `tla.AddressSpace`.
 
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.arch.block_idx`](#tlaarchblock_idx) | Return the block index of the current AI core in the launch (`Int32`). |
+| [`tla.arch.sub_block_idx`](#tlaarchsub_block_idx) | Return the sub-block index within the current block (`Int32`). |
+| [`tla.arch.warp_reduce_sync`](#tlaarchwarp_reduce_sync) | Reduce a scalar over active warp lanes, including partial warps. |
+| [`tla.arch.dcache_prefetch`](#tlaarchdcache_prefetch) | Request the data-cache line containing the effective GM address plus `byte_offset` bytes on the issuing Ascend 950 scalar core. |
+| [`tla.arch.dcci_cacheline`](#tlaarchdcci_cacheline) | Clean and invalidate the one dcache line that holds `address`. |
+| [`tla.arch.dcci_cachelines`](#tlaarchdcci_cachelines) | Clean and invalidate every valid dcache line of one domain on this core. |
+| [`tla.arch.dci`](#tlaarchdci) | Invalidate this core's whole dcache **without** writing it back. |
+| [`tla.arch.load_bypass_dcache`](#tlaarchload_bypass_dcache) | Read one GM integer scalar while bypassing DCache. |
+| [`tla.arch.store_bypass_dcache`](#tlaarchstore_bypass_dcache) | Write one GM integer scalar while bypassing DCache. |
+| [`tla.arch.atomic_add`](#tlaarchatomic_add) | Atomically add `value` to the element `ptr` addresses (`tla.arch.atomic_add(ptr, value)`), returning the old element. |
+| [`tla.arch.atomic_cas`](#tlaarchatomic_cas) | Atomically compare the element `ptr` addresses with `compare` and, when equal, replace it with `value` (`tla.arch.atomic_cas(ptr, compare, value)`), returning the element's old value. |
+| [`tla.arch.atomic_sub`](#tlaarchatomic_sub) | Atomically subtract `value` from the element `ptr` addresses (`tla.arch.atomic_sub(ptr, value)`), returning the old element: the element becomes `old - value`, and its previous contents are returned. |
+| [`tla.arch.atomic_max`](#tlaarchatomic_max) | Atomically replace the element `ptr` addresses with `max(old, value)` (`tla.arch.atomic_max(ptr, value)`), returning the old element. |
+| [`tla.arch.atomic_or`](#tlaarchatomic_or) | Atomically bitwise-OR the element `ptr` addresses with `value` (`tla.arch.atomic_or(ptr, value)`), returning the old element: the element becomes `old \| value`, and its previous contents are returned. |
+| [`tla.arch.atomic_exch`](#tlaarchatomic_exch) | Atomically replace the element `ptr` addresses with `value` (`tla.arch.atomic_exch(ptr, value)`), returning the old element. |
+| [`tla.arch.atomic_min`](#tlaarchatomic_min) | Atomically store the minimum of the element `ptr` addresses and `value` (`tla.arch.atomic_min(ptr, value)`), returning the old element. |
+| [`tla.arch.get_saturation_mode`](#tlaarchget_saturation_mode) | Read the selected global saturation flag on the issuing Ascend 950 core. |
+| [`tla.arch.set_saturation_mode`](#tlaarchset_saturation_mode) | Set the selected global saturation flag on the issuing Ascend 950 core. |
+| [`tla.arch.get_saturation_strategy`](#tlaarchget_saturation_strategy) | Read the issuing Ascend 950 core's live saturation strategy. |
+| [`tla.arch.set_saturation_strategy`](#tlaarchset_saturation_strategy) | Select `USE_API` or `USE_GLOBAL` on the issuing Ascend 950 core. |
+| [`tla.arch.get_ctrl`](#tlaarchget_ctrl) | Read the local Ascend 950 CTRL register as UInt64. |
+| [`tla.arch.set_ctrl`](#tlaarchset_ctrl) | Update one documented field or apply a multi-field `tla.params.CTRLValue` patch in a single read-modify-write. |
+| [`tla.arch.warpsize`](#tlaarchwarpsize) | Return the SIMT warp size as the `Int32` constant 32. |
+| [`tla.arch.lane_idx`](#tlaarchlane_idx) | Return the calling thread's lane index within its warp as `Int32`. |
+| [`tla.arch.activemask`](#tlaarchactivemask) | Return the currently active lanes in this SIMT warp as `UInt32`. |
+| [`tla.arch.vote_ballot_sync`](#tlaarchvote_ballot_sync) | Return a `UInt32` mask with bit `j` set when executing lane `j` has a nonzero predicate. |
+| [`tla.arch.vote_all_sync`](#tlaarchvote_all_sync) | Return `Bool` indicating whether all currently executing lanes have a nonzero predicate. |
+| [`tla.arch.vote_any_sync`](#tlaarchvote_any_sync) | Return `Bool` indicating whether any currently executing lanes have a nonzero predicate. |
+| [`tla.arch.lanemask_eq`](#tlaarchlanemask_eq) | Return a `UInt32` mask with bit `j` set when `j == lane_idx()`. |
+| [`tla.arch.lanemask_lt`](#tlaarchlanemask_lt) | Return a `UInt32` mask with bit `j` set when `j < lane_idx()`. |
+| [`tla.arch.lanemask_le`](#tlaarchlanemask_le) | Return a `UInt32` mask with bit `j` set when `j <= lane_idx()`. |
+| [`tla.arch.lanemask_gt`](#tlaarchlanemask_gt) | Return a `UInt32` mask with bit `j` set when `j > lane_idx()`. |
+| [`tla.arch.lanemask_ge`](#tlaarchlanemask_ge) | Return a `UInt32` mask with bit `j` set when `j >= lane_idx()`. |
+| [`tla.arch.thread_idx`](#tlaarchthread_idx) | Return the calling thread's index `(x, y, z)` inside its thread block. |
+| [`tla.arch.sync_threads`](#tlaarchsync_threads) | Barrier across the threads of the enclosing SIMT `tla.vec.func`. |
+| [`tla.arch.get_ar`](#tlaarchget_ar) | Read this AIV's AR special register (`Int64`). |
+| [`tla.arch.clear_ar`](#tlaarchclear_ar) | Clear this AIV's AR special register to zero. |
+| [`tla.arch.sub_block_num`](#tlaarchsub_block_num) | Return the configured count of this core type per logical AI Core. |
+| [`tla.arch.block_num`](#tlaarchblock_num) | Return the number of blocks (AI cores) in the launch (`Int32`). |
+| [`tla.arch.get_arch_version`](#tlaarchget_arch_version) | Return the compile-target NPU architecture numeric version (`int`, e.g. `3510` on Ascend 950). |
+| [`tla.arch.dynamic_ub_size`](#tlaarchdynamic_ub_size) | Return the dynamic Unified Buffer (UB) size in bytes requested at kernel launch via `ub=`. |
+| [`tla.arch.thread_block_dim`](#tlaarchthread_block_dim) | Return the enclosing thread block's `(x, y, z)` extents. |
+| [`tla.arch.get_vec_len_in_bytes`](#tlaarchget_vec_len_in_bytes) | Return the vector register length in bytes as a Python `int`. |
+| [`tla.arch.get_datablock_size_in_bytes`](#tlaarchget_datablock_size_in_bytes) | Return the size of one DataBlock in bytes as a Python `int`. |
+| [`tla.arch.get_capacity_in_bytes`](#tlaarchget_capacity_in_bytes) | Return the physical byte capacity of an on-chip memory space for the compile target. |
+| [`tla.arch.get_dyn_ub`](#tlaarchget_dyn_ub) | Return a pointer to the dynamic UB region (size set at launch via `ub=`). |
+| [`tla.arch.bcnt0`](#tlaarchbcnt0) | Count the `0` bits in the binary representation of a `UInt64` value. |
+| [`tla.arch.bcnt1`](#tlaarchbcnt1) | Count the `1` bits in the binary representation of a `UInt64` value. |
+| [`tla.arch.clz`](#tlaarchclz) | Count the leading `0` bits of a `UInt64` value, from the most significant bit down to the first `1`. |
+| [`tla.arch.bfind`](#tlaarchbfind) | Find the highest set bit of an unsigned scalar or the highest bit that differs from the sign bit of a signed scalar. |
+| [`tla.arch.sff0`](#tlaarchsff0) | Find the position of the first `0` bit of a `UInt64` value, starting from the least significant bit. |
+| [`tla.arch.sff1`](#tlaarchsff1) | Find the position of the first `1` bit of a `UInt64` value, starting from the least significant bit. |
+| [`tla.arch.popc`](#tlaarchpopc) | Count the `1` bits in the binary representation of a per-thread `UInt32` or `UInt64` scalar. |
+| [`tla.arch.icache_prefetch`](#tlaarchicache_prefetch) | Request instruction prefetch from the current call-site PC on Ascend 950. |
+| [`tla.arch.get_icache_prefetch_status`](#tlaarchget_icache_prefetch_status) | Observe the issuing core's instruction-prefetch status on Ascend 950. |
+| [`tla.arch.shuffle_sync`](#tlaarchshuffle_sync) | Return the `value` held by lane `src_lane` of the calling thread's warp. |
+| [`tla.arch.shuffle_sync_up`](#tlaarchshuffle_sync_up) | Return the `value` held by the lane `delta` positions below this one. |
+| [`tla.arch.shuffle_sync_down`](#tlaarchshuffle_sync_down) | Return the `value` held by the lane `delta` positions above this one. |
+| [`tla.arch.shuffle_sync_bfly`](#tlaarchshuffle_sync_bfly) | Return the `value` held by the lane whose id is this one's XOR `lane_mask`. |
+| [`tla.arch.get_system_cycle`](#tlaarchget_system_cycle) | Read the issuing core's 64-bit system counter as an Int64 bit pattern. |
+| [`tla.arch.get_program_counter`](#tlaarchget_program_counter) | Read the issuing core's scalar program counter (`Int64`, low 48 bits valid, upper 16 bits zeroed). |
+
 ## Layout Tags
 
 Layout tags under `tla.arch` (`_LayoutTag`), used by `make_layout` / `make_tensor` / `make_tensor_like` / `copy`. Pass as `layoutTag=` / `layout_tag=`.
@@ -27,6 +93,8 @@ Layout tags under `tla.arch` (`_LayoutTag`), used by `make_layout` / `make_tenso
 | `tla.arch.VectorLayout` | Rank-1 contiguous run |
 | `tla.arch.zN` | Fractal zN (Cube A/B staging) |
 | `tla.arch.nZ` | Fractal nZ |
+| `tla.arch.zNSmallC0` | Compact L1 rows for a row-major GM source |
+| `tla.arch.nZSmallC0` | Compact L1 columns for a column-major GM source |
 | `tla.arch.L0Clayout` | L0C accumulator layout |
 | `tla.arch.zNUnAlign` | zN without M-axis fractal blocking |
 | `tla.arch.zZMxScale` | On-chip MX scale for L0A |
@@ -49,9 +117,9 @@ tag = tla.arch.RowMajor
 
 ## Vector Length
 
-Pass `tla.arch.VLx2` as `length=` to select two vector lengths (`RegTraitNumTwo`) for `Int64` or `UInt64` in SIMD. `tla.params.NormalLoadParams` uses it to load a `VectorSSA[dtype, 2]`. `tla.create_mask` and `tla.update_mask` use it to produce a 64-lane `MaskSSA`.
+Pass `tla.arch.VLx2` as `length=` to select two vector lengths (`RegTraitNumTwo`) for `Int64`, `UInt64`, `ComplexFloat16`, or `ComplexFloat32` in SIMD. `tla.params.NormalLoadParams` uses it to load a `VectorSSA[dtype, 2]`. `tla.create_mask` and `tla.update_mask` produce a 128-lane `MaskSSA` for `ComplexFloat16` and a 64-lane `MaskSSA` for `Int64`, `UInt64`, or `ComplexFloat32`. [Complex register layout](../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
 
-Double-VL SIMD is not recommended with CANN toolkit 9.2.0. Use `length=None` and single-VL `VectorSSA` values. A SIMD loop that performs two aligned double-VL loads before a runtime conditional can fail on BiSheng build `20261015_201912253` when the branches select between the loaded values or store them separately. The device compiler reports `Unsupported Inst must be hoisted`. The `timestamp` field in `$ASCEND_HOME_PATH/share/info/bisheng-compiler/version.info` identifies the compiler build.
+Use `length=None` and single-VL `VectorSSA` values for integer SIMD with CANN toolkit 9.2.0. A SIMD loop that performs two aligned double-VL integer loads before a runtime conditional can fail on BiSheng build `20261015_201912253` when the branches select between the loaded values or store them separately. The device compiler reports `Unsupported Inst must be hoisted`. The `timestamp` field in `$ASCEND_HOME_PATH/share/info/bisheng-compiler/version.info` identifies the compiler build.
 
 `VectorSSA[dtype]` and `VectorSSA[dtype, 1]` describe one vector register.
 
@@ -105,6 +173,7 @@ On-chip members of `tla.AddressSpace`, used by `allocate` / `get_capacity_in_byt
 | `tla.AddressSpace.l0c` | L0C |
 | `tla.AddressSpace.ub` | UB |
 | `tla.AddressSpace.biasbuf` | Bias table (C2) for `mmad` / `mmad_mx` `bias` |
+| `tla.AddressSpace.ssbuf` | [Scalar handoff storage for Ascend 950 C1V2 MIX kernels](../language/resources.md#tlaallocate) |
 
 Constraints:
 
@@ -262,10 +331,11 @@ Description:
 
 Clean and invalidate the one dcache line that holds `address`.
 
-The line is written back to global memory and then marked invalid, so a
-later scalar read of it reloads from memory. Exactly one line is
-affected -- the line that holds `address` -- and `address` need not be
-line-aligned. How much of a range a single operation covers is not
+For a GM pointer, the line is written back to global memory; for a UB
+pointer, it is written back to UB. The line is then marked invalid, so a
+later scalar read of it reloads from the corresponding memory. Exactly one
+line is affected -- the line that holds `address` -- and `address` need not
+be line-aligned. How much of a range a single operation covers is not
 specified here: to maintain more than one line, issue one call per
 address or use `tla.arch.dcci_cachelines`.
 
@@ -282,7 +352,7 @@ tla.arch.dcci_cacheline(address: Pointer) -> None
 
 Parameters:
 
-- `address` (`Pointer`): GM pointer to the data whose line is
+- `address` (`Pointer`): GM or UB pointer to the data whose line is
   maintained. Required. The line maintained is the one holding this
   address, whatever produced the pointer.
 
@@ -297,8 +367,14 @@ Constraints:
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be inside `tla.cube()` or `tla.vector()`, and outside
   `tla.vec.func`.
-- `address` must be a `Pointer` in the `gm` address space. A UB-addressed
-  line is a different native operation and is not available here.
+- GM-addressed cache maintenance is available on AIC and AIV.
+  UB-addressed cache maintenance is AIV-only and must be inside
+  `tla.vector()`.
+- Before UB-addressed cache maintenance, enable UB dcache explicitly with
+  `tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))`.
+- After UB-addressed cache maintenance, call
+  `tla.data_sync_barrier(tla.params.DsbTarget.UB)` before a dependent
+  scalar read, so the read waits for cache maintenance to complete.
 - Ascend 950 (arch 3510).
 
 Example:
@@ -310,6 +386,10 @@ with tla.vector():
     # A view's first element, addressed explicitly.
     tile = tla.tile_view(out, tla.make_shape(8), tla.make_coord(3))
     tla.arch.dcci_cacheline(tile.ptr + 3 * 8)
+    tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))
+    tla.arch.dcci_cacheline(ub.ptr)
+    tla.data_sync_barrier(tla.params.DsbTarget.UB)
+    value = ub[0]
 ```
 
 ---
@@ -329,7 +409,8 @@ domain, not a range.
 `tla.params.DcciTarget` selects it. `ALL` is this core's whole dcache,
 `GM_L2` the lines holding GM addresses (native OUT), and `ST_ATOMIC` the
 lines used by scalar atomic stores, which is the domain the documented
-atomic saturation transition asks for.
+atomic saturation transition asks for. `UB` cleans and invalidates every
+valid cache line holding a UB address on the current AIV.
 
 Like `tla.arch.dcci_cacheline` this is cache maintenance only: it is not
 a pipe barrier and not cross-core synchronization, and `GM_L2` does not
@@ -352,8 +433,12 @@ Constraints:
 - Must be inside `tla.cube()` or `tla.vector()`, and outside
   `tla.vec.func`.
 - `target` is compile-time; no address or line count is accepted.
-- `DcciTarget.UB` is rejected: the native whole-UB form is AIV-only and
-  depends on UB dcache being enabled through CTRL[49].
+- `DcciTarget.UB` is AIV-only and must be inside `tla.vector()`. Before
+  this operation, enable UB dcache explicitly with
+  `tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))`.
+- After UB-addressed cache maintenance, call
+  `tla.data_sync_barrier(tla.params.DsbTarget.UB)` before a dependent
+  scalar read, so the read waits for cache maintenance to complete.
 - Ascend 950 (arch 3510).
 
 Example:
@@ -362,6 +447,10 @@ Example:
 with tla.vector():
     out[0] = tla.Int32(7)
     tla.arch.dcci_cachelines(tla.params.DcciTarget.GM_L2)
+    tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))
+    tla.arch.dcci_cachelines(tla.params.DcciTarget.UB)
+    tla.data_sync_barrier(tla.params.DsbTarget.UB)
+    value = ub[0]
 ```
 
 ---
@@ -568,9 +657,383 @@ with tla.vector():
     old = tla.arch.atomic_add(out.ptr_with_coord, 1)
     out[0] = old  # same type: u32 -> u32, i32 -> i32
 
-with tla.vec.func(mode="simt", thread_block_dim=32):
-    tid, _, _ = tla.arch.thread_idx()
-    tla.arch.atomic_add(hist.ptr + tid, 1)
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        tla.arch.atomic_add(hist.ptr + tid, 1)
+```
+
+---
+
+### `tla.arch.atomic_cas`
+
+**Source:** [`catlass.core_api.arch_atomic_cas`](../../../../catlass/core_api.py)
+
+Description:
+
+Atomically compare the element `ptr` addresses with `compare` and, when
+equal, replace it with `value` (`tla.arch.atomic_cas(ptr, compare, value)`),
+returning the element's old value.
+
+The pointer carries both the element type and the address space. The
+caller passes the element address -- `t.ptr` is the storage base, so
+`t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord` names
+its first element. The compare-and-swap is atomic. When several threads
+or cores contend on the same element with the same `compare` value, at
+most one succeeds, provided a successful write changes the element to a
+value different from `compare` and it stays different until the
+contention ends (for example, write `tid + 1` as an owner token rather
+than `tid`). If `value` equals `compare`, every contender can observe
+the old value and appear to succeed. For integer pointers, compare the
+returned old value with `compare` (of the pointee type) to tell whether
+the swap happened; for `f32`, compare the raw 32-bit patterns instead,
+because special values do not follow IEEE equality here (see below).
+
+Inside `tla.vec.func(mode="simt")`, each thread performs its own
+compare-and-swap. In scalar code, PIPE_S updates one GM element
+per call on AIC or AIV.
+
+On the current SIMT lowering, `f32` operands are compared by their raw
+32-bit pattern rather than IEEE numeric equality: identical `NaN` bit
+patterns compare equal and swap, while `+0.0` and `-0.0` do not compare
+equal. The returned old value and any stored `NaN` preserve the exact
+input bit pattern.
+
+Prototype:
+
+```python
+tla.arch.atomic_cas(ptr: Pointer, compare: Any, value: Any) -> Numeric
+```
+
+Parameters:
+
+- `ptr` (`Pointer`): pointer to the element that is compared and
+  updated. Required.
+- `compare` (`Numeric | int | float`): value expected in the element. A
+  host literal is converted to the pointer's pointee type; a `Numeric`
+  must already be that type. Required.
+- `value` (`Numeric | int | float`): replacement value written when the
+  old element equals `compare`. Same type rules as `compare`. Required.
+
+Returns:
+
+- `Numeric`: the element's value before the operation, typed like the
+  pointee: a `u32` pointer returns `UInt32`, a `u64` pointer returns
+  `UInt64`. For integer pointers, compare it with a `compare` value of
+  the pointee type to tell whether the store happened (see the
+  example). A Python literal is inferred as `Int32` or `Int64` (for
+  example `0` is `Int32` and `2**40` is `Int64`); `==` requires both
+  sides to have the same type, so comparing with a literal whose
+  inferred type differs from the pointee type fails. For example,
+  `u32`/`u64` return `UInt32`/`UInt64`, and `i64` compared with `0`
+  fails while `2**40` works. For `f32`, compare the raw 32-bit
+  patterns instead.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Scalar form: call inside `tla.vector()` or `tla.cube()`. Only
+  non-MIX kernels allow top-level calls. A MIX kernel would execute
+  a top-level update on both AIC and AIV after splitting.
+- Scalar `ptr` must address a `gm` element of type `u32` (4-byte
+  alignment) or `u64` (8-byte alignment). Keep dynamic offsets
+  aligned. For bitwise scalar CAS on `f32`, recast to `UInt32`.
+- Do not pass PCIe host memory to scalar CAS. It bypasses DCache,
+  so clean dirty lines before the update. Use `pipe_barrier` or
+  `set_flag` / `wait_flag` for dependencies across pipelines.
+- Calls inside `tla.vec.func(mode="simd")` are unsupported.
+- SIMT form: `ptr` must point into `gm` or `ub`. Build it inside the
+  region from `tensor.ptr` / `tensor.ptr_with_coord` or `tla.make_ptr` /
+  `inttoptr`. A pointer built outside the region is rejected, except an
+  `inttoptr`-backed pointer (for example from `tla.make_ptr`), whose
+  integer address is captured and rebuilt inside the region. Pointee
+  type must be `i32`, `u32`, `i64`, `u64` or `f32`; the 64-bit types
+  are only available in `gm`. Scalar `f16` / `bf16` and packed x2 types
+  are not supported.
+- Ascend 950 (arch 3510).
+
+Example:
+
+```python
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        compare = tla.Int32(0)
+        old = tla.arch.atomic_cas(lock.ptr, compare, tla.Int32(1))
+        won = old == compare
+
+with tla.vector():
+    old = tla.arch.atomic_cas(owner.ptr, tla.UInt32(0), tla.UInt32(1))
+```
+
+---
+
+### `tla.arch.atomic_sub`
+
+**Source:** [`catlass.core_api.arch_atomic_sub`](../../../../catlass/core_api.py)
+
+Description:
+
+Atomically subtract `value` from the element `ptr` addresses
+(`tla.arch.atomic_sub(ptr, value)`), returning the old element: the
+element becomes `old - value`, and its previous contents are returned.
+
+The pointer carries both the element type and the address space. The
+caller passes the element address -- `t.ptr` is the storage base, so
+`t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord`
+names its first element -- and the read-modify-write is atomic, so any
+number of cores or threads may target the same element without losing
+an update.
+
+The public entry is shared across execution regions. Currently only the
+SIMT form inside `tla.vec.func(mode="simt")` is supported: `i32`,
+`u32`, `i64`, `u64`, `f32`, `f16` and `bf16` in `gm` or `ub` (64-bit
+types in `gm` only), with `f16`/`bf16` returning `None`. Scalar PIPE_S
+`atomic_sub` is not implemented yet. `tla.vec.func(mode="simd")` and
+kernel top-level calls are not supported and raise an explicit error.
+
+SIMT form:
+
+- Supported pointee types: `i32`, `u32`, `i64`, `u64`, `f32`, `f16`,
+  `bf16`. The 64-bit types are only available in `gm`; the 32-bit and
+  floating-point types work in both `gm` and `ub`.
+- Packed x2 types (such as `i4x2`, `f4e2m1x2`, `f4e1m2x2`) are not
+  supported.
+- Unsigned subtraction uses the signed atom instruction (subtraction is
+  bit-identical), and wraps modulo `2**32`/`2**64` on underflow
+  (measured on Ascend 950, arch 3510: `5 - 10` yields `4294967291` as
+  `u32` and `18446744073709551611` as `u64`). The returned value is typed
+  like the pointee: a `u32` pointer returns `UInt32`, a `u64` pointer
+  returns `UInt64`.
+- The `f32` form follows IEEE 754 arithmetic for special values
+  (measured on Ascend 950, arch 3510: `NaN - 1 = NaN`,
+  `+Inf - 1 = +Inf`, `-Inf - 1 = -Inf`, `5 - (-Inf) = +Inf`).
+- The element's contents before the update are returned for the 32/64-bit
+  integer and `f32` forms. For `f16`/`bf16` the hardware return value is
+  not the original element, so the API returns `None`.
+
+Prototype:
+
+```python
+tla.arch.atomic_sub(ptr: Pointer, value: Any) -> Numeric | None
+```
+
+Parameters:
+
+- `ptr` (`Pointer`): pointer to the element that is updated. Required.
+- `value` (`Numeric | int | float`): subtrahend. A host literal is
+  converted to the pointer's pointee type; a `Numeric` must already be
+  that type. Required.
+
+Returns:
+
+- `Numeric | None`: the element's value before the update, typed like
+  the pointee. `None` for the SIMT `f16`/`bf16` forms.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Currently only the SIMT form inside `tla.vec.func(mode="simt")` is
+  supported; scalar PIPE_S forms are not implemented and
+  `tla.vec.func(mode="simd")` / kernel top-level calls raise an explicit
+  error.
+- SIMT form: `ptr` must point into `gm` or `ub`. Build it inside the
+  region from `tensor.ptr` / `tensor.ptr_with_coord` or `tla.make_ptr` /
+  `inttoptr`. A pointer built outside the region is rejected, except an
+  `inttoptr`-backed pointer (for example from `tla.make_ptr`), whose
+  integer address is captured and rebuilt inside the region. Pointee
+  type must be `i32`, `u32`, `i64`, `u64`, `f32`, `f16` or `bf16`, with
+  the 64-bit types only in `gm`. Packed x2 types are rejected.
+- Ascend 950 (arch 3510).
+
+Example:
+
+```python
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        old = tla.arch.atomic_sub(counter.ptr + tid, 1)
+```
+
+---
+
+### `tla.arch.atomic_max`
+
+**Source:** [`catlass.core_api.arch_atomic_max`](../../../../catlass/core_api.py)
+
+Description:
+
+Atomically replace the element `ptr` addresses with `max(old, value)`
+(`tla.arch.atomic_max(ptr, value)`), returning the old element.
+
+The pointer carries both the element type and the address space. The
+caller passes the element address -- `t.ptr` is the storage base, so
+`t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord`
+names its first element -- and the read-modify-write is atomic, so any
+number of cores or threads may target the same element without losing
+an update.
+
+Inside `tla.vec.func(mode="simt")`, each thread performs its own
+update. In scalar code, PIPE_S updates one GM element per call on
+AIC or AIV. The pointee type selects signed, unsigned or floating-point
+comparison.
+
+SIMT form:
+
+- Supported pointee types: `i32`, `u32`, `i64`, `u64`, `f32`, `f16`,
+  `bf16`. The 64-bit types are only available in `gm`; the 32-bit and
+  floating-point types work in both `gm` and `ub`.
+- Packed x2 types (such as `i4x2`, `f4e2m1x2`, `f4e1m2x2`) are not
+  supported.
+- Signed and unsigned integers use distinct atom instructions: signed
+  types compare as signed (`i32`/`i64`), unsigned types compare as
+  unsigned (`u32`/`u64`), so values above `2**31 - 1` compare larger
+  than negative signed values.
+- For `f32` the result follows maxNum semantics (measured on Ascend 950,
+  arch 3510: NaN loses to any non-NaN operand, so `max(-3, NaN) = -3`
+  and `max(NaN, 1) = 1`; `max(+Inf, NaN) = +Inf`; when both operands are
+  NaN the result stays NaN). `+Inf`/`-Inf` compare by value like finite
+  operands.
+- A single interface covers integer and floating-point types; there is
+  no separate `atomic_fmax`. The returned value is typed like the
+  pointee: a `u32` pointer returns `UInt32`, a `u64` pointer returns
+  `UInt64`.
+- The element's contents before the update are returned for the 32/64-bit
+  integer and `f32` forms. For `f16`/`bf16` the hardware return value is
+  not the original element, so the API returns `None`.
+
+Prototype:
+
+```python
+tla.arch.atomic_max(ptr: Pointer, value: Any) -> Numeric | None
+```
+
+Parameters:
+
+- `ptr` (`Pointer`): pointer to the element that is updated. Required.
+- `value` (`Numeric | int | float`): candidate maximum. A host literal
+  is converted to the pointer's pointee type; a `Numeric` must already
+  be that type. Required.
+
+Returns:
+
+- `Numeric | None`: the element's value before the update, typed like
+  the pointee. `None` for the SIMT `f16`/`bf16` forms.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Scalar form: call inside `tla.vector()` or `tla.cube()`. Only
+  non-MIX kernels allow top-level calls. A MIX kernel would execute
+  a top-level update on both AIC and AIV after splitting.
+- Scalar `ptr` must address a `gm` element of type `i32`, `u32`,
+  `f32`, `i64` or `u64`. Align 32-bit elements to 4 bytes and
+  64-bit elements to 8 bytes. Keep dynamic offsets aligned.
+- Do not pass PCIe host memory to scalar operations. Scalar updates
+  bypass DCache, so clean dirty lines before the update. Use
+  `pipe_barrier` or `set_flag` / `wait_flag` for dependencies
+  across pipelines.
+- Calls inside `tla.vec.func(mode="simd")` are unsupported.
+- SIMT form: `ptr` must point into `gm` or `ub`. Build it inside the
+  region from `tensor.ptr` / `tensor.ptr_with_coord` or `tla.make_ptr` /
+  `inttoptr`. A pointer built outside the region is rejected, except an
+  `inttoptr`-backed pointer (for example from `tla.make_ptr`), whose
+  integer address is captured and rebuilt inside the region. Pointee
+  type must be `i32`, `u32`, `i64`, `u64`, `f32`, `f16` or `bf16`, with
+  the 64-bit types only in `gm`. Packed x2 types are rejected.
+- Ascend 950 (arch 3510).
+
+Example:
+
+```python
+with tla.vector():
+    old = tla.arch.atomic_max(scores.ptr, local_score)
+
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        old = tla.arch.atomic_max(peak.ptr + tid, score)
+```
+
+---
+
+### `tla.arch.atomic_or`
+
+**Source:** [`catlass.core_api.arch_atomic_or`](../../../../catlass/core_api.py)
+
+Description:
+
+Atomically bitwise-OR the element `ptr` addresses with `value`
+(`tla.arch.atomic_or(ptr, value)`), returning the old element: the
+element becomes `old | value`, and its previous contents are returned.
+
+The pointer carries both the element type and the address space. The
+caller passes the element address -- `t.ptr` is the storage base, so
+`t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord`
+names its first element -- and the read-modify-write is atomic, so any
+number of threads may target the same element without losing an
+update. Typical uses are feature bitmasks and flag aggregation.
+
+The public entry is shared across execution regions. Currently only the
+SIMT form inside `tla.vec.func(mode="simt")` is supported. Bitwise OR is
+identical for signed and unsigned operands, so the signed and unsigned
+pointees have the same bitwise semantics; the result is typed like the
+pointee: a `u32` pointer returns `UInt32`, a `u64` pointer returns
+`UInt64`. Scalar PIPE_S `atomic_or` is not implemented yet, and
+`tla.vec.func(mode="simd")` / kernel top-level calls raise an explicit
+error.
+
+SIMT form:
+
+- Supported pointee types: `i32`, `u32`, `i64`, `u64`. The 64-bit types
+  are only available in `gm`; the 32-bit types work in both `gm` and
+  `ub`. Floating-point types (`f32`, `f16`, `bf16`) and packed x2 types
+  are not supported and are rejected.
+- The element's value before the update is returned for every supported
+  type.
+
+Prototype:
+
+```python
+tla.arch.atomic_or(ptr: Pointer, value: Any) -> Numeric
+```
+
+Parameters:
+
+- `ptr` (`Pointer`): pointer to the element that is updated. Required.
+- `value` (`Numeric | int`): bit mask to OR in. A host literal is
+  converted to the pointer's pointee type; a `Numeric` must already be
+  that type. Required.
+
+Returns:
+
+- `Numeric`: the element's value before the update, typed like the
+  pointee.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Currently only the SIMT form inside `tla.vec.func(mode="simt")` is
+  supported; scalar PIPE_S forms are not implemented and
+  `tla.vec.func(mode="simd")` / kernel top-level calls raise an explicit
+  error.
+- SIMT form: `ptr` must point into `gm` or `ub`. Build it inside the
+  region from `tensor.ptr` / `tensor.ptr_with_coord` or `tla.make_ptr` /
+  `inttoptr`; an in-region `ptr_add` or `recast_ptr` cannot launder a
+  pointer built outside the region. A pointer built outside the region
+  is rejected, except an `inttoptr`-backed pointer (for example from
+  `tla.make_ptr`), whose integer address is captured and rebuilt inside
+  the region. Pointee type must be `i32`, `u32`, `i64` or `u64`, with
+  the 64-bit types only in `gm`. Floating-point and packed x2 types are
+  rejected.
+- Ascend 950 (arch 3510).
+
+Example:
+
+```python
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        old = tla.arch.atomic_or(flags.ptr + tid, tla.UInt32(1))
 ```
 
 ---
@@ -587,13 +1050,30 @@ Atomically replace the element `ptr` addresses with `value`
 Exchange is a single atomic swap, not a compare-and-swap: the element
 becomes `value` whatever it held before, and the previous contents are
 returned. Use it to publish a slot or to claim a location without a
-retry loop. Like `tla.arch.atomic_add`, it is available from
-`tla.vector()` and `tla.cube()`.
+retry loop.
 
-The returned value is the element's contents before the swap, in the
-pointer's own type: `u32` returns `UInt32`, `u64` returns `UInt64`. As
-with `tla.arch.atomic_add`, the old value can be written straight back
-into a same-type tensor.
+The pointer carries both the element type and the address space. The
+caller passes the element address -- `t.ptr` is the storage base, so
+`t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord` names
+its first element. For `f32`, the swap moves the raw 32-bit pattern:
+the stored value and the returned old value preserve the exact bits,
+including NaN payloads and `-0.0`.
+
+The entry serves both scalar and SIMT code:
+
+- Scalar form, inside `tla.vector()` or `tla.cube()` outside any
+  `tla.vec.func`: the atom unit is shared, so a mixed AIV/AIC kernel
+  may target the same element from either core. `ptr` must be in `gm`
+  and the pointee must be `u32` or `u64`. The returned value is the
+  element's contents before the swap, in the pointer's own type:
+  `u32` returns `UInt32`, `u64` returns `UInt64`, and it can be written
+  straight back into a same-type tensor.
+- SIMT form, inside `tla.vec.func(mode="simt")`: every thread issues
+  its own atomic swap and receives the old value. The pointer must be
+  built inside the region and may name `gm` or `ub`; pointee types are
+  `i32`, `u32`, `i64`, `u64` and `f32`, with the 64-bit types only in
+  `gm`. Every supported type returns the old value (`u32` returns
+  `UInt32`, `u64` returns `UInt64`).
 
 Prototype:
 
@@ -603,25 +1083,34 @@ tla.arch.atomic_exch(ptr: Pointer, value: Any) -> Numeric
 
 Parameters:
 
-- `ptr` (`Pointer`): GM pointer to the element that is exchanged.
+- `ptr` (`Pointer`): pointer to the element that is exchanged.
   Required.
-- `value` (`Numeric | int`): Replacement value. A host literal is
-  converted to the pointer's pointee type; a `Numeric` must already be
-  that type. Required.
+- `value` (`Numeric | int | float`): Replacement value. A host literal
+  is converted to the pointer's pointee type; a `Numeric` must already
+  be that type. Required.
 
 Returns:
-- `Numeric`: the element's value before the swap, typed like the pointee.
+
+- `Numeric`: the element's value before the swap, typed like the
+  pointee: a `u32` pointer returns `UInt32`, a `u64` pointer returns
+  `UInt64`.
 
 Constraints:
 
 - Must be called inside a `@tla.kernel`-decorated kernel function.
-- Must be inside `tla.vector()` or `tla.cube()`, and must not be inside
-  any `tla.vec.func`: the atom unit is a scalar instruction, so it
-  cannot run as part of a vector function. Call it directly in the
-  scalar part of `tla.vector()`, or anywhere in `tla.cube()`.
-- `ptr` must be a `gm` pointer; the atom unit has no UB form.
-- Pointee type must be `u32` or `u64`; the exchange instruction has no
-  signed or floating-point form.
+- Scalar form: inside `tla.vector()` or `tla.cube()` and not inside any
+  `tla.vec.func`; `ptr` must be a `gm` pointer; pointee type must be
+  `u32` or `u64`.
+- SIMT form: inside `tla.vec.func(mode="simt")`; `ptr` must be in `gm`
+  or `ub` and built inside the region from `tensor.ptr` /
+  `tensor.ptr_with_coord` or `tla.make_ptr` / `inttoptr`. A pointer
+  built outside the region is rejected, except an `inttoptr`-backed
+  pointer (for example from `tla.make_ptr`), whose integer address is
+  captured and rebuilt inside the region. Pointee type must be `i32`,
+  `u32`, `i64`, `u64` or `f32`; the 64-bit types are only available in
+  `gm`. Scalar `f16` / `bf16` and packed x2 types are not supported.
+- Calls at kernel top level or inside `tla.vec.func(mode="simd")` are
+  rejected instead of falling back to a scalar or SIMD op.
 - Ascend 950 (arch 3510).
 
 Example:
@@ -629,6 +1118,203 @@ Example:
 ```python
 with tla.vector():
     old = tla.arch.atomic_exch(flag.ptr_with_coord, tla.UInt32(1))
+
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        tid, _, _ = tla.arch.thread_idx()
+        old = tla.arch.atomic_exch(slot.ptr + tid, tla.Float32(1.0))
+```
+
+---
+
+### `tla.arch.atomic_min`
+
+**Source:** [`catlass.core_api.arch_atomic_min`](../../../../catlass/core_api.py)
+
+Description:
+
+Atomically store the minimum of the element `ptr` addresses and
+`value` (`tla.arch.atomic_min(ptr, value)`), returning the old element.
+
+The comparison follows the pointee: signed integer, unsigned integer,
+or `f32`. Placement, alignment and the returned old value match
+the scalar form of `tla.arch.atomic_max`.
+
+Prototype:
+
+```python
+tla.arch.atomic_min(ptr: Pointer, value: Any) -> Numeric
+```
+
+Parameters:
+
+- `ptr` (`Pointer`): GM pointer to the element. Required.
+- `value` (`Numeric | int | float`): Candidate minimum. A host literal
+  is converted to the pointee type; a `Numeric` must already be that
+  type. Required.
+
+Returns:
+
+- `Numeric`: the element's value before the update.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- In a MIX kernel, call inside `tla.vector()` or `tla.cube()`. A
+  top-level call is rejected because splitting the kernel would
+  duplicate the atomic operation on AIC and AIV. Other kernels
+  also allow top-level calls.
+- Do not call inside `tla.vec.func`, including `mode="simt"`.
+- `ptr` must be a `gm` pointer. 32-bit pointees require 4-byte
+  alignment and 64-bit pointees require 8-byte alignment.
+- Pointee type must be `i32`, `u32`, `f32`, `i64` or `u64`.
+- Ascend 950 (arch 3510).
+- A `gm` pointer is not a PCIe host address. Do not pass PCIe memory;
+  the frontend and verifier only check the address space.
+- These atomics do not order with each other or with a later use on
+  PIPE_MTE2, PIPE_MTE3 or PIPE_FIX. Insert `pipe_barrier` or
+  `set_flag` / `wait_flag` for a cross-pipe dependence.
+- The instruction bypasses DCache. Clean a dirty line for the same
+  address before the atomic, or the update can miss that data.
+
+Example:
+
+```python
+with tla.vector():
+    old = tla.arch.atomic_min(indexes.ptr, local_index)
+```
+
+---
+
+### `tla.arch.get_saturation_mode`
+
+**Source:** [`catlass.core_api.arch_get_saturation_mode`](../../../../catlass/core_api.py)
+
+Description:
+
+Read the selected global saturation flag on the issuing Ascend 950 core.
+Returns a `tla.Bool` for the stored flag.
+
+Prototype:
+
+```python
+tla.arch.get_saturation_mode(mode: SaturationMode) -> Bool
+```
+
+Parameters:
+
+- `mode`: Compile-time `tla.params.SaturationMode` member (`FLOAT`, `FLOAT8`, `INT`, or `CAST`).
+
+Constraints:
+
+- Scalar `tla.vector()` or `tla.cube()` code on Ascend 950.
+
+Example:
+
+```python
+with tla.vector():
+    flag = tla.arch.get_saturation_mode(tla.params.SaturationMode.CAST)
+```
+
+---
+
+### `tla.arch.set_saturation_mode`
+
+**Source:** [`catlass.core_api.arch_set_saturation_mode`](../../../../catlass/core_api.py)
+
+Description:
+
+Set the selected global saturation flag on the issuing Ascend 950 core.
+
+Prototype:
+
+```python
+tla.arch.set_saturation_mode(mode: SaturationMode, enabled: bool | Bool) -> None
+```
+
+Parameters:
+
+- `mode`: Compile-time `tla.params.SaturationMode` member (`FLOAT`, `FLOAT8`, `INT`, or `CAST`).
+- `enabled`: Python bool or staged `tla.Bool`.
+
+Constraints:
+
+- Scalar `tla.vector()` or `tla.cube()` code on Ascend 950.
+- Complete affected instructions before changing the setting.
+- `FLOAT` uses the shared CTRL update, which performs store-atomic cache maintenance.
+
+Example:
+
+```python
+with tla.vector():
+    tla.arch.set_saturation_mode(tla.params.SaturationMode.CAST, False)
+```
+
+---
+
+### `tla.arch.get_saturation_strategy`
+
+**Source:** [`catlass.core_api.arch_get_saturation_strategy`](../../../../catlass/core_api.py)
+
+Description:
+
+Read the issuing Ascend 950 core's live saturation strategy.
+The staged result can be compared with an `OverrideStrategy` enum member
+or passed to `tla.arch.set_saturation_strategy()` to restore the setting.
+
+Prototype:
+
+```python
+tla.arch.get_saturation_strategy() -> StagedOverrideStrategy
+```
+
+Parameters:
+
+- None.
+
+Constraints:
+
+- Scalar `tla.vector()` or `tla.cube()` code on Ascend 950.
+
+Example:
+
+```python
+with tla.vector():
+    strategy = tla.arch.get_saturation_strategy()
+```
+
+---
+
+### `tla.arch.set_saturation_strategy`
+
+**Source:** [`catlass.core_api.arch_set_saturation_strategy`](../../../../catlass/core_api.py)
+
+Description:
+
+Select `USE_API` or `USE_GLOBAL` on the issuing Ascend 950 core.
+Accepts a constant strategy or a value read by `tla.arch.get_saturation_strategy()`.
+
+Prototype:
+
+```python
+tla.arch.set_saturation_strategy(strategy: OverrideStrategy | StagedOverrideStrategy) -> None
+```
+
+Parameters:
+
+- `strategy`: A `tla.params.OverrideStrategy` enum member or a
+  `tla.params.StagedOverrideStrategy` returned by the getter.
+
+Constraints:
+
+- Scalar `tla.vector()` or `tla.cube()` code on Ascend 950.
+- Complete affected instructions before changing the setting.
+- Casts preserve the current strategy. Select `USE_API` explicitly to use the instruction saturation setting.
+
+Example:
+
+```python
+with tla.vector():
+    tla.arch.set_saturation_strategy(tla.params.OverrideStrategy.USE_GLOBAL)
 ```
 
 ---
@@ -1391,6 +2077,108 @@ nblocks = tla.arch.block_num()
 
 ---
 
+### `tla.arch.get_arch_version`
+
+**Source:** [`catlass.core_api.arch_get_arch_version`](../../../../catlass/core_api.py)
+
+Description:
+
+Return the compile-target NPU architecture numeric version (`int`, e.g.
+`3510` on Ascend 950).
+
+This is a kernel-side compile-time constant resolved from the active
+`--npu-arch` target (not a hardware register read). Using it in an `if`
+condition inside `@tla.kernel` prunes the untaken branch during AST
+tracing with no runtime IR emitted.
+
+Prototype:
+
+```python
+tla.arch.get_arch_version() -> int
+```
+
+Parameters:
+
+- None.
+
+Returns:
+
+- `int`: Public numeric architecture version (for example `3510`).
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function;
+  host-side calls are rejected.
+- Legal in all kernel scopes (`tla.cube()`, `tla.vector()`,
+  `tla.vec.func`, and kernel top level).
+
+Example:
+
+```python
+@tla.kernel
+def arch_dispatch(out_gm: tla.Tensor):
+    if tla.arch.get_arch_version() == 3510:
+        out_gm[0] = tla.Int32(tla.arch.get_arch_version())
+```
+
+---
+
+### `tla.arch.dynamic_ub_size`
+
+**Source:** [`catlass.core_api.arch_dynamic_ub_size`](../../../../catlass/core_api.py)
+
+Description:
+
+Return the dynamic Unified Buffer (UB) size in bytes requested at
+kernel launch via `ub=`.
+
+This returns the extent of the launch-sized dynamic UB region starting
+at `tla.arch.get_dyn_ub()`, excluding static UB allocations and
+alignment padding. It returns `0` when the kernel does not declare a
+dynamic UB region via `tla.arch.get_dyn_ub()`, or when launched with
+`ub=0` (or without `ub=`).
+
+The value is constant for the lifetime of a launch, so repeated queries
+can share one result. It is available across SIMD, SIMT, and MIX
+kernels, including directly inside `tla.vec.func(mode="simd")` and
+`tla.vec.func(mode="simt")`.
+
+Prototype:
+
+```python
+tla.arch.dynamic_ub_size() -> Int32
+```
+
+Parameters:
+
+- None.
+
+Returns:
+
+- `Int32`: Launch-time dynamic UB size in bytes (`ub=`).
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function;
+  rejected on the host.
+- Returns `0` unless the kernel declares a dynamic UB region with
+  `tla.arch.get_dyn_ub()` and the host passes a positive `ub=` at
+  launch.
+- Passing a positive `ub=` at launch raises an error when the kernel
+  does not declare a dynamic UB region via `tla.arch.get_dyn_ub()`.
+- Ascend 950 (arch 3510).
+
+Example:
+
+```python
+with tla.vector():
+    dyn_ub = tla.arch.get_dyn_ub(tla.Float16, byte_alignment=256)
+    dyn_bytes = tla.arch.dynamic_ub_size()
+    max_elems = dyn_bytes // 2  # Two bytes per Float16 element.
+```
+
+---
+
 ### `tla.arch.thread_block_dim`
 
 **Source:** [`catlass.core_api.arch_thread_block_dim`](../../../../catlass/core_api.py)
@@ -1399,13 +2187,12 @@ Description:
 
 Return the enclosing thread block's `(x, y, z)` extents.
 
-These are the values the region was declared with in
-`tla.vec.func(thread_block_dim=...)`, read back as `Int32` so a thread
-can use them in index arithmetic -- most often as the stride of the loop
-over the elements it owns.
+The compiler folds each used component to the value declared in
+`tla.vec.func(thread_block_dim=...)`, even for loops without unroll hints.
+The API returns `Int32` values for index arithmetic, such as the step of
+a loop over the elements assigned to each thread.
 
-This is the *thread* geometry of one block, not the grid: the number of
-blocks (AI Cores) in the launch is `tla.arch.block_num()`.
+Use `tla.arch.block_num()` for the number of blocks in the launch.
 
 Prototype:
 
@@ -1510,8 +2297,25 @@ datablock_bytes = tla.arch.get_datablock_size_in_bytes()
 
 Description:
 
-Return the byte capacity of an on-chip memory space for the compile
-target.
+Return the physical byte capacity of an on-chip memory space for the
+compile target.
+
+On Ascend 950, `tla.AddressSpace.ub` reports 256 KiB of physical UB.
+The default reserve uses 2 KiB for general purposes and 6 KiB for
+the VF stack. Pure SIMD kernels can use `256 - 2 - 6 = 248` KiB.
+Enabling both `--cce-disable-asc-reserved-ubuf` and
+`--cce-disable-vf-stack-reserved-ubuf` releases the full 8 KiB.
+
+Kernels with SIMT code also need at least 32 KiB of Data Cache.
+With the default reserve, `256 - 32 - 8 = 216` KiB is an upper
+bound. The host also budgets 2 KiB for SIMT runtime overhead.
+Use `tla.arch.dynamic_ub_size()` inside a kernel to query the
+launch-time dynamic UB size requested with `ub=`.
+
+On the host, `compiled.get_kernel_ub_size()` reports static usage.
+`compiled.max_ub_bytes` is zero without a dynamic region. Otherwise
+it returns `max(0, ub_programmable_bytes - ub_dynamic_base)`, the
+programmable budget less the aligned start offset, in bytes.
 
 Prototype:
 
@@ -1714,6 +2518,50 @@ with tla.vector():
 
 ---
 
+### `tla.arch.bfind`
+
+**Source:** [`catlass.core_api.arch_bfind`](../../../../catlass/core_api.py)
+
+Description:
+
+Find the highest set bit of an unsigned scalar or the highest bit
+that differs from the sign bit of a signed scalar.
+
+`bfind` zero-extends `UInt32` to `UInt64` and sign-extends `Int32` to `Int64`.
+For unsigned inputs, it counts leading zeros. For signed inputs, it
+counts consecutive bits that match the sign bit, starting just below it.
+It converts the resulting `Int64` count to a `UInt32` bit index.
+
+Prototype:
+
+```python
+tla.arch.bfind(value: Int32 | UInt32 | Int64 | UInt64) -> UInt32
+```
+
+Parameters:
+
+- `value`: an `Int32`, `UInt32`, `Int64` or `UInt64` scalar.
+
+Returns:
+
+- `UInt32`: the bit index, with bit 0 at the least significant end.
+  Returns `0xffffffff` for zero and for signed `-1`.
+
+Constraints:
+
+- Call inside `tla.cube()` or `tla.vector()` in a `@tla.kernel`,
+  outside `tla.vec.func`. Ascend 950 (3510) only.
+
+Example:
+
+```python
+with tla.vector():
+    pos = tla.arch.bfind(tla.Int64(-2))  # 0
+    high = tla.arch.bfind(tla.UInt32(0x80000000))  # 31
+```
+
+---
+
 ### `tla.arch.sff0`
 
 **Source:** [`catlass.core_api.arch_sff0`](../../../../catlass/core_api.py)
@@ -1798,6 +2646,55 @@ Example:
 ```python
 with tla.vector():
     pos = tla.arch.sff1(value)
+```
+
+---
+
+### `tla.arch.popc`
+
+**Source:** [`catlass.core_api.arch_popc`](../../../../catlass/core_api.py)
+
+Description:
+
+Count the `1` bits in the binary representation of a per-thread
+`UInt32` or `UInt64` scalar.
+
+The 32-bit input counts bits in `[0, 32]`, the 64-bit input in
+`[0, 64]`. This is the SIMT `__popc` query: it runs once per thread and
+is available only inside a SIMT region, not on the core's scalar unit.
+
+Prototype:
+
+```python
+tla.arch.popc(value: Any) -> Int32
+```
+
+Parameters:
+
+- `value`: a `UInt32` or `UInt64` scalar, a non-negative Python `int`
+  that fits 64 bits, or a runtime scalar argument of that type.
+  A Python `int` below 2**32 is treated as `UInt32`, otherwise as
+  `UInt64`. Construct non-literal integers with the matching unsigned
+  type.
+
+Returns:
+
+- `Int32`: the number of `1` bits in the input.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Only available inside `tla.vec.func(mode="simt")`.
+- A 32-bit input calls the Ascend C SIMT `__popc(unsigned int)`; a
+  64-bit input calls `__popc(unsigned long long)`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=32):
+    tid, _, _ = tla.arch.thread_idx()
+    mask = tla.arch.vote_ballot_sync(tid % 2 == 0)
+    n = tla.arch.popc(mask)
 ```
 
 ---
@@ -2176,4 +3073,58 @@ with tla.vector():
     before = tla.arch.get_system_cycle()
     after = tla.arch.get_system_cycle()
     ticks = after - before
+```
+
+---
+
+### `tla.arch.get_program_counter`
+
+**Source:** [`catlass.core_api.arch_get_program_counter`](../../../../catlass/core_api.py)
+
+Description:
+
+Read the issuing core's scalar program counter (`Int64`, low 48 bits
+valid, upper 16 bits zeroed).
+
+The PC is the address of the read instruction in the generated code.
+The compiler may share that instruction across source calls, so a
+loop iteration and the read after the loop can return the same PC.
+Addresses need not increase in execution order.
+
+Prototype:
+
+```python
+tla.arch.get_program_counter() -> Int64
+```
+
+Parameters:
+
+- None.
+
+Returns:
+
+- `Int64`: Program counter bit pattern with the low 48 bits preserved
+  and upper 16 bits zeroed.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Legal in scalar code inside `tla.cube()`, `tla.vector()`, or at kernel
+  top level (AIV, AIC, and MIX kernels).
+- Unavailable on the host and inside `tla.vec.func` (both `mode="simd"`
+  and `mode="simt"`): SIMD vector functions execute on the vector
+  sequencer without a scalar PC read instruction, and hoisting out of
+  the vector function would report the caller's address instead of the
+  in-body sampling point.
+- Ascend 950 (arch 3510).
+
+Example:
+
+```python
+with tla.vector():
+    pc_start = tla.arch.get_program_counter()
+    ...
+    pc_end = tla.arch.get_program_counter()
+    pc_out_gm[0] = pc_start
+    pc_out_gm[1] = pc_end
 ```

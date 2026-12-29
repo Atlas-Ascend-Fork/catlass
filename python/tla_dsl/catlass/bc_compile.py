@@ -22,11 +22,10 @@ every process of a multi-card run, so the build is serialized by an ``flock``.
 from __future__ import annotations
 
 import contextlib
-import errno
-import fcntl
 import hashlib
 import json
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -36,6 +35,11 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
+
+if __package__:
+    from .file_lock import file_lock as _file_lock
+else:
+    from file_lock import file_lock as _file_lock
 
 
 # ---------------------------------------------------------------------------
@@ -230,18 +234,43 @@ def _ccec_id(ccec: Path) -> str:
     return f"stat:{stat.st_size}:{stat.st_mtime_ns}"
 
 
+# Bump when changing the compile flags for simt_rem.cpp without editing its source.
+_SIMT_REM_COMPILE_REVISION = "simt-rem-v1"
+
 _CACHE_SOURCE_FILES = (
+    "Cube/dma.cpp",
+    "Cube/loadimg2local.cpp",
+    "Cube/print_tensor.cpp",
     "Cube/system_counter.cpp",
+    "Scalar/atomic.cpp",
+    "Scalar/nop.cpp",
+    "Scalar/program_counter.cpp",
+    "Scalar/scalar_bit_op.cpp",
     "Scalar/store_bypass_dcache.cpp",
+    "Scalar/trace.cpp",
     "Vector/arange_reg.cpp",
     "Vector/axpy.cpp",
     "Vector/basic_arithmetic.cpp",
+    "Vector/gather_block.cpp",
+    "Vector/load.cpp",
     "Vector/log.cpp",
+    "Vector/log_bases.cpp",
     "Vector/lowp_cast.cpp",
     "Vector/mul_inplace_add.cpp",
     "Vector/muls_cast.cpp",
+    "Vector/pack_reg.cpp",
+    "Vector/simt_log_bases.cpp",
+    "Vector/simt_log1p.cpp",
+    "Vector/simt_math.cpp",
+    "Vector/simt_fma.cpp",
+    "Vector/simt_rem.cpp",
+    "Vector/simt_rsqrt.cpp",
+    "Vector/store.cpp",
+    "Vector/printf.cpp",
     "Vector/sub_abs.cpp",
     "Vector/system_counter.cpp",
+    "Vector/vec_b64_2xvl.cpp",
+    "print_scalar.h",
 )
 
 
@@ -258,7 +287,7 @@ def _bc_source_id(relative_paths: tuple[str, ...]) -> str:
 
 def compute_cache_key(ccec: Path) -> str:
     """Key helper aggregates by version, compiler and tracked source identity."""
-    revision = f"ar-spr-v1:b32-carry-v1:dma-copy-v2:{_bc_source_id(_CACHE_SOURCE_FILES)}"
+    revision = f"ar-spr-v1:b32-carry-v1:dma-copy-v3:{_SIMT_REM_COMPILE_REVISION}:{_bc_source_id(_CACHE_SOURCE_FILES)}"
     return hashlib.sha256(
         f"{_catlass_version_id()}:{_ccec_id(ccec)}:{revision}:icache-prefetch-v1".encode()
     ).hexdigest()[:16]
@@ -279,7 +308,7 @@ def system_counter_build_id() -> str:
 # ---------------------------------------------------------------------------
 
 
-def compile_stub(cpp: Path, out_bc: Path, core_type: str, cfg: BCConfig) -> None:
+def compile_stub(cpp: Path, out_bc: Path, core_type: str, cfg: BCConfig, *, extra_flags: tuple[str, ...] = ()) -> None:
     """Compile a single stub ``.cpp`` to ``.bc`` via ``ccec``."""
     aicore_arch = _CCE_AICORE_ARCH.get((cfg.cce_arch, core_type))
 
@@ -306,14 +335,26 @@ def compile_stub(cpp: Path, out_bc: Path, core_type: str, cfg: BCConfig) -> None
     if cfg.paths.bc_include.is_dir():
         args.append(f"-I{cfg.paths.bc_include}")
 
+    if cpp.name == "simt_rsqrt.cpp":
+        args.append("--cce-use-fast-math=false")
+
     if cpp.name in {"vf_print.cpp", "simt_print.cpp"}:
         asc = cfg.toolchain.ascend_home / "asc"
         if (asc / "include" / "utils" / "debug" / "asc_printf.h").is_file():
             args.extend([f"-I{asc / 'include'}", f"-I{asc}"])
+    if cpp.name == "log_bases.cpp":
+        # The half FTZ wrapper uses the default SDK mode in this translation unit.
+        args.append("--cce-ftz=true")
+    if cpp.name in {"simt_log_bases.cpp", "simt_fma.cpp"}:
+        asc = cfg.toolchain.ascend_home / "asc"
+        if (asc / "include" / "simt_api" / "asc_fp16.h").is_file():
+            args.extend([f"-I{asc / 'include'}", f"-I{asc}"])
     # Defer CANN's UB address lowering until these helpers are linked into
     # their vector function. This lets the final O2 pipeline promote the carry
     # out parameter before it materializes virtual UB addresses.
-    if cpp.name in {"addc_subc.cpp", "vf_print.cpp", "simt_print.cpp"}:
+    # Optimize fmodf only after inlining into the SIMT entry to avoid extra
+    # selects and branches from running the optimization pipeline twice.
+    if cpp.name in {"addc_subc.cpp", "vf_print.cpp", "simt_print.cpp", "simt_rem.cpp"}:
         args.extend(["-Xclang", "-disable-llvm-passes"])
 
     if aicore_arch is not None:
@@ -321,7 +362,7 @@ def compile_stub(cpp: Path, out_bc: Path, core_type: str, cfg: BCConfig) -> None
         if cpp.name == "print_tensor.cpp":
             args.extend(["-DASCENDC_DUMP", "-DONE_CORE_DUMP_SIZE=1048576"])
 
-    args.extend([str(cpp), "-emit-llvm", "-c", "-o", str(out_bc)])
+    args.extend([*extra_flags, str(cpp), "-emit-llvm", "-c", "-o", str(out_bc)])
     try:
         subprocess.run(args, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError as exc:
@@ -585,8 +626,10 @@ def check_bc(bc_dir: Optional[Path] = None, *, cce_arch: Optional[str] = None) -
 #: Seconds a waiter blocks for a peer's build before giving up (first build ~20 s).
 DEFAULT_LOCK_TIMEOUT_S = 900.0
 
-#: How often a waiter re-tries the lock while a peer is compiling.
-_LOCK_POLL_S = 0.2
+#: Random wait range between retries while a peer is compiling.
+_LOCK_MIN_WAIT_S = 0.1
+_LOCK_MAX_WAIT_S = 0.2
+_LOCK_RANDOM = random.SystemRandom()
 
 
 def _lock_path(cache_root: Path) -> Path:
@@ -600,6 +643,10 @@ def _lock_path(cache_root: Path) -> Path:
     return resolved.parent / (resolved.name + ".lock")
 
 
+def _bc_lock_retry_delay(_attempt: int) -> float:
+    return _LOCK_RANDOM.uniform(_LOCK_MIN_WAIT_S, _LOCK_MAX_WAIT_S)
+
+
 @contextlib.contextmanager
 def _cache_lock(cache_root: Path) -> Iterator[None]:
     """Serialize builds of *cache_root* against every other process.
@@ -608,31 +655,16 @@ def _cache_lock(cache_root: Path) -> Iterator[None]:
     never unlinked: removing a file a peer already opened would let two
     processes lock two different inodes.
     """
-    lock_path = _lock_path(cache_root)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # O_CLOEXEC: an inherited descriptor would hold the lock past its taker.
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
-    try:
-        deadline = time.monotonic() + DEFAULT_LOCK_TIMEOUT_S
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                # Only a held lock is worth waiting for; retrying a permanent
-                # failure would stall for the budget and blame a peer instead.
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"timed out after {DEFAULT_LOCK_TIMEOUT_S:.0f}s waiting "
-                        f"for another process to build the BC cache in "
-                        f"{cache_root}"
-                    ) from None
-                time.sleep(_LOCK_POLL_S)
+    with _file_lock(
+        _lock_path(cache_root),
+        timeout=DEFAULT_LOCK_TIMEOUT_S,
+        retry_delay=_bc_lock_retry_delay,
+        timeout_message=(
+            f"timed out after {DEFAULT_LOCK_TIMEOUT_S:.0f}s waiting "
+            f"for another process to build the BC cache in {cache_root}"
+        ),
+    ):
         yield
-    finally:
-        os.close(fd)  # releases the lock; the file is kept
 
 
 def _cache_is_current(cfg: BCConfig, cache: Path) -> bool:

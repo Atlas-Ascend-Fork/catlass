@@ -38,7 +38,7 @@
 using namespace Catlass;
 using Options = GemmOptions;
 
-static void Run(Options const& options)
+static bool Run(Options const& options)
 {
     aclrtStream stream{nullptr};
     ACL_CHECK(aclInit(nullptr));
@@ -56,6 +56,17 @@ static void Run(Options const& options)
     uint32_t m = options.problemShape.m();
     uint32_t n = options.problemShape.n();
     uint32_t k = options.problemShape.k();
+
+    using LayoutB = layout::zN;
+
+    // Reject invalid packed dimensions before allocation and input-file reads.
+    const bool validPackedShape =
+        std::is_same_v<LayoutB, layout::zN> ? (n % 64 == 0 && k % 16 == 0) : (n % 16 == 0 && k % 64 == 0);
+    if (!validPackedShape) {
+        std::cerr << "Packed N/K do not satisfy the selected B layout alignment." << std::endl;
+        releaseAclEarly();
+        return false;
+    }
 
     size_t lenA = static_cast<size_t>(m) * k;
     size_t lenB = static_cast<size_t>(k) * n;
@@ -77,7 +88,6 @@ static void Run(Options const& options)
     using ElementD = bfloat16_t;
 
     using LayoutA = layout::RowMajor;
-    using LayoutB = layout::zN;
     using LayoutScale = layout::VectorLayout;
     using LayoutPerTokenScale = layout::VectorLayout;
     using LayoutD = layout::RowMajor;
@@ -110,7 +120,7 @@ static void Run(Options const& options)
         "../../examples/38_w4a4_matmul_per_token_per_channel_dequant/data/inputPerTokenScale.dat";
     ReadFile(inputPerTokenScalePath, hostPerTokenScale, sizePerTokenScale);
 
-    std::vector<float> hExpected(goldenSize);
+    std::vector<float> hExpected(lenD);
     std::string expected_path = "../../examples/38_w4a4_matmul_per_token_per_channel_dequant/data/expected.dat";
     ReadFile(expected_path, hExpected.data(), goldenSize);
 
@@ -193,8 +203,17 @@ static void Run(Options const& options)
 
     if (matmulOp.CanImplement(arguments) == Status::kInvalid) {
         std::cerr << "Matmul op cannot be implemented." << std::endl;
+        ACL_CHECK(aclrtFree(deviceA));
+        ACL_CHECK(aclrtFree(deviceB));
+        ACL_CHECK(aclrtFree(deviceScale));
+        ACL_CHECK(aclrtFree(devicePerTokenScale));
+        ACL_CHECK(aclrtFree(deviceD));
+        ACL_CHECK(aclrtFreeHost(hostA));
+        ACL_CHECK(aclrtFreeHost(hostB));
+        ACL_CHECK(aclrtFreeHost(hostScale));
+        ACL_CHECK(aclrtFreeHost(hostPerTokenScale));
         releaseAclEarly();
-        return;
+        return false;
     }
 
     size_t sizeWorkspace = matmulOp.GetWorkspaceSize(arguments);
@@ -205,6 +224,7 @@ static void Run(Options const& options)
 
     matmulOp.Initialize(arguments, deviceWorkspace);
     matmulOp(stream, aicoreNum, hardwareSyncAddr);
+    ACL_CHECK(aclrtSynchronizeStream(stream));
     if (sizeWorkspace > 0) {
         ACL_CHECK(aclrtFree(deviceWorkspace));
     }
@@ -216,7 +236,7 @@ static void Run(Options const& options)
     ACL_CHECK(aclrtFree(deviceScale));
     ACL_CHECK(aclrtFree(devicePerTokenScale));
 
-    std::vector<bfloat16> hostD(sizeD);
+    std::vector<bfloat16> hostD(lenD);
     ACL_CHECK(aclrtMemcpy(hostD.data(), sizeD, deviceD, sizeD, ACL_MEMCPY_DEVICE_TO_HOST));
     ACL_CHECK(aclrtFree(deviceD));
 
@@ -235,6 +255,7 @@ static void Run(Options const& options)
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(options.deviceId));
     ACL_CHECK(aclFinalize());
+    return errorIndices.empty();
 }
 
 int main(int argc, const char** argv)
@@ -243,6 +264,5 @@ int main(int argc, const char** argv)
     if (options.Parse(argc, argv) != 0) {
         return -1;
     }
-    Run(options);
-    return 0;
+    return Run(options) ? 0 : -1;
 }

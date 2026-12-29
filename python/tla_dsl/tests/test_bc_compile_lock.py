@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pytest
 
+from catlass import file_lock as file_lock_mod
+
 from catlass import bc_compile
 
 
@@ -34,13 +36,33 @@ def fake_build(tmp_path: Path, monkeypatch):
         (stubs / subdir).mkdir(parents=True)
         (stubs / subdir / "dma.cpp").write_text("dma")
         (stubs / subdir / "system_counter.cpp").write_text("counter")
+    (stubs / "Cube" / "loadimg2local.cpp").write_text("loadimg2local")
+    (stubs / "Cube" / "print_tensor.cpp").write_text("print_tensor")
     (stubs / "Scalar").mkdir()
+    (stubs / "Scalar" / "atomic.cpp").write_text("atomic")
+    (stubs / "Scalar" / "nop.cpp").write_text("nop")
+    (stubs / "Scalar" / "program_counter.cpp").write_text("program_counter")
+    (stubs / "Scalar" / "scalar_bit_op.cpp").write_text("scalar_bit_op")
     (stubs / "Scalar" / "store_bypass_dcache.cpp").write_text("store_bypass_dcache")
+    (stubs / "Scalar" / "trace.cpp").write_text("trace")
     (stubs / "Vector" / "basic_arithmetic.cpp").write_text("arithmetic")
+    (stubs / "Vector" / "gather_block.cpp").write_text("gather_block")
+    (stubs / "Vector" / "load.cpp").write_text("load")
     (stubs / "Vector" / "log.cpp").write_text("log")
-    for op in ("arange_reg", "sub_abs", "axpy", "mul_inplace_add", "muls_cast"):
+    (stubs / "Vector" / "store.cpp").write_text("store")
+    (stubs / "Vector" / "log_bases.cpp").write_text("log_bases")
+    (stubs / "Vector" / "simt_log_bases.cpp").write_text("simt_log_bases")
+    (stubs / "Vector" / "simt_log1p.cpp").write_text("simt_log1p")
+    (stubs / "Vector" / "simt_rsqrt.cpp").write_text("simt_rsqrt")
+    (stubs / "Vector" / "simt_math.cpp").write_text("simt_math")
+    (stubs / "Vector" / "simt_fma.cpp").write_text("simt_fma")
+    (stubs / "Vector" / "simt_rem.cpp").write_text("simt_rem")
+    for op in ("arange_reg", "sub_abs", "axpy", "mul_inplace_add", "muls_cast", "vec_b64_2xvl"):
         (stubs / "Vector" / f"{op}.cpp").write_text(op)
     (stubs / "Vector" / "lowp_cast.cpp").write_text("cast")
+    (stubs / "Vector" / "pack_reg.cpp").write_text("pack_reg")
+    (stubs / "Vector" / "printf.cpp").write_text("printf")
+    (stubs / "print_scalar.h").write_text("scalar print helper")
     ccec = tmp_path / "ccec"
     ccec.write_bytes(b"test compiler")
     cfg = bc_compile.BCConfig(
@@ -86,6 +108,54 @@ def test_cache_lock_serializes_builds_until_release(fake_build, monkeypatch, cap
 
     with bc_compile._cache_lock(cfg.cache_dir):  # released by the block above
         pass
+
+
+@pytest.mark.parametrize("mock_random", (False, True))
+def test_cache_lock_uses_randomized_retry_delay(tmp_path: Path, monkeypatch, mock_random):
+    import random
+
+    original_state = random.getstate()
+    attempts = 0
+    retries = 4 if mock_random else 8
+    sleeps = []
+    delays = iter((0.11, 0.17, 0.13, 0.19))
+    uniform_calls = []
+
+    def busy_flock(fd, operation):
+        nonlocal attempts
+        if operation == file_lock_mod.fcntl.LOCK_UN:
+            return
+        attempts += 1
+        if attempts <= retries:
+            raise OSError(errno.EAGAIN, "lock busy")
+
+    def fake_uniform(low, high):
+        uniform_calls.append((low, high))
+        return next(delays)
+
+    monkeypatch.setattr(file_lock_mod.fcntl, "flock", busy_flock)
+    monkeypatch.setattr(bc_compile.time, "sleep", sleeps.append)
+    if mock_random:
+        monkeypatch.setattr(bc_compile._LOCK_RANDOM, "uniform", fake_uniform)
+    with bc_compile._cache_lock(tmp_path / "bc"):
+        pass
+
+    assert attempts == retries + 1
+    assert len(sleeps) == retries
+    assert all(0.1 <= delay <= 0.2 for delay in sleeps)
+    assert random.getstate() == original_state
+    if mock_random:
+        assert sleeps == [0.11, 0.17, 0.13, 0.19]
+        assert uniform_calls == [(0.1, 0.2)] * 4
+
+
+def test_bc_compile_standalone_cli_help():
+    result = subprocess.run(
+        [sys.executable, str(Path(bc_compile.__file__).resolve()), "--help"],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--clean" in result.stdout
 
 
 def test_cache_lock_lives_beside_the_root_and_keeps_its_file(tmp_path: Path):
@@ -136,9 +206,7 @@ def test_cache_lock_unifies_real_and_symlinked_entries(tmp_path: Path):
         **os.environ,
         "ASCEND_HOME_PATH": str(tmp_path / "no-cann"),
         "CATLASS_DSL_CACHE_DIR": str(tmp_path / "no-cache"),
-        "PYTHONPATH": os.pathsep.join(
-            filter(None, [package_root, os.environ.get("PYTHONPATH", "")])
-        ),
+        "PYTHONPATH": os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH", "")])),
     }
     with bc_compile._cache_lock(alias):
         result = subprocess.run(
@@ -159,7 +227,7 @@ def test_cache_lock_raises_on_a_permanent_failure(tmp_path: Path, monkeypatch):
     def unsupported(*args, **kwargs):
         raise OSError(errno.ENOLCK, "no locks available")
 
-    monkeypatch.setattr(bc_compile.fcntl, "flock", unsupported)
+    monkeypatch.setattr(file_lock_mod.fcntl, "flock", unsupported)
 
     with pytest.raises(OSError) as excinfo:
         with bc_compile._cache_lock(tmp_path / "bc"):
@@ -189,9 +257,7 @@ def test_ar_stubs_invalidate_the_previous_bitcode_cache(fake_build, monkeypatch)
     monkeypatch.setattr(bc_compile, "_catlass_version_id", lambda: "2.2.2")
 
     def previous_key(ccec):
-        return hashlib.sha256(
-            f"2.2.2:{bc_compile._ccec_id(ccec)}:data-sync-barrier-v1".encode()
-        ).hexdigest()[:16]
+        return hashlib.sha256(f"2.2.2:{bc_compile._ccec_id(ccec)}:data-sync-barrier-v1".encode()).hexdigest()[:16]
 
     with monkeypatch.context() as old_checkout:
         old_checkout.setattr(bc_compile, "compute_cache_key", previous_key)
@@ -219,25 +285,39 @@ def test_ar_stubs_invalidate_the_previous_bitcode_cache(fake_build, monkeypatch)
         assert symbol not in (previous_cache / aggregate).read_text()
 
 
-@pytest.mark.parametrize("stub", ["lowp_cast", "arange_reg"])
-def test_updated_stubs_rebuild_the_bitcode_cache(fake_build, stub):
+@pytest.mark.parametrize(
+    "subdir, stub",
+    [
+        ("Vector", "lowp_cast"),
+        ("Vector", "arange_reg"),
+        ("Vector", "simt_math"),
+        ("Vector", "simt_fma"),
+        ("Vector", "simt_rem"),
+        ("Scalar", "scalar_bit_op"),
+        ("Scalar", "trace"),
+    ],
+)
+def test_updated_stubs_rebuild_the_bitcode_cache(fake_build, subdir, stub):
     cfg, compiled = fake_build
     first = bc_compile.autobuild_on_import()
     compiled.clear()
-    (cfg.paths.bc_stubs / "Vector" / f"{stub}.cpp").write_text(f"updated {stub}")
+    (cfg.paths.bc_stubs / subdir / f"{stub}.cpp").write_text(f"updated {stub}")
 
     second = bc_compile.autobuild_on_import()
 
     assert second == _cache(cfg)
     assert second != first
     assert ("aiv", stub) in compiled
+    if subdir == "Scalar":
+        assert ("aic", stub) in compiled
+        for core in ("aic", "aiv"):
+            aggregate = bc_compile._meta_op_filename(core, cfg.cce_arch, "normal")
+            assert f"updated {stub}" in (second / aggregate).read_text()
 
 
 def test_autobuild_defers_to_the_bc_compile_cli(fake_build, monkeypatch):
     _, compiled = fake_build
-    monkeypatch.setattr(
-        sys, "orig_argv", ["python", "-m", "catlass.bc_compile", "--force"]
-    )
+    monkeypatch.setattr(sys, "orig_argv", ["python", "-m", "catlass.bc_compile", "--force"])
 
     assert bc_compile.autobuild_on_import() is None
     assert compiled == [], "the CLI must own its own build"
@@ -306,18 +386,14 @@ def test_compile_stub_surfaces_the_compiler_error(tmp_path: Path, monkeypatch, c
     cpp.write_text("dma")
     cfg = bc_compile.BCConfig(
         paths=bc_compile.BCPaths(stubs, tmp_path, stubs),
-        toolchain=bc_compile.BCToolchain(
-            tmp_path / "ccec", tmp_path / "llvm-link", tmp_path
-        ),
+        toolchain=bc_compile.BCToolchain(tmp_path / "ccec", tmp_path / "llvm-link", tmp_path),
         cce_arch="c310",
         catlass_arch=3510,
         cache_dir=tmp_path / "bc",
     )
 
     def failing_run(args, **kwargs):
-        raise subprocess.CalledProcessError(
-            1, args, output="", stderr="error: unknown type name 'foo'\n"
-        )
+        raise subprocess.CalledProcessError(1, args, output="", stderr="error: unknown type name 'foo'\n")
 
     monkeypatch.setattr(bc_compile.subprocess, "run", failing_run)
 
@@ -354,22 +430,28 @@ def test_icache_aggregate_rebuilds_preexisting_counter_cache(fake_build):
         (scalar_stubs / f"{name}.cpp").write_text(name)
 
     bc_compile.init()
-    selected = bc_compile.get_bc_paths(
-        "mix", variant="print", icache_cores=frozenset({"aiv"})
-    )
+    selected = bc_compile.get_bc_paths("mix", variant="print", icache_cores=frozenset({"aiv"}))
     aic, aiv = map(Path, selected.split(","))
     assert (aic.parent, aiv.parent) == (_cache(cfg), _cache(cfg))
     assert aic.parent != previous
     assert ("aic", "icache_status") in compiled
     assert ("aiv", "icache") in compiled
     assert set(aic.read_text().splitlines()) == {
+        "loadimg2local",
         "dma",
         "counter",
         "icache_status",
+        "atomic",
+        "nop",
+        "program_counter",
+        "scalar_bit_op",
+        "print_tensor",
         "store_bypass_dcache",
+        "trace",
     }
     assert set(aiv.read_text().splitlines()) == {
         "arange_reg",
+        "gather_block",
         "sub_abs",
         "arithmetic",
         "axpy",
@@ -378,8 +460,25 @@ def test_icache_aggregate_rebuilds_preexisting_counter_cache(fake_build):
         "dma",
         "icache",
         "icache_status",
+        "load",
         "log",
+        "log_bases",
+        "simt_log_bases",
+        "simt_log1p",
+        "simt_rsqrt",
+        "nop",
         "mul_inplace_add",
         "muls_cast",
+        "pack_reg",
+        "atomic",
+        "program_counter",
+        "simt_math",
+        "simt_fma",
+        "simt_rem",
+        "scalar_bit_op",
+        "store",
+        "printf",
         "store_bypass_dcache",
+        "trace",
+        "vec_b64_2xvl",
     }

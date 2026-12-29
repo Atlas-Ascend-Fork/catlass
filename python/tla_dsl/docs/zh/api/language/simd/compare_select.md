@@ -14,6 +14,13 @@ Do not regenerate this file from a glossary.
 
 [语言参考](../index.md) | [API 速查](../../quick_reference.md)
 
+## 本页符号
+
+| 符号 | 说明 |
+|------|------|
+| [`tla.where`](#tlawhere) | 按 mask 在两路 vector 或 predicate mask 间逐元素选择；在 SIMT 区域内也可在两路 per-thread 标量间选择。 |
+| [`tla.cmp`](#tlacmp) | 逐元素比较操作数并返回 `MaskSSA`。 |
+
 ## `tla.where`
 
 **源码：** [`catlass.core_api.where`](../../../../../catlass/core_api.py)
@@ -36,6 +43,7 @@ tla.where(mask: Any, x: Any, y: Any) -> Any
 
 约束说明：
 
+- 在 SIMD 模式下，可用 64-lane `MaskSSA` 从两个同类型的双 VL `Int64` 或 `UInt64` 向量中逐元素选择。掩码为真时选 `x`，为假时选 `y`。
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用；SIMD 路径的操作数必须属于同一类别。
 - MaskSSA 路径中，操作数和选择掩码必须具有完全相同的类型。
@@ -55,7 +63,7 @@ with tla.vec.func(mode="simd"):
 
 功能说明：
 
-vector 比较，返回 mask。
+逐元素比较操作数并返回 `MaskSSA`。
 
 函数原型：
 
@@ -78,17 +86,18 @@ tla.cmp(lhs: VectorSSA, rhs: VectorSSA | Numeric | bool | int | float, mode: str
   | `eq` | 等于 |
   | `ne` | 不等于 |
 
-- `mask`（`MaskSSA | None`）：可选执行掩码；`None` 表示全有效。可选，默认 `None`。
+- `mask`（`MaskSSA | None`）：执行掩码。仅比较启用的 lane，禁用的 lane 返回假。可选，默认 `None`，表示启用全部 lane。
 
 约束说明：
 
-- 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
-- 须在 `tla.vec.func()` 内调用；`mode` 须为上表取值之一。
-- 元素类型须为 f16/bf16/f32、i8/i16/i32/i64 或 u8/u16/u32/u64；向量-向量与向量-标量比较使用同一元素类型集合。
+- 须在 `@tla.kernel` 装饰的函数的 SIMD 向量区域内调用。
+- 单 VL 的向量间比较及向量与标量的比较支持 f16/bf16/f32、i8/i16/i32/i64 和 u8/u16/u32/u64。
+- 双 VL 比较的左操作数是元素类型为 `tla.Int64` 或 `tla.UInt64` 的 `VectorSSA[dtype, 2]`。右操作数可以是同元素类型的双 VL 向量、同元素类型的标量，或在该类型取值范围内的整数字面量。返回的掩码和显式传入的执行掩码均为 64 个 lane。
 
 调用示例：
 
 ```python
-with tla.vec.func(mode="simd"):
+with tla.vec.func():
     m = tla.cmp(x_reg, y_reg, mode="lt")
+    matches = tla.cmp(lhs_vlx2, rhs_vlx2, mode="lt", mask=active)
 ```

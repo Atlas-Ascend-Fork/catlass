@@ -14,6 +14,13 @@ Do not edit manually. Update docstrings/Examples in catlass/core_api.py
 
 Element-type conversion on the register-vector path.
 
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.VectorSSA.to`](#tlavectorssato) | Convert the elements of a `VectorSSA` to `dst_type` and return a `VectorSSA` of that type. |
+| [`tla.VectorSSA.bitcast`](#tlavectorssabitcast) | Reinterpret the bits of a register-resident vector as another element type without numeric conversion. |
+
 ## `tla.VectorSSA.to`
 
 **Source:** [`catlass.core_api.VectorSSA.to`](../../../../../catlass/core_api.py)
@@ -50,9 +57,9 @@ Convert the elements of a `VectorSSA` to `dst_type` and return a
 The `round_mode` parameter takes a `RoundMode` value.
 These rounding rules apply to finite values within the destination type's range.
 
-#### Ties to even with `CAST_RINT`
+#### Ties to even with `CAST_ROUNDEVEN`
 
-| Floating-point conversion | Values to round to | `CAST_RINT` at a midpoint |
+| Floating-point conversion | Values to round to | `CAST_ROUNDEVEN` at a midpoint |
 | --- | --- | --- |
 | Same type (`Float16`, `BFloat16`, or `Float32`) | Round to an integer value and keep the original floating-point type. | Choose the even integer. For `Float32` → `Float32`, `2.5` becomes `2.0` and `3.5` becomes `4.0`. |
 | Different precisions when rounding is needed | Round to a value that the destination floating-point type can represent. | Choose the value whose binary significand ends in `0`. For `Float32` → `Float16`, `256.375` is exactly halfway between adjacent `Float16` values `256.25` and `256.5`. Their binary significands end in `01` and `10`, so the result is `256.5`. |
@@ -62,13 +69,15 @@ These rounding rules apply to finite values within the destination type's range.
 | Mode | How it rounds |
 | --- | --- |
 | `CAST_NONE` | Uses the default rounding rule for the conversion. |
-| `CAST_RINT` | Picks the nearest candidate value. At a midpoint, rounds to even. When converting to an integer type, `2.5` becomes `2` and `3.5` becomes `4`. |
+| `CAST_ROUNDEVEN` | Picks the nearest candidate value. At a midpoint, rounds to even. When converting to an integer type, `2.5` becomes `2` and `3.5` becomes `4`. |
 | `CAST_ROUND` | Picks the nearest candidate value. At a midpoint, picks the one farther from zero. When converting to an integer, 2.5 becomes 3 and -2.5 becomes -3. |
 | `CAST_FLOOR` | Rounds down. When converting to an integer, 1.25 becomes 1 and -1.25 becomes -2. |
 | `CAST_CEIL` | Rounds up. When converting to an integer, 1.25 becomes 2 and -1.25 becomes -1. |
 | `CAST_TRUNC` | Rounds toward zero. When converting to an integer, 1.75 becomes 1 and -1.75 becomes -1. |
 | `CAST_ODD` | Keeps values that the destination type can represent exactly. If the conversion loses precision, it truncates toward zero and sets the lowest retained bit to 1. |
 | `CAST_HYBRID` | When converting to `HiFloat8`, uses `CAST_ROUND` for some input ranges. In other ranges, bits of the input determine whether to round away from zero. The result can differ from the nearest representable value. |
+
+`CAST_RINT` is a compatibility alias of `CAST_ROUNDEVEN`.
 
 ### Default rounding with `CAST_NONE`
 
@@ -77,7 +86,7 @@ Its behavior depends on the conversion direction.
 
 | Conversion | Default behavior of `CAST_NONE` |
 | --- | --- |
-| Conversions that support `CAST_RINT` | Uses `CAST_RINT`, including for rounding to an integer value in the same floating-point type. |
+| Conversions that support `CAST_ROUNDEVEN` | Uses `CAST_ROUNDEVEN`, including for rounding to an integer value in the same floating-point type. |
 | `Float16`, `Float32` → `HiFloat8` | Uses `CAST_ROUND`. |
 | Conversions that allow only `CAST_NONE` | Use `CAST_NONE` as a placeholder. The conversion follows a fixed rule. |
 
@@ -109,7 +118,8 @@ with tla.vector():
 
 With `OverrideStrategy.USE_GLOBAL`, the `conversion_mode` and saturation
 settings in `CTRLValue` must select behavior allowed for the conversion
-in the table below. `CastParams` must still satisfy the table's constraints.
+in [Allowed modes by conversion](#allowed-modes-by-conversion). `CastParams`
+must still satisfy that table's constraints.
 An incompatible global setting can produce incorrect results even when
 the cast compiles.
 
@@ -120,13 +130,13 @@ A direction marked (composite) uses more than one instruction to convert the val
 
 | Conversion | Allowed `round_mode` | Allowed `sat_mode` |
 | --- | --- | --- |
-| `Float16`, `BFloat16` → `Float8E4M3FN`, `Float8E5M2` (composite)<br>`Float32` → `Float8E4M3FN`, `Float8E5M2` | `CAST_NONE`, `CAST_RINT` | `SAT`, `NOSAT` |
+| `Float16`, `BFloat16` → `Float8E4M3FN`, `Float8E5M2` (composite)<br>`Float32` → `Float8E4M3FN`, `Float8E5M2` | `CAST_NONE`, `CAST_ROUNDEVEN` | `SAT`, `NOSAT` |
 | `Float16`, `Float32` → `HiFloat8` | `CAST_NONE`, `CAST_ROUND`, `CAST_HYBRID` | `SAT`, `NOSAT` |
-| `Float16` → `Int4x2`, `Int8`, `Int16`, `UInt8`<br>`BFloat16` → `Float16`, `Int32`<br>`Float32` → `BFloat16`, `Int16`, `Int32`, `Int64` | `CAST_NONE`, `CAST_RINT`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC` | `SAT`, `NOSAT` |
-| `Float32` → `Float16` | `CAST_NONE`, `CAST_RINT`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC`, `CAST_ODD` | `SAT`, `NOSAT` |
+| `Float16` → `Int4x2`, `Int8`, `Int16`, `UInt8`<br>`BFloat16` → `Float16`, `Int32`<br>`Float32` → `BFloat16`, `Int16`, `Int32`, `Int64` | `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC` | `SAT`, `NOSAT` |
+| `Float32` → `Float16` | `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC`, `CAST_ODD` | `SAT`, `NOSAT` |
 | `Int16` → `Int4x2`, `UInt8`<br>`Int32` → `Int16`, `UInt8`, `UInt16`<br>`Int64` → `Int32`<br>`UInt16` → `UInt8`<br>`UInt32` → `Int16`, `UInt8`, `UInt16` | `CAST_NONE` | `SAT`, `NOSAT` |
 | `Int16`, `Int32` → `Int8` | `CAST_NONE` | `NOSAT` |
-| `Float16` → `Float16`, `BFloat16`, `Int32`<br>`BFloat16` → `BFloat16`, `Float4E2M1x2`, `Float4E1M2x2`<br>`Float32`, `Int32`, `Int64` → `Float32`<br>`Int16` → `Float16` | `CAST_NONE`, `CAST_RINT`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC` | `UNKNOWN` |
+| `Float16` → `Float16`, `BFloat16`, `Int32`<br>`BFloat16` → `BFloat16`, `Float4E2M1x2`, `Float4E1M2x2`<br>`Float32`, `Int32`, `Int64` → `Float32`<br>`Int16` → `Float16` | `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC` | `UNKNOWN` |
 | `Float16`, `BFloat16`, `Int16` → `Float32`<br>`Float8E4M3FN`, `Float8E5M2` → `Float16`, `BFloat16` (composite)<br>`Float8E4M3FN`, `Float8E5M2` → `Float32`<br>`HiFloat8` → `Float16`, `Float32`<br>`BFloat16` → `Float8E8M0` (composite)<br>`Float8E8M0` → `BFloat16` (composite)<br>`Float4E2M1x2`, `Float4E1M2x2` → `BFloat16`<br>`Int4x2` → `Int16`, `Float16`, `BFloat16`<br>`Int8` → `Int16`, `Int32`, `Float16`<br>`Int16` → `Int32`, `UInt32`<br>`Int32` → `Int64`<br>`UInt8` → `UInt16`, `UInt32`, `Float16`<br>`UInt8` → `Float32` (composite)<br>`UInt16` → `UInt32` | `CAST_NONE` | `UNKNOWN` |
 
 The `BFloat16` to `Float8E8M0` conversion encodes positive and negative
@@ -139,39 +149,54 @@ infinity as `0xfe`, the largest finite scale. It encodes NaN as `0xff`.
 | Conversion | Allowed `reg_slot` | Position |
 | --- | --- | --- |
 | Packed 4-bit conversions<br>Integer conversions where one type is four times as wide as the other<br>`UInt8` → `Float32`<br>`Float32` ↔ `Float8E4M3FN`, `Float8E5M2`, `HiFloat8` | `ZERO`, `ONE`, `TWO`, `THREE` | Positions 0 through 3 on the narrower side of the conversion. |
-| Other supported conversions | `ZERO`, `ONE` | When a conversion uses two slots, `ZERO` selects even positions and `ONE` selects odd positions on the narrower side. |
+| Single-VL `Int32` or `Float32` → double-VL `Int64`<br>Double-VL `Int64` → single-VL `Int32` or `Float32` | `ZERO` | All 64 lanes map one-to-one. Unselected destination lanes are zero. |
+| Other supported single-VL conversions | `ZERO`, `ONE` | When a conversion uses two slots, `ZERO` selects even positions and `ONE` selects odd positions on the narrower side. |
 
 Prototype:
 
 ```python
-tla.VectorSSA.to(dst_type: Any, params: CastParams, mask: Any | None = None) -> Any
+tla.VectorSSA.to(dst_type: Any, params: CastParams, mask: Any | None = None, *, length: _Sentinel | None = None) -> Any
 ```
 
 Parameters:
 
 - `dst_type` (`type[Numeric]`): Target type from the supported conversion table.
 - `params` (`CastParams`): Required. Defaults match `CastParams()`:
-    - `reg_slot` (`RegSlot`, default `ZERO`): see Register slot above.
-    - `sat_mode` (`SatMode`, default `UNKNOWN`): see Saturation modes
-      above. Configurable routes need an explicit `SAT`/`NOSAT` and
+    - `reg_slot` (`RegSlot`, default `ZERO`): see [Register slot](#register-slot).
+    - `sat_mode` (`SatMode`, default `UNKNOWN`): see [Saturation modes](#saturation-modes).
+      Configurable routes need an explicit `SAT`/`NOSAT` and
       usually `CTRLValue.saturation_strategy=USE_API`.
-    - `round_mode` (`RoundMode`, default `CAST_NONE`): see Rounding
-      modes / Default rounding with `CAST_NONE` above.
+    - `round_mode` (`RoundMode`, default `CAST_NONE`): see [Rounding modes](#rounding-modes)
+      and [Default rounding with `CAST_NONE`](#default-rounding-with-cast_none).
 - `mask` (`MaskSSA | None`): Selects the source positions to convert. The default
   `None` enables all mask positions. The conversion fills unselected destination
   positions with zero. When packing 4-bit values, the even positions of a mask
   for 128 source elements select the pairs. You can also create a mask with
   `dtype=tla.UInt32`. Each of its 64 positions selects one pair.
+- `length` (`_Sentinel | None`): Optional keyword-only parameter. Use
+  `tla.arch.VLx2` to convert one full `Int32` or `Float32` register to double-VL `Int64`. Defaults to `None`.
 
 Constraints:
 
-- Use a type pair from the supported conversions and choose the modes in the
-  table for that direction. Invalid combinations raise a compile-time error.
+- With a full `Int32` source, `to(tla.Int64, params, length=tla.arch.VLx2)`
+  sign-extends all 64 lanes and requires `CAST_NONE`.
+- With a double-VL `Int64` source, `to(tla.Float32, params, length=None)`
+  returns a single-VL `Float32` result with 64 lanes. Supported rounding
+  modes are `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`,
+  `CAST_CEIL`, and `CAST_TRUNC`.
+- `Float32` to double-VL `Int64` and double-VL `Int64` to `Int32` require `SAT` or
+  `NOSAT`. The other double-VL conversions use `SatMode.UNKNOWN`. All double-VL
+  conversions require `RegSlot.ZERO` and an explicit mask must have 64 lanes.
+- Avoid widening `Int32` to double-VL `Int64` inside a runtime loop
+  with CANN 9.2.0. BiSheng can report `Unsupported Inst must be hoisted`
+  when compiling this pattern.
+- Use a type pair from the supported conversions and choose the modes in
+  [Allowed modes by conversion](#allowed-modes-by-conversion). Invalid
+  combinations raise a compile-time error.
 - Call in `tla.vec.func(mode="simd")` inside a `@tla.kernel` function.
   For scalar conversions in SIMT mode, use `Numeric.to`.
 
-In this `@tla.kernel` example, `i16_ub` holds 128 `Int16` elements
-and `fp32_ub` holds 64 `Float32` elements. Both tensors are in UB.
+In this `@tla.kernel` example, `i16_ub` holds 128 `Int16` elements and `fp32_ub` holds 64 `Float32` elements. Both tensors are in UB.
 
 Example:
 

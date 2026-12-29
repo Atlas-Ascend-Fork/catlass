@@ -40,7 +40,7 @@ using namespace tla;
 struct GroupedGemmFinalizeRoutingOptions : public GroupedGemmOptions {
     const std::string HELPER =
         "problem_count m n k trans_b group_list_type enable_bias batch data_parallel_size enable_shared_input "
-        "shared_input_weight shared_input_offset quant_type [device_id]]]";
+        "shared_input_weight shared_input_offset quant_type [device_id]";
 
     uint32_t transB{0};
     uint32_t batchSize{0};
@@ -77,33 +77,43 @@ struct GroupedGemmFinalizeRoutingOptions : public GroupedGemmOptions {
         };
 
         if (argc > static_cast<uint32_t>(ArgsIndex::ARGS_MAX) ||
-            argc < static_cast<uint32_t>(ArgsIndex::QUANT_TYPE_INDEX)) {
+            argc <= static_cast<uint32_t>(ArgsIndex::QUANT_TYPE_INDEX)) {
             std::cerr << TOSTRING(CATLASS_EXAMPLE_NAME) << " " << HELPER << std::endl;
             return -1;
         }
-        problemCount = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::GROUP_COUNT)]);
-        problemShape.m() = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::M_INDEX)]);
-        problemShape.n() = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::N_INDEX)]);
-        problemShape.k() = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::K_INDEX)]);
+        const int groups = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::GROUP_COUNT)]);
+        const int m = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::M_INDEX)]);
+        const int n = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::N_INDEX)]);
+        const int k = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::K_INDEX)]);
+        const int batch = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::BATCH_INDEX)]);
+        const int dp = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::DATA_PARALLEL_SIZE_INDEX)]);
+        const int sharedOffset = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::SHARED_INPUT_OFFSET_INDEX)]);
+        if (groups <= 0 || m <= 0 || n <= 0 || k <= 0 || batch <= 0 || dp <= 0) {
+            std::cerr << "problem_count, m, n, k, batch and data_parallel_size must be positive" << std::endl;
+            return -1;
+        }
+        problemCount = groups;
+        problemShape.m() = m;
+        problemShape.n() = n;
+        problemShape.k() = k;
         transB = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::TRANS_B_INDEX)]);
         enableBias = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::ENABLE_BIAS)]);
         groupListType = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::GROUP_LIST_TYPE_INDEX)]);
-        batchSize = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::BATCH_INDEX)]);
-        dataParallelSize = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::DATA_PARALLEL_SIZE_INDEX)]);
+        batchSize = batch;
+        dataParallelSize = dp;
         enableSharedInput = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::ENABLE_SHARED_INPUT_INDEX)]);
         sharedInputWeight = std::atof(argv[static_cast<uint32_t>(ArgsIndex::SHARED_INPUT_WEIGHT_INDEX)]);
-        sharedInputOffset = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::SHARED_INPUT_OFFSET_INDEX)]);
+        sharedInputOffset = sharedOffset;
         quantDataType = std::string(argv[static_cast<uint32_t>(ArgsIndex::QUANT_TYPE_INDEX)]);
 
         if (argc == static_cast<uint32_t>(ArgsIndex::ARGS_MAX)) {
             deviceId = std::atoi(argv[static_cast<uint32_t>(ArgsIndex::DEVICE_ID_INDEX)]);
         }
 
-        if (dataParallelSize == 0) {
-            std::cerr << "Invalid data_parallel_size: must not be 0" << std::endl;
+        if (enableSharedInput && (sharedOffset < 0 || batch / dp == 0 || sharedOffset > batch - batch / dp)) {
+            std::cerr << "shared_input_offset and shared input row count must fit within batch" << std::endl;
             return -1;
         }
-
         if (quantDataTypes.end() == std::find(quantDataTypes.begin(), quantDataTypes.end(), quantDataType)) {
             std::cerr << "Invalid quantData type: " << quantDataType << std::endl;
             return -1;
@@ -329,7 +339,13 @@ void MxGroupedMatmulFinalizeRouting(Options const& options)
     // GemmGroupedAswtTailSplitSwizzle: 滚动核分配 + 窗口调度，支持尾块拆分。
     auto aicCoreNum = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
 
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3511
+    using ArchTag = Arch::Ascend950NX_RZ;
+#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 3512
+    using ArchTag = Arch::Ascend950NX_ZR;
+#else
     using ArchTag = Arch::Ascend950;
+#endif
     constexpr bool enableUnitFlag = true;
     using DispatchPolicy = Gemm::MmadMx<ArchTag, enableUnitFlag>;
 
@@ -342,7 +358,12 @@ void MxGroupedMatmulFinalizeRouting(Options const& options)
 
     using TileCopy = Gemm::Tile::PackedMxTileCopyTlaToUB<
         ArchTag, ElementA, LayoutTagA, ElementB, LayoutTagB, ElementMxScale, decltype(layoutMxScaleA), ElementMxScale,
-        decltype(layoutMxScaleB), ElementC, LayoutTagC, ElementBias, Gemm::Tile::CopyL0CToUBMode::SPLIT_M>;
+        decltype(layoutMxScaleB), ElementC, LayoutTagC, ElementBias,
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512)
+        Gemm::Tile::CopyL0CToUBMode::NO_SPLIT>;
+#else
+        Gemm::Tile::CopyL0CToUBMode::SPLIT_M>;
+#endif
     using BlockMmad = Gemm::Block::BlockMmadMxFinalizeRoutingTla<
         DispatchPolicy, L1TileShape, L0TileShape, ElementA, ElementB, ElementC, ElementBias, TileCopy>;
     constexpr uint32_t UB_STAGES = 1;

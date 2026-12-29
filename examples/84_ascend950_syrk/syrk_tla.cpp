@@ -38,7 +38,7 @@ CATLASS_GLOBAL __mix__(1, 2) void SyrkKernel(typename Kernel::Params params)
     kernel(params);
 }
 
-static void Run(const Options& options)
+static int Run(const Options& options)
 {
     aclrtStream stream{nullptr};
 
@@ -99,10 +99,17 @@ static void Run(const Options& options)
 
     using L1TileShape = Shape<Int<256>, Int<256>, Int<128>>;
     using L0TileShape = Shape<Int<256>, Int<256>, Int<64>>;
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3511
+    using ArchTag = Arch::Ascend950NX_RZ;
+#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 3512
+    using ArchTag = Arch::Ascend950NX_ZR;
+#else
+    using ArchTag = Arch::Ascend950;
+#endif
 
     // BlockMmad dual-writes float P / P^T into GM workspace; AIV applies AXPBY.
-    using BlockMmad = Gemm::Block::BlockMmadSyrkTla<L1TileShape, L0TileShape, ElementX, ElementP>;
-    using BlockEpilogue = Epilogue::Block::BlockEpilogueSyrkAxpby<Arch::Ascend950, ElementY, ElementD>;
+    using BlockMmad = Gemm::Block::BlockMmadSyrkTla<L1TileShape, L0TileShape, ElementX, ElementP, ArchTag>;
+    using BlockEpilogue = Epilogue::Block::BlockEpilogueSyrkAxpby<ArchTag, ElementY, ElementD>;
 
     using BlockScheduler = Gemm::Block::SyrkBlockScheduler;
     using MatmulKernel = Gemm::Kernel::BasicSyrkWorkspaceTla<BlockMmad, BlockEpilogue, BlockScheduler>;
@@ -115,8 +122,11 @@ static void Run(const Options& options)
                                                deviceD, options.alpha,      options.beta, aicCoreUsed};
     if (!MatmulKernel::CanImplement(arguments)) {
         std::cerr << "MatmulKernel can not implement the arguments: m must equal n." << std::endl;
+        ACL_CHECK(aclrtFree(deviceX));
+        ACL_CHECK(aclrtFree(deviceY));
+        ACL_CHECK(aclrtFree(deviceD));
         releaseAclEarly();
-        return;
+        return 1;
     }
 
     size_t sizeWorkspace = MatmulKernel::GetWorkspaceSize(arguments);
@@ -124,7 +134,11 @@ static void Run(const Options& options)
         ACL_CHECK(aclrtMalloc(reinterpret_cast<void**>(&deviceWorkspace), sizeWorkspace, ACL_MEM_MALLOC_HUGE_FIRST));
     }
     auto params = MatmulKernel::ToUnderlyingArguments(arguments, deviceWorkspace);
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512)
+    SyrkKernel<MatmulKernel><<<aicCoreUsed, 0, stream>>>(params);
+#else
     SyrkKernel<MatmulKernel><<<aicCoreUsed, nullptr, stream>>>(params);
+#endif
     ACL_CHECK(aclrtSynchronizeStream(stream));
 
     std::vector<bfloat16> hostD(lenY);
@@ -158,6 +172,7 @@ static void Run(const Options& options)
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(options.deviceId));
     ACL_CHECK(aclFinalize());
+    return errorIndices.empty() ? 0 : 1;
 }
 
 int main(int argc, const char** argv)
@@ -166,6 +181,9 @@ int main(int argc, const char** argv)
     if (options.Parse(argc, argv) != 0) {
         return -1;
     }
-    Run(options);
-    return 0;
+    if (std::atoi(argv[1]) <= 0 || std::atoi(argv[2]) <= 0 || (argc >= 6 && std::atoi(argv[3]) <= 0)) {
+        std::cerr << "m, k and batch must be positive" << std::endl;
+        return 1;
+    }
+    return Run(options);
 }

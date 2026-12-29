@@ -9,8 +9,8 @@
  */
 
 // Lower the TLA scalar ops that have no MLIR op of their own: the scalar unit's
-// conversion instructions, data synchronization barriers, cache maintenance, CTRL
-// and AR access.
+// conversion instructions, GM scalar atomics, data synchronization barriers,
+// cache maintenance, CTRL and AR access.
 //
 // Why these need a lowering at all, when tla.sqrt does not: math.sqrt and
 // math.absf are ordinary MLIR ops the backend selects, so the frontend emits
@@ -45,15 +45,28 @@
 // AR is a vector-unit register, so bc/Vector/ar_spr.cpp, declared AIV rather
 // than AIC_OR_AIV.
 //
-// Addressed DCCI takes an i64 byte address from the existing pointer lowering.
+// Addressed DCCI takes an i64 byte address from the existing pointer lowering
+// and selects the GM or UB intrinsic.
 // DCI uses an inline bitcode helper.
 
 #include "PassesCommon.h"
 #include "PassesInternal.h"
 
+#include "mlir/IR/Matchers.h"
+#include "llvm/Support/DivisionByConstantInfo.h"
+
+#include <cstdint>
+#include <string>
+
 namespace tla {
 
 namespace {
+
+// Set by the frontend on the final unsigned division of a constant-divisor
+// ceil_div. The value is (lhs + divisor - 1), which fits unsigned i32, and the
+// divisor is a non-zero signless i32 constant. Only ops carrying this marker
+// are rewritten below, so ordinary arith.divui code generation is unchanged.
+static constexpr StringLiteral kCeilDivFastDivAttrName = "tla.ceil_div_fast_div";
 
 static void lowerCtrlAccess(ModuleOp module)
 {
@@ -182,6 +195,36 @@ static StringRef scalarBitOpCallee(StringRef mode)
         .Default(StringRef());
 }
 
+static void lowerScalarBfind(ModuleOp module, ScalarBfindOp op)
+{
+    OpBuilder builder(op);
+    Location loc = op.getLoc();
+    Type i64 = builder.getI64Type();
+    bool isUnsigned = op.getIsUnsigned();
+    Value input = op.getValue();
+    if (input.getType().isInteger(32)) {
+        if (isUnsigned)
+            input = builder.create<arith::ExtUIOp>(loc, i64, input);
+        else
+            input = builder.create<arith::ExtSIOp>(loc, i64, input);
+    }
+
+    StringRef callee = isUnsigned ? scalarBitOpCallee("clz") : "_mlir_ciface_sflbits";
+    auto helper = getOrCreateHelper(module, callee, TypeRange{i64}, TypeRange{i64});
+    Value count = builder.create<func::CallOp>(loc, helper, ValueRange{input}).getResult(0);
+    // CLZ counts from bit 63, so zero already yields 63 - 64 = -1.
+    // SFLBITS skips bit 63 and reports -1 when all bits match the sign.
+    Value top = builder.create<arith::ConstantIntOp>(loc, isUnsigned ? 63 : 62, 64);
+    Value index = builder.create<arith::SubIOp>(loc, top, count);
+    if (!isUnsigned) {
+        Value missing = builder.create<arith::ConstantIntOp>(loc, -1, 64);
+        Value noMatch = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, count, missing);
+        index = builder.create<arith::SelectOp>(loc, noMatch, missing, index);
+    }
+    op.getResult().replaceAllUsesWith(builder.create<arith::TruncIOp>(loc, builder.getI32Type(), index));
+    op.erase();
+}
+
 // tla.scalar_fast_div_divisor width -> bitcode helper pair. The two results
 // are produced by two scalar helpers rather than one packed struct: a
 // multi-result func.call lowers to a struct return, which does not survive the
@@ -217,6 +260,113 @@ static StringRef scalarSimdFastDivCallee(mlir::Type dividendType)
     return StringRef();
 }
 
+// Signless carrier the device ABI uses. A uiN operand is either the frontend's
+// unrealized cast from a signless constant, or a value we cast here. The
+// helper symbol still encodes signedness (s32 vs u32).
+static Value asSignlessAtomicOperand(OpBuilder& builder, Location loc, Value value)
+{
+    auto integer = dyn_cast<IntegerType>(value.getType());
+    if (!integer || integer.isSignless())
+        return value;
+    if (auto cast = value.getDefiningOp<UnrealizedConversionCastOp>()) {
+        if (cast.getNumOperands() == 1) {
+            Value source = cast.getOperand(0);
+            auto sourceInt = dyn_cast<IntegerType>(source.getType());
+            if (sourceInt && sourceInt.isSignless() && sourceInt.getWidth() == integer.getWidth())
+                return source;
+        }
+    }
+    return builder.create<UnrealizedConversionCastOp>(loc, builder.getIntegerType(integer.getWidth()), value)
+        .getResult(0);
+}
+
+static std::string scalarAtomicSuffix(Type type)
+{
+    if (type.isF32())
+        return "f32";
+    auto integer = dyn_cast<IntegerType>(type);
+    if (!integer || (integer.getWidth() != 32 && integer.getWidth() != 64))
+        return {};
+    if (integer.isSigned())
+        return {};
+    if (integer.getWidth() == 32)
+        return integer.isUnsigned() ? "u32" : "s32";
+    return integer.isUnsigned() ? "u64" : "s64";
+}
+
+// The call is not Pure. Repeated updates of the same address must stay
+// distinct through the CSE pass that follows this one.
+static LogicalResult lowerOneScalarAtomic(
+    Operation* op, Value address, ValueRange values, Type resultType, StringRef callee)
+{
+    if (!address.getType().isInteger(64))
+        return op->emitOpError("address must already be an i64 byte address");
+    if (callee.empty())
+        return op->emitOpError() << "unsupported scalar atomic type " << resultType;
+
+    OpBuilder builder(op);
+    Location loc = op->getLoc();
+    SmallVector<Type, 4> operandTypes;
+    SmallVector<Value, 4> operands;
+    operandTypes.push_back(builder.getI64Type());
+    operands.push_back(address);
+    for (Value value : values) {
+        Value storage = asSignlessAtomicOperand(builder, loc, value);
+        operandTypes.push_back(storage.getType());
+        operands.push_back(storage);
+    }
+    Type resultStorage = resultType;
+    if (auto integer = dyn_cast<IntegerType>(resultType))
+        resultStorage = builder.getIntegerType(integer.getWidth());
+
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    func::FuncOp declaration =
+        getOrCreateHelper(module, callee, operandTypes, TypeRange{resultStorage}, hivm::TFuncCoreType::AIC_OR_AIV);
+    auto call = builder.create<func::CallOp>(loc, declaration, operands);
+    Value lowered = call.getResult(0);
+    if (!op->getResult(0).use_empty() && lowered.getType() != resultType)
+        lowered = builder.create<UnrealizedConversionCastOp>(loc, resultType, lowered).getResult(0);
+    op->getResult(0).replaceAllUsesWith(lowered);
+    op->erase();
+    return success();
+}
+
+static LogicalResult lowerScalarAtomics(ModuleOp module)
+{
+    SmallVector<Operation*, 8> atomics;
+    module.walk([&](Operation* op) {
+        if (isa<ArchAtomicCasOp, ArchAtomicMaxOp, ArchAtomicMinOp>(op))
+            atomics.push_back(op);
+    });
+    for (Operation* op : atomics) {
+        if (auto cas = dyn_cast<ArchAtomicCasOp>(op)) {
+            auto integer = dyn_cast<IntegerType>(cas.getValue().getType());
+            if (!integer || !integer.isUnsigned() || (integer.getWidth() != 32 && integer.getWidth() != 64))
+                return cas.emitOpError() << "unsupported scalar atomic type " << cas.getValue().getType();
+            StringRef callee =
+                integer.getWidth() == 32 ? "_mlir_ciface_tla_atomic_cas_u32" : "_mlir_ciface_tla_atomic_cas_u64";
+            if (failed(lowerOneScalarAtomic(
+                    cas, cas.getPtr(), ValueRange{cas.getCompare(), cas.getValue()}, cas.getResult().getType(),
+                    callee)))
+                return failure();
+            continue;
+        }
+        bool isMax = isa<ArchAtomicMaxOp>(op);
+        Value value = isMax ? cast<ArchAtomicMaxOp>(op).getValue() : cast<ArchAtomicMinOp>(op).getValue();
+        Value address = isMax ? cast<ArchAtomicMaxOp>(op).getPtr() : cast<ArchAtomicMinOp>(op).getPtr();
+        Type resultType = op->getResult(0).getType();
+        std::string suffix = scalarAtomicSuffix(value.getType());
+        if (suffix.empty())
+            return op->emitOpError() << "unsupported scalar atomic type " << value.getType();
+        std::string callee =
+            (isMax ? std::string("_mlir_ciface_tla_atomic_max_") : std::string("_mlir_ciface_tla_atomic_min_")) +
+            suffix;
+        if (failed(lowerOneScalarAtomic(op, address, ValueRange{value}, resultType, callee)))
+            return failure();
+    }
+    return success();
+}
+
 static StringRef scalarSimdFastModCallee(mlir::Type dividendType)
 {
     if (dividendType.isInteger(32))
@@ -226,23 +376,81 @@ static StringRef scalarSimdFastModCallee(mlir::Type dividendType)
     return StringRef();
 }
 
-// tla.arch.dcci_cachelines target -> HIVM data cache kind. The op's verifier
-// rejects `ub`, so only the three domains the DSL exposes can reach this; HIVM
-// itself has the kind either way, which is why the guard below is a diagnostic
-// and not an unrepresentable case.
-static std::optional<hivm::DataCacheKind> dcciDataCacheKind(::DcciTarget target)
+// A constant-divisor ceil_div arrives as an unsigned i32 division of its
+// already-adjusted numerator, marked by kCeilDivFastDivAttrName. LLVM also
+// expands constant udiv, but on this target its add-correction sequence has
+// extra sub/extend/shift steps. Emit the shorter
+// (x + mulhi(x, magic)) >> shift form for odd divisors that LLVM's
+// full-width unsigned division algorithm flags as needing add correction.
+static std::optional<llvm::UnsignedDivisionByConstantInfo> ceilDivWideMagic(const APInt& divisor)
+{
+    if (divisor.isOne() || !divisor[0])
+        return std::nullopt;
+
+    auto info = llvm::UnsignedDivisionByConstantInfo::get(divisor);
+    if (!info.IsAdd)
+        return std::nullopt;
+    return info;
+}
+
+// Only the marked ceil_div divisions are touched. The marker is consumed here,
+// so an op the target cannot optimize is left as a normal arith.divui.
+static void lowerCeilDivConstantDivisor(ModuleOp module)
+{
+    SmallVector<arith::DivUIOp, 8> divisions;
+    module.walk([&](arith::DivUIOp op) {
+        if (op->hasAttr(kCeilDivFastDivAttrName))
+            divisions.push_back(op);
+    });
+
+    for (arith::DivUIOp op : divisions) {
+        APInt constant;
+        std::optional<llvm::UnsignedDivisionByConstantInfo> magic;
+        if (op.getType().isInteger(32) && matchPattern(op.getRhs(), m_ConstantInt(&constant))) {
+            // The frontend only produces a positive i32 literal here. Guard
+            // hand-written IR: a zero or out-of-range bit pattern is not a
+            // valid ceil_div divisor and stays on the backend path.
+            uint64_t divisor = constant.getZExtValue();
+            if (divisor > 0 && divisor <= INT32_MAX)
+                magic = ceilDivWideMagic(constant);
+        }
+        if (!magic) {
+            op->removeAttr(kCeilDivFastDivAttrName);
+            continue;
+        }
+
+        OpBuilder builder(op);
+        Location loc = op.getLoc();
+        Type i64Type = builder.getI64Type();
+        Value wide = builder.create<arith::ExtUIOp>(loc, i64Type, op.getLhs());
+        Value multiplier = builder.create<arith::ConstantIntOp>(loc, magic->Magic.getZExtValue(), 64);
+        Value product = builder.create<arith::MulIOp>(loc, wide, multiplier);
+        Value high = builder.create<arith::ShRUIOp>(loc, product, builder.create<arith::ConstantIntOp>(loc, 32, 64));
+        // ((wide - high) >> 1) + high equals (wide + high) >> 1. Both terms
+        // fit u32, so their sum fits in 33 bits.
+        Value corrected = builder.create<arith::AddIOp>(loc, wide, high);
+        Value quotient = builder.create<arith::ShRUIOp>(
+            loc, corrected, builder.create<arith::ConstantIntOp>(loc, magic->PostShift + 1, 64));
+        Value truncated = builder.create<arith::TruncIOp>(loc, op.getType(), quotient);
+        op.replaceAllUsesWith(truncated);
+        op.erase();
+    }
+}
+
+// tla.arch.dcci_cachelines target -> HIVM data cache kind.
+static hivm::DataCacheKind dcciDataCacheKind(::DcciTarget target)
 {
     switch (target) {
         case ::DcciTarget::all:
             return hivm::DataCacheKind::ALL;
+        case ::DcciTarget::ub:
+            return hivm::DataCacheKind::UB;
         case ::DcciTarget::gm_l2:
             return hivm::DataCacheKind::OUT;
         case ::DcciTarget::st_atomic:
             return hivm::DataCacheKind::ATOMIC;
-        case ::DcciTarget::ub:
-            break;
     }
-    return std::nullopt;
+    llvm_unreachable("unknown DCCI target");
 }
 
 // AR is a vector-unit register, and its helpers are in the vector meta-op
@@ -305,6 +513,34 @@ static LogicalResult lowerScalarICacheOps(ModuleOp module)
     return success();
 }
 
+static LogicalResult lowerProgramCounterOps(ModuleOp module)
+{
+    SmallVector<ArchGetProgramCounterOp, 4> pcOps;
+    module.walk([&](ArchGetProgramCounterOp op) { pcOps.push_back(op); });
+    for (ArchGetProgramCounterOp op : pcOps) {
+        if (!hasC310TargetAttrs(module)) {
+            op->emitOpError("requires an Ascend 950 target");
+            return failure();
+        }
+        auto func = op->getParentOfType<func::FuncOp>();
+        auto issuer = func ? func->getAttrOfType<hivm::TFuncCoreTypeAttr>(hivm::TFuncCoreTypeAttr::name) : nullptr;
+        if (!issuer || (issuer.getFuncCoreType() != hivm::TFuncCoreType::AIV &&
+                        issuer.getFuncCoreType() != hivm::TFuncCoreType::AIC)) {
+            op->emitOpError("requires a lowered scalar AIC or AIV function");
+            return failure();
+        }
+        auto core = issuer.getFuncCoreType();
+        StringRef callee = core == hivm::TFuncCoreType::AIV ? "_mlir_ciface_tla_get_program_counter_aiv" :
+                                                              "_mlir_ciface_tla_get_program_counter_aic";
+        auto helper = getOrCreateHelper(module, callee, {}, op->getResultTypes(), core);
+        OpBuilder builder(op);
+        auto call = builder.create<func::CallOp>(op.getLoc(), helper, ValueRange{});
+        op.replaceAllUsesWith(call.getResult(0));
+        op.erase();
+    }
+    return success();
+}
+
 class TlaLowerScalarOpsPass : public PassWrapper<TlaLowerScalarOpsPass, OperationPass<ModuleOp>> {
 public:
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TlaLowerScalarOpsPass)
@@ -319,7 +555,7 @@ public:
     }
     StringRef getDescription() const override
     {
-        return "Lower TLA scalar conversion, cache maintenance, CTRL, AR and trap operations";
+        return "Lower TLA scalar conversion, GM atomics, cache maintenance, CTRL, AR, trap and NOP operations";
     }
 
     void getDependentDialects(DialectRegistry& registry) const override
@@ -332,7 +568,12 @@ public:
         ModuleOp module = getOperation();
         if (failed(lowerScalarICacheOps(module)))
             return signalPassFailure();
+        if (failed(lowerScalarAtomics(module)))
+            return signalPassFailure();
+        if (failed(lowerProgramCounterOps(module)))
+            return signalPassFailure();
         lowerCtrlAccess(module);
+        lowerCeilDivConstantDivisor(module);
 
         SmallVector<::tla::ScalarRoundCastOp, 8> roundCasts;
         module.walk([&](::tla::ScalarRoundCastOp op) { roundCasts.push_back(op); });
@@ -345,6 +586,26 @@ public:
             }
             if (failed(replaceWithHelperCall(op, callee)))
                 return signalPassFailure();
+        }
+
+        SmallVector<::tla::NopOp, 8> nops;
+        module.walk([&](::tla::NopOp op) { nops.push_back(op); });
+        for (::tla::NopOp op : nops) {
+            int64_t count = op.getCount();
+            if (count <= 0) {
+                op.erase();
+                continue;
+            }
+            OpBuilder builder(op);
+            Location loc = op.getLoc();
+            auto pipeAll = hivm::PipeAttr::get(builder.getContext(), hivm::PIPE::PIPE_ALL);
+            builder.create<hivm::PipeBarrierOp>(loc, pipeAll);
+            func::FuncOp declaration = getOrCreateHelper(module, "_mlir_ciface_tla_nop", {}, {});
+            for (int64_t i = 0; i < count; ++i) {
+                builder.create<func::CallOp>(loc, declaration, ValueRange{});
+            }
+            builder.create<hivm::PipeBarrierOp>(loc, pipeAll);
+            op.erase();
         }
 
         SmallVector<::tla::DataSyncBarrierOp, 8> dataSyncBarriers;
@@ -419,19 +680,29 @@ public:
             op.erase();
         }
 
+        SmallVector<::tla::ArchDcciUbCachelineOp, 8> ubCachelines;
+        module.walk([&](::tla::ArchDcciUbCachelineOp op) { ubCachelines.push_back(op); });
+        for (::tla::ArchDcciUbCachelineOp op : ubCachelines) {
+            OpBuilder builder(op);
+            Location loc = op.getLoc();
+            auto pointerType =
+                LLVM::LLVMPointerType::get(builder.getContext(), static_cast<unsigned>(hivm::AddressSpace::UB));
+            Value pointer = builder.create<LLVM::IntToPtrOp>(loc, pointerType, op.getAddress());
+            Value mode =
+                builder.create<arith::ConstantIntOp>(loc, static_cast<int64_t>(hivm::DCCIMode::SINGLE_CACHE_LINE), 64);
+            Value kind = builder.create<arith::ConstantIntOp>(loc, static_cast<int64_t>(hivm::DataCacheKind::UB), 64);
+            builder.create<hivm::DCCIDstUBInstrOp>(loc, pointer, mode, kind);
+            op.erase();
+        }
+
         // One whole dcache domain. This one needs no bitcode: with no address to
         // pass there is nothing for hivm.dcci's memref operand to describe.
         SmallVector<::tla::ArchDcciCachelinesOp, 8> dcciDomains;
         module.walk([&](::tla::ArchDcciCachelinesOp op) { dcciDomains.push_back(op); });
         for (::tla::ArchDcciCachelinesOp op : dcciDomains) {
-            std::optional<hivm::DataCacheKind> kind = dcciDataCacheKind(op.getTarget());
-            if (!kind) {
-                // The verifier rejects `ub`; this guards hand-written IR.
-                op.emitOpError() << "unsupported target \"" << ::stringifyDcciTarget(op.getTarget()) << "\"";
-                return signalPassFailure();
-            }
+            hivm::DataCacheKind kind = dcciDataCacheKind(op.getTarget());
             OpBuilder builder(op);
-            builder.create<hivm::DCCIOp>(op.getLoc(), hivm::DCCIMode::ALL_CACHE_LINES, *kind, /*ptr=*/Value());
+            builder.create<hivm::DCCIOp>(op.getLoc(), hivm::DCCIMode::ALL_CACHE_LINES, kind, /*ptr=*/Value());
             op->erase();
         }
 
@@ -490,6 +761,8 @@ public:
             if (failed(replaceWithHelperCall(op, "_mlir_ciface_tla_clear_ar", hivm::TFuncCoreType::AIV)))
                 return signalPassFailure();
         }
+
+        module.walk([&](ScalarBfindOp op) { lowerScalarBfind(module, op); });
 
         SmallVector<::tla::ScalarBitOp, 8> bitOps;
         module.walk([&](::tla::ScalarBitOp op) { bitOps.push_back(op); });

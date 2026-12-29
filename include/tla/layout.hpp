@@ -474,7 +474,7 @@ CATLASS_HOST_DEVICE constexpr auto MakeLayout(T const& rows, U const& cols)
     if constexpr (is_same_v<LayoutTag, Catlass::layout::VectorLayout>) {
         return MakeLayout(MakeShape(cols), MakeStride(Int<1>{}), MakeShape(cols));
     } else if constexpr (is_same_v<LayoutTag, Catlass::layout::RowMajor>) {
-#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 9201 || CATLASS_ARCH == 9202))
+#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512))
         if constexpr (is_same_v<Element, float4_e2m1x2_t> || is_same_v<Element, float4_e1m2x2_t>) {
             return MakeLayout(
                 MakeShape(rows, cols), MakeStride((int64_t)RoundUp(cols, 2), Int<1>{}), MakeShape(rows, cols));
@@ -482,7 +482,7 @@ CATLASS_HOST_DEVICE constexpr auto MakeLayout(T const& rows, U const& cols)
 #endif
         return MakeLayout(MakeShape(rows, cols), MakeStride((int64_t)cols, Int<1>{}), MakeShape(rows, cols));
     } else if constexpr (is_same_v<LayoutTag, Catlass::layout::ColumnMajor>) {
-#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 9201 || CATLASS_ARCH == 9202))
+#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512))
         if constexpr (is_same_v<Element, float4_e2m1x2_t> || is_same_v<Element, float4_e1m2x2_t>) {
             return MakeLayout(
                 MakeShape(rows, cols), MakeStride(Int<1>{}, (int64_t)RoundUp(rows, 2)), MakeShape(rows, cols));
@@ -543,7 +543,7 @@ CATLASS_HOST_DEVICE constexpr auto MakeLayout(T const& rows, U const& cols)
     }
 }
 
-#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 9201 || CATLASS_ARCH == 9202))
+#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512))
 template <class Element, class LayoutTag, bool isMxScaleB, class T, class U>
 CATLASS_HOST_DEVICE constexpr auto MakeMxScaleLayout(T const& rows, U const& cols)
 {
@@ -781,6 +781,23 @@ struct iszN<
          stride<1, 0>(Layout{}) == 1 && stride<0, 1>(Layout{}) == ELE_NUM_PER_FRACTAL);
 };
 
+template <class Layout, class Enable1 = void, class Enable2 = void>
+struct isL0C {
+    static bool const value = false;
+};
+
+template <class Layout>
+struct isL0C<
+    Layout, std::enable_if_t<Layout::depth == 2 && Layout::rank == 2>,
+    std::enable_if_t<
+        rank_v<decltype(shape<0>(Layout{}))> == 2 && rank_v<decltype(shape<1>(Layout{}))> == 2 &&
+        rank_v<decltype(stride<0>(Layout{}))> == 2 && rank_v<decltype(stride<1>(Layout{}))> == 2>> {
+    static constexpr uint32_t FRACTAL_DIM = Catlass::C0_NUM_PER_FRACTAL;
+    static bool const value = shape<0, 0>(Layout{}) == FRACTAL_DIM && shape<1, 0>(Layout{}) == FRACTAL_DIM &&
+                              stride<0, 0>(Layout{}) == FRACTAL_DIM &&
+                              stride<0, 1>(Layout{}) == FRACTAL_DIM * FRACTAL_DIM && stride<1, 0>(Layout{}) == 1;
+};
+
 /*
 For matmul m axis is not c0 Aligned.
 Exp: oriShape(m, k) : (127, 256)
@@ -833,7 +850,7 @@ struct isnZ<
          stride<0, 0>(Layout{}) == 1 && stride<1, 1>(Layout{}) == ELE_NUM_PER_FRACTAL);
 };
 
-#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 9201 || CATLASS_ARCH == 9202))
+#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512))
 template <class Element, class Layout, class Enable1 = void, class Enable2 = void>
 struct isMxScaleForRowMajorA {
     static bool const value = false;

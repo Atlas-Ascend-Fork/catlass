@@ -19,20 +19,40 @@
 #include "catlass/gemm/tile/copy_l1_to_l0b.hpp"
 #include "catlass/epilogue/tile/tile_copy.hpp"
 
+template <LayoutTag SrcLayout, typename T>
+CATLASS_DEVICE void copyGMToL1SmallC0(
+    memref_t<__gm__ T, 2>* src, memref_t<__cbuf__ T, 1>* dst, const TensorDesc& srcDesc, int64_t gmCachePolicy)
+{
+    // One group is a row or a column. ND2NZ counts each packed FP4 pair as one byte.
+    constexpr bool rowMajor = SrcLayout == LayoutTag::RowMajor;
+    constexpr uint32_t elementsPerUnit = Catlass::SizeOfBits<T>::value == 4 ? 2 : 1;
+    uint32_t groups = rowMajor ? srcDesc.originShape0 : srcDesc.originShape1;
+    uint32_t width = (rowMajor ? srcDesc.originShape1 : srcDesc.originShape0) / elementsPerUnit;
+    uint64_t pitch = static_cast<uint64_t>(rowMajor ? srcDesc.stride0 : srcDesc.stride1) / elementsPerUnit;
+    // On Ascend 950, Nd2NzParams uses uint32_t for dValue and uint64_t for srcDValue.
+    AscendC::Nd2NzParams params{
+        1, static_cast<uint16_t>(groups), width, 0, pitch, static_cast<uint16_t>(CEIL_FACTOR(groups, 16)), 1, 0};
+    auto gm = makeGlobalTensor(basePtr(src), gmCachePolicy);
+    AscendC::LocalTensor<T> l1(AscendC::TPosition::A1, localAddr(dst), elementCount(dst));
+    AscendC::DataCopy<T, true>(l1, gm, params);
+}
+
 template <class ArchTag, LayoutTag SrcLayout, LayoutTag DstLayout, typename T, typename... BatchArgs>
 CATLASS_DEVICE void copyGMToL1(
     memref_t<__gm__ T, 2>* src, memref_t<__cbuf__ T, 1>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
     int64_t gmCachePolicy, BatchArgs... batchArgs)
 {
-    // Every route here is served by one TileCopyTla specialization: the tag
-    // selects both the layout constructor (makeGMTensor / makeL1Tensor) and the
-    // copy. VectorLayout is the flat case -- both endpoints come out rank-1
-    // (VectorLayout), which is exactly what the VectorLayout specialization in
-    // copy_gm_to_l1.hpp matches. The gemv A operand is that same flat route.
-    auto srcTensor = makeGMTensor<SrcLayout, T>(src, srcDesc, gmCachePolicy);
-    auto dstTensor = makeL1Tensor<DstLayout, T>(dst, dstDesc);
-    Catlass::Gemm::Tile::TileCopyTla<ArchTag, decltype(srcTensor), decltype(dstTensor)>{}(
-        dstTensor, srcTensor, batchArgs...);
+    if constexpr (DstLayout == LayoutTag::zNSmallC0 || DstLayout == LayoutTag::nZSmallC0) {
+        static_assert(sizeof...(batchArgs) == 0, "SmallC0 copies one matrix");
+        copyGMToL1SmallC0<SrcLayout, T>(src, dst, srcDesc, gmCachePolicy);
+    } else {
+        // The layout constructors select the TileCopyTla specialization, including
+        // the rank-1 VectorLayout route used by the gemv A operand.
+        auto srcTensor = makeGMTensor<SrcLayout, T>(src, srcDesc, gmCachePolicy);
+        auto dstTensor = makeL1Tensor<DstLayout, T>(dst, dstDesc);
+        Catlass::Gemm::Tile::TileCopyTla<ArchTag, decltype(srcTensor), decltype(dstTensor)>{}(
+            dstTensor, srcTensor, batchArgs...);
+    }
 }
 
 // VL GM→L1 pad ABI (padEnable==0 → two-arg exact). Whitelist: _COPY_PAD_GM_L1_SAFE_DTYPES.
@@ -100,74 +120,116 @@ CATLASS_DEVICE void copyGMToL1VectorPad(
     }
 }
 
+template <LayoutTag SrcLayout, LayoutTag DstLayout, typename T, typename DstMemref>
+CATLASS_DEVICE void copySmallC0ToL0(
+    memref_t<__cbuf__ T, 1>* src, DstMemref* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc)
+{
+    constexpr bool fromColumns = SrcLayout == LayoutTag::nZSmallC0;
+    constexpr bool toL0B = DstLayout == LayoutTag::nZ;
+    constexpr bool transpose = fromColumns || toL0B;
+    constexpr bool packed = Catlass::SizeOfBits<T>::value == 4;
+    static_assert(!(fromColumns && toL0B), "L0B always transposes the expanded rows");
+    static_assert(!packed || !transpose, "A byte transpose cannot repack FP4 pairs");
+    using LoadT = std::conditional_t<packed || std::is_same_v<T, bool>, uint8_t, T>;
+
+    // Interpret each compact group as one position with four channels. After
+    // transposition the position axis occupies the C0 dimension of a fractal.
+    constexpr uint32_t alignment = transpose ? Catlass::BYTE_PER_C0 / sizeof(LoadT) : Catlass::C0_NUM_PER_FRACTAL;
+    uint32_t groups = fromColumns ? srcDesc.originShape1 : srcDesc.originShape0;
+    uint32_t padded = CEIL_FACTOR(groups, alignment);
+    // B32 transposes need all 16 rows defined. Three virtual rows supply zeros
+    // after the four real channels without increasing the L1 footprint.
+    constexpr uint8_t filterH = transpose && sizeof(LoadT) == 4 ? 4 : 1;
+    AscendC::LoadData3DParamsV2<LoadT> params{};
+    params.l1H = 1;
+    params.l1W = static_cast<uint16_t>(groups);
+    params.channelSize = 4;
+    params.padList[1] = static_cast<uint8_t>(padded - groups);
+    params.padList[3] = filterH - 1;
+    params.filterH = filterH;
+    params.filterW = 1;
+    params.strideH = params.strideW = 1;
+    params.dilationFilterH = params.dilationFilterW = 1;
+    params.mExtension = static_cast<uint16_t>(padded);
+    params.kExtension = 4 * filterH;
+    params.enTranspose = fromColumns;
+    params.enSmallK = false;
+
+    constexpr uint32_t elementsPerFractal = Catlass::BytesToElements<T>(Catlass::BYTE_PER_FRACTAL);
+    int64_t outerStride = toL0B ? dstDesc.stride1 : dstDesc.stride3;
+    uint16_t pitch = static_cast<uint16_t>(outerStride / elementsPerFractal);
+    AscendC::LocalTensor<LoadT> l1(AscendC::TPosition::A1, localAddr(src), elementCount(src));
+    constexpr auto position = toL0B ? AscendC::TPosition::B2 : AscendC::TPosition::A2;
+    AscendC::LocalTensor<LoadT> l0(position, localAddr(dst), elementCount(dst));
+    set_padding(0);
+    AscendC::SetLoadDataRepeatWithStride({0, 1, 0, pitch});
+    constexpr static AscendC::IsResetLoad3dConfig config{true, false};
+    AscendC::LoadDataWithStride<LoadT, config>(l0, l1, params);
+}
+
+template <typename T>
+CATLASS_DEVICE void copyGMToL1Strided(
+    memref_t<__gm__ T, 2>* src, memref_t<__cbuf__ T, 1>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
+    int64_t gmCachePolicy)
+{
+    const uint32_t rows = srcDesc.originShape0;
+    const uint32_t cols = srcDesc.originShape1;
+    if (rows == 0 || cols == 0)
+        return;
+    constexpr int64_t blockElements = Catlass::BYTE_PER_C0 / sizeof(T);
+    const AscendC::DataCopyParams params{
+        static_cast<uint16_t>(rows), static_cast<uint16_t>(cols / blockElements),
+        static_cast<uint16_t>(rows == 1 ? 0 : (srcDesc.stride0 - cols) / blockElements),
+        static_cast<uint16_t>(rows == 1 ? 0 : (dstDesc.stride0 - cols) / blockElements)};
+    auto source = makeGMTensor<LayoutTag::RowMajor, T>(src, srcDesc, gmCachePolicy);
+    auto dest = makeL1Tensor<LayoutTag::RowMajor, T>(dst, dstDesc);
+    AscendC::DataCopy(dest.data()[dest.layout()(dest.coord())], source.data()[source.layout()(source.coord())], params);
+}
+
 template <class ArchTag, LayoutTag SrcLayout, LayoutTag DstLayout, typename T>
 CATLASS_DEVICE void copyL1ToL0A(
     memref_t<__cbuf__ T, 1>* src, memref_t<__ca__ T, 1>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc)
 {
-    // Both endpoints are selected by tag, which is what lets the zN/nZ matrix
-    // forms and the flat VectorLayout gemv form share one helper: makeL1Tensor /
-    // makeL0ATensor build the tensors, and copy_l1_to_l0a.hpp matches on their
-    // shapes.
-    auto srcTensor = makeL1Tensor<SrcLayout, T>(src, srcDesc);
-    auto dstTensor = makeL0ATensor<DstLayout, T>(dst, dstDesc);
-    Catlass::Gemm::Tile::TileCopyTla<ArchTag, decltype(srcTensor), decltype(dstTensor)>{}(dstTensor, srcTensor);
+    if constexpr (SrcLayout == LayoutTag::zNSmallC0 || SrcLayout == LayoutTag::nZSmallC0) {
+        copySmallC0ToL0<SrcLayout, DstLayout, T>(src, dst, srcDesc, dstDesc);
+    } else {
+        auto srcTensor = makeL1Tensor<SrcLayout, T>(src, srcDesc);
+        auto dstTensor = makeL0ATensor<DstLayout, T>(dst, dstDesc);
+        Catlass::Gemm::Tile::TileCopyTla<ArchTag, decltype(srcTensor), decltype(dstTensor)>{}(dstTensor, srcTensor);
+    }
 }
 
 template <class ArchTag, LayoutTag SrcLayout, typename T>
 CATLASS_DEVICE void copyL1ToL0B(
     memref_t<__cbuf__ T, 1>* src, memref_t<__cb__ T, 1>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc)
 {
-    auto srcTensor = makeL1Tensor<SrcLayout, T>(src, srcDesc);
-    auto dstTensor = makeL0BTensor<LayoutTag::nZ, T>(dst, dstDesc);
-    Catlass::Gemm::Tile::TileCopyTla<ArchTag, decltype(srcTensor), decltype(dstTensor)>{}(dstTensor, srcTensor);
-}
-
-#if ((defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510))
-template <typename T>
-CATLASS_DEVICE void copyL1ToUB(
-    memref_t<__cbuf__ T, 1>* src, memref_t<__ubuf__ T, 1>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
-    int32_t blockCount, int32_t blockLen, int32_t srcGap, int32_t dstGap, int32_t aivId)
-{
-    auto srcTensor = makeL1Tensor<LayoutTag::VectorLayout, T>(src, srcDesc);
-    auto dstTensor = makeUBTensor<LayoutTag::VectorLayout, T>(dst, dstDesc);
-    auto source = srcTensor.data()[makeVectorTlaCoord(srcDesc)];
-    auto destination = dstTensor.data()[makeVectorTlaCoord(dstDesc)];
-    if (blockLen < 0)
-        blockLen = srcDesc.originShape1 * sizeof(T) / Catlass::BYTE_PER_C0;
-    if (blockCount == 0 || blockLen == 0)
-        return;
-    AscendC::DataCopyParams params{
-        static_cast<uint16_t>(blockCount), static_cast<uint16_t>(blockLen), static_cast<uint16_t>(srcGap),
-        static_cast<uint16_t>(dstGap)};
-    if (aivId == 0) {
-        AscendC::DataCopyL1ToUB<T, 0>(destination, source, params);
+    if constexpr (SrcLayout == LayoutTag::zNSmallC0) {
+        copySmallC0ToL0<SrcLayout, LayoutTag::nZ, T>(src, dst, srcDesc, dstDesc);
     } else {
-        AscendC::DataCopyL1ToUB<T, 1>(destination, source, params);
+        auto srcTensor = makeL1Tensor<SrcLayout, T>(src, srcDesc);
+        auto dstTensor = makeL0BTensor<LayoutTag::nZ, T>(dst, dstDesc);
+        Catlass::Gemm::Tile::TileCopyTla<ArchTag, decltype(srcTensor), decltype(dstTensor)>{}(dstTensor, srcTensor);
     }
 }
-#endif
 
-template <class ArchTag, typename ElementSrc, typename ElementDst>
+template <class ArchTag, LayoutTag Tag, typename ElementSrc, typename ElementDst>
 CATLASS_DEVICE void copyL1ToBias(
     memref_t<__cbuf__ ElementSrc, 1>* src, memref_t<__biasbuf__ ElementDst, 1>* dst, const TensorDesc& srcDesc,
-    const TensorDesc& dstDesc, int32_t blockCount, int32_t blockLen, int32_t srcGap, int32_t dstGap)
+    const TensorDesc& dstDesc)
 {
-    auto srcTensor = makeL1Tensor<LayoutTag::VectorLayout, ElementSrc>(src, srcDesc);
-    auto dstTensor = makeBiasTensor<LayoutTag::VectorLayout, ElementDst>(dst, dstDesc);
-    if (blockLen < 0) {
-        if constexpr (std::is_same_v<ElementSrc, ElementDst>) {
-            Catlass::Gemm::Tile::TileCopyTla<ArchTag, decltype(srcTensor), decltype(dstTensor)>{}(dstTensor, srcTensor);
-            return;
+    auto srcTensor = makeL1Tensor<Tag, ElementSrc>(src, srcDesc);
+    auto dstTensor = makeBiasTensor<Tag, ElementDst>(dst, dstDesc);
+    if constexpr (Tag == LayoutTag::RowMajor || std::is_same_v<ElementSrc, ElementDst>) {
+        Catlass::Gemm::Tile::TileCopyTla<ArchTag, decltype(srcTensor), decltype(dstTensor)>{}(dstTensor, srcTensor);
+    } else {
+        uint16_t blockLen = srcDesc.originShape1 * sizeof(ElementSrc) / Catlass::BYTE_PER_C0;
+        if (blockLen != 0) {
+            AscendC::DataCopyParams params{1, blockLen, 0, 0};
+            AscendC::DataCopy(
+                dstTensor.data()[tla::get<0>(dstTensor.coord())], srcTensor.data()[tla::get<0>(srcTensor.coord())],
+                params);
         }
-        blockLen = srcDesc.originShape1 * sizeof(ElementSrc) / Catlass::BYTE_PER_C0;
     }
-    if (blockCount == 0 || blockLen == 0)
-        return;
-    AscendC::DataCopyParams params{
-        static_cast<uint16_t>(blockCount), static_cast<uint16_t>(blockLen), static_cast<uint16_t>(srcGap),
-        static_cast<uint16_t>(dstGap)};
-    AscendC::DataCopy(
-        dstTensor.data()[makeVectorTlaCoord(dstDesc)], srcTensor.data()[makeVectorTlaCoord(srcDesc)], params);
 }
 
 // L0C holds fp32 MMAD accumulator; ElementDst may be f32/f16/bf16 (Ascend950 fixpipe).
@@ -361,6 +423,7 @@ CATLASS_DEVICE void copyL1ToL0BMx(
     Catlass::Gemm::Tile::TileCopyTla<ArchTag, decltype(srcTensor), decltype(dstTensor)>{}(
         dstTensor, srcTensor, scaleTensor);
 }
+
 #endif
 
 template <LayoutTag SrcLayout, LayoutTag DstLayout, typename T>
@@ -384,6 +447,7 @@ CATLASS_DEVICE void copyGMToL1Batch(
 }
 
 extern "C" {
+
 #if ((defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510))
 
 #define REGISTER_GM_TO_L1(LayoutSrc, LayoutDst, DType)                                                                \
@@ -441,24 +505,54 @@ REGISTER_GM_TO_L1_BATCH(ColMajorMxScaleB, nNMxScale, float8_e8m0_t)
             src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst));                                                      \
     }
 
-#define REGISTER_L1_TO_UB(DType)                                                                                     \
-    [aicore] __attribute__((always_inline)) void _mlir_ciface_copy_l1_VectorLayout_to_ub_VectorLayout_##DType(       \
+#define REGISTER_L1_TO_UB(SrcLayout, DstLayout, DType)                                                               \
+    [aicore] __attribute__((always_inline)) void _mlir_ciface_copy_l1_##SrcLayout##_to_ub_##DstLayout##_##DType(     \
         memref_t<__cbuf__ DType, 1>* src, memref_t<__ubuf__ DType, 1>* dst, DESC_ABI_PARAMS(src),                    \
-        DESC_ABI_PARAMS(dst), int32_t blockCount, int32_t blockLen, int32_t srcGap, int32_t dstGap, int32_t aivId)   \
+        DESC_ABI_PARAMS(dst), uint8_t subBlockId)                                                                    \
     {                                                                                                                \
-        copyL1ToUB(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), blockCount, blockLen, srcGap, dstGap, aivId); \
+        auto srcTensor = makeL1Tensor<LayoutTag::SrcLayout, DType>(src, TENSOR_DESC_12(src));                        \
+        auto dstTensor = makeUBTensor<LayoutTag::DstLayout, DType, true>(dst, TENSOR_DESC_12(dst));                  \
+        Catlass::Epilogue::Tile::CopyL12UbTla<Catlass::Arch::Ascend950, decltype(srcTensor), decltype(dstTensor)>{}( \
+            dstTensor, srcTensor, subBlockId);                                                                       \
     }
 
-#define REGISTER_L1_TO_BIAS(ElementSrc, ElementDst, Suffix)                                                          \
-    [aicore] __attribute__((always_inline)) void _mlir_ciface_copy_l1_VectorLayout_to_biasbuf_VectorLayout_##Suffix( \
-        memref_t<__cbuf__ ElementSrc, 1>* src, memref_t<__biasbuf__ ElementDst, 1>* dst, DESC_ABI_PARAMS(src),       \
-        DESC_ABI_PARAMS(dst), int32_t blockCount, int32_t blockLen, int32_t srcGap, int32_t dstGap, int32_t)         \
-    {                                                                                                                \
-        copyL1ToBias<Catlass::Arch::Ascend950>(                                                                      \
-            src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), blockCount, blockLen, srcGap, dstGap);               \
+#define REGISTER_L1_TO_BIAS(Layout, ElementSrc, ElementDst, Suffix)                                                    \
+    [aicore] __attribute__((always_inline)) void _mlir_ciface_copy_l1_##Layout##_to_biasbuf_##Layout##_##Suffix(       \
+        memref_t<__cbuf__ ElementSrc, 1>* src, memref_t<__biasbuf__ ElementDst, 1>* dst, DESC_ABI_PARAMS(src),         \
+        DESC_ABI_PARAMS(dst))                                                                                          \
+    {                                                                                                                  \
+        copyL1ToBias<Catlass::Arch::Ascend950, LayoutTag::Layout>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst)); \
     }
 
 // Non-MxMatmul related copy
+#define REGISTER_SMALL_C0(DType)                     \
+    REGISTER_GM_TO_L1(RowMajor, zNSmallC0, DType)    \
+    REGISTER_GM_TO_L1(ColumnMajor, nZSmallC0, DType) \
+    REGISTER_L1_TO_L0A(zNSmallC0, zN, DType)
+
+#define REGISTER_SMALL_C0_WITH_TRANSPOSE(DType) \
+    REGISTER_SMALL_C0(DType)                    \
+    REGISTER_L1_TO_L0A(nZSmallC0, zN, DType)    \
+    REGISTER_L1_TO_L0B(zNSmallC0, DType)
+
+REGISTER_SMALL_C0_WITH_TRANSPOSE(float)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(half)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(bf16)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(int8_t)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(int16_t)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(int32_t)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(uint8_t)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(uint16_t)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(uint32_t)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(bool)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(fp8_e4m3fn_t)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(fp8_e5m2_t)
+REGISTER_SMALL_C0_WITH_TRANSPOSE(hifloat8_t)
+REGISTER_SMALL_C0(float4_e2m1x2_t)
+REGISTER_SMALL_C0(float4_e1m2x2_t)
+
+REGISTER_GM_TO_L1(RowMajor, RowMajor, uint32_t)
+REGISTER_GM_TO_L1(RowMajor, RowMajor, uint64_t)
 REGISTER_GM_TO_L1(RowMajor, zN, float)
 REGISTER_GM_TO_L1(RowMajor, zN, half)
 REGISTER_GM_TO_L1(RowMajor, zN, bf16)
@@ -591,23 +685,51 @@ REGISTER_L1_TO_L0B(nZ, hifloat8_t)
 REGISTER_L1_TO_L0B(nZ, float4_e2m1x2_t)
 REGISTER_L1_TO_L0B(nZ, float4_e1m2x2_t)
 
-REGISTER_L1_TO_UB(bool)
-REGISTER_L1_TO_UB(int8_t)
-REGISTER_L1_TO_UB(uint8_t)
-REGISTER_L1_TO_UB(hifloat8_t)
-REGISTER_L1_TO_UB(fp8_e4m3fn_t)
-REGISTER_L1_TO_UB(fp8_e5m2_t)
-REGISTER_L1_TO_UB(float8_e8m0_t)
-REGISTER_L1_TO_UB(int16_t)
-REGISTER_L1_TO_UB(uint16_t)
-REGISTER_L1_TO_UB(half)
-REGISTER_L1_TO_UB(float)
-REGISTER_L1_TO_UB(bf16)
+#define REGISTER_L1_TO_UB_MATRIX(DType)          \
+    REGISTER_L1_TO_UB(zN, zN, DType)             \
+    REGISTER_L1_TO_UB(zN, RowMajor, DType)       \
+    REGISTER_L1_TO_UB(RowMajor, RowMajor, DType) \
+    REGISTER_L1_TO_UB(VectorLayout, VectorLayout, DType)
 
-REGISTER_L1_TO_BIAS(float, float, float)
-REGISTER_L1_TO_BIAS(int32_t, int32_t, int32_t)
-REGISTER_L1_TO_BIAS(half, float, half_float)
-REGISTER_L1_TO_BIAS(bf16, float, bf16_float)
+REGISTER_L1_TO_UB_MATRIX(bool)
+REGISTER_L1_TO_UB_MATRIX(int8_t)
+REGISTER_L1_TO_UB_MATRIX(uint8_t)
+REGISTER_L1_TO_UB_MATRIX(hifloat8_t)
+REGISTER_L1_TO_UB_MATRIX(fp8_e4m3fn_t)
+REGISTER_L1_TO_UB_MATRIX(fp8_e5m2_t)
+REGISTER_L1_TO_UB_MATRIX(int16_t)
+REGISTER_L1_TO_UB_MATRIX(uint16_t)
+REGISTER_L1_TO_UB_MATRIX(half)
+REGISTER_L1_TO_UB_MATRIX(float)
+REGISTER_L1_TO_UB_MATRIX(bf16)
+REGISTER_L1_TO_UB_MATRIX(int32_t)
+REGISTER_L1_TO_UB_MATRIX(uint32_t)
+REGISTER_L1_TO_UB_MATRIX(float4_e2m1x2_t)
+REGISTER_L1_TO_UB_MATRIX(float4_e1m2x2_t)
+
+#undef REGISTER_L1_TO_UB_MATRIX
+
+REGISTER_L1_TO_UB(zN, zNUnAlign, int8_t)
+REGISTER_L1_TO_UB(zN, zNUnAlign, hifloat8_t)
+REGISTER_L1_TO_UB(zN, zNUnAlign, fp8_e4m3fn_t)
+REGISTER_L1_TO_UB(zN, zNUnAlign, fp8_e5m2_t)
+REGISTER_L1_TO_UB(zN, zNUnAlign, half)
+REGISTER_L1_TO_UB(zN, zNUnAlign, float)
+REGISTER_L1_TO_UB(zN, zNUnAlign, bf16)
+REGISTER_L1_TO_UB(zZMxScale, zZMxScale, float8_e8m0_t)
+REGISTER_L1_TO_UB(nNMxScale, nNMxScale, float8_e8m0_t)
+REGISTER_L1_TO_UB(RowMajor, RowMajor, float8_e8m0_t)
+REGISTER_L1_TO_UB(VectorLayout, VectorLayout, float8_e8m0_t)
+
+REGISTER_L1_TO_BIAS(VectorLayout, float, float, float)
+REGISTER_L1_TO_BIAS(VectorLayout, int32_t, int32_t, int32_t)
+REGISTER_L1_TO_BIAS(VectorLayout, half, float, half_float)
+REGISTER_L1_TO_BIAS(VectorLayout, bf16, float, bf16_float)
+
+REGISTER_L1_TO_BIAS(RowMajor, float, float, float)
+REGISTER_L1_TO_BIAS(RowMajor, int32_t, int32_t, int32_t)
+REGISTER_L1_TO_BIAS(RowMajor, half, float, half_float)
+REGISTER_L1_TO_BIAS(RowMajor, bf16, float, bf16_float)
 
 // MX L1 -> L0. One macro per side covers fp8 and fp4: the element type names the
 // operand as both L1 and L0 hold it, and the scale is always e8m0. Both source
@@ -838,6 +960,11 @@ REGISTER_L0C_TO_GM(ColumnMajor, float, half)
 REGISTER_L0C_TO_GM(ColumnMajor, float, bf16)
 REGISTER_L0C_TO_GM(ColumnMajor, int32_t, int32_t)
 
+// L0C -> GM zN
+REGISTER_L0C_TO_GM(zN, float, float)
+REGISTER_L0C_TO_GM(zN, float, half)
+REGISTER_L0C_TO_GM(zN, float, bf16)
+
 // PER_TENSOR Quant
 REGISTER_L0C_TO_GM_PER_TENSOR(RowMajor, float, float)
 REGISTER_L0C_TO_GM_PER_TENSOR(RowMajor, float, half)
@@ -861,6 +988,10 @@ REGISTER_L0C_TO_GM_PER_TENSOR(ColumnMajor, int32_t, half)
 REGISTER_L0C_TO_GM_PER_TENSOR(ColumnMajor, int32_t, bf16)
 REGISTER_L0C_TO_GM_PER_TENSOR(ColumnMajor, int32_t, int8_t)
 REGISTER_L0C_TO_GM_PER_TENSOR(ColumnMajor, int32_t, uint8_t)
+REGISTER_L0C_TO_GM_PER_TENSOR(zN, float, int8_t)
+REGISTER_L0C_TO_GM_PER_TENSOR(zN, float, uint8_t)
+REGISTER_L0C_TO_GM_PER_TENSOR(zN, int32_t, int8_t)
+REGISTER_L0C_TO_GM_PER_TENSOR(zN, int32_t, uint8_t)
 
 // l0c to ub per-tensor quant are all nosplit
 REGISTER_L0C_TO_UB_PER_TENSOR(RowMajor, float, float)
@@ -918,6 +1049,14 @@ REGISTER_L0C_TO_UB_NORELU(RowMajor, splitm, SPLIT_M, float, float)
 REGISTER_L0C_TO_UB_NORELU(RowMajor, splitm, SPLIT_M, int32_t, int32_t)
 REGISTER_L0C_TO_UB_NORELU(RowMajor, splitn, SPLIT_N, float, float)
 REGISTER_L0C_TO_UB_NORELU(RowMajor, splitn, SPLIT_N, int32_t, int32_t)
+
+REGISTER_L0C_TO_UB_NORELU(L0Clayout, nosplit, NO_SPLIT, float, float)
+REGISTER_L0C_TO_UB_NORELU(L0Clayout, nosplit, NO_SPLIT, int32_t, int32_t)
+REGISTER_L0C_TO_UB_NORELU(L0Clayout, splitm, SPLIT_M, float, float)
+REGISTER_L0C_TO_UB_NORELU(L0Clayout, splitm, SPLIT_M, int32_t, int32_t)
+REGISTER_L0C_TO_UB_NORELU(L0Clayout, splitn, SPLIT_N, float, float)
+REGISTER_L0C_TO_UB_NORELU(L0Clayout, splitn, SPLIT_N, int32_t, int32_t)
+
 // ColumnMajor must be nosplit
 REGISTER_L0C_TO_UB(ColumnMajor, nosplit, NO_SPLIT, float, float)
 REGISTER_L0C_TO_UB(ColumnMajor, nosplit, NO_SPLIT, float, half)
@@ -1002,6 +1141,10 @@ REGISTER_L0C_TO_GM_PER_CHANNEL(ColumnMajor, int32_t, half)
 REGISTER_L0C_TO_GM_PER_CHANNEL(ColumnMajor, int32_t, bf16)
 REGISTER_L0C_TO_GM_PER_CHANNEL(ColumnMajor, int32_t, int8_t)
 REGISTER_L0C_TO_GM_PER_CHANNEL(ColumnMajor, int32_t, uint8_t)
+REGISTER_L0C_TO_GM_PER_CHANNEL(zN, float, int8_t)
+REGISTER_L0C_TO_GM_PER_CHANNEL(zN, float, uint8_t)
+REGISTER_L0C_TO_GM_PER_CHANNEL(zN, int32_t, int8_t)
+REGISTER_L0C_TO_GM_PER_CHANNEL(zN, int32_t, uint8_t)
 
 // L0C -> UB per-channel quant is nosplit only.
 REGISTER_L0C_TO_UB_PER_CHANNEL(RowMajor, float, float)

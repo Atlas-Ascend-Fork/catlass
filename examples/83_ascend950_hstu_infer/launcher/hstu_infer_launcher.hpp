@@ -1,13 +1,13 @@
 /**
- * This program is free software, you can redistribute it and/or modify.
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING
- * BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE. See LICENSE in the root of
- * the software repository for the full text of the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
  */
+
 #ifndef HSTU_INFER_LAUNCHER_HPP
 #define HSTU_INFER_LAUNCHER_HPP
 
@@ -34,7 +34,11 @@ using namespace Catlass;
 using namespace tla;
 
 template <class Kernel>
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512)
+CATLASS_GLOBAL __mix__(1, 1) void HstuInferKernel(typename Kernel::Params params)
+#else
 CATLASS_GLOBAL __mix__(1, 2) void HstuInferKernel(typename Kernel::Params params)
+#endif
 {
     Kernel kernel;
     kernel(params);
@@ -65,7 +69,13 @@ void RunHSTUKernel(
     const uint32_t pvL0TileN = pvL1TileN;
     const uint32_t pvL0TileK = 64;
 
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3511
+    using ArchTag = Arch::Ascend950NX_RZ;
+#elif defined(CATLASS_ARCH) && CATLASS_ARCH == 3512
+    using ArchTag = Arch::Ascend950NX_ZR;
+#else
     using ArchTag = Arch::Ascend950;
+#endif
     using ElementQ = DType;
     using LayoutTagQ = layout::RowMajor;
 
@@ -92,7 +102,11 @@ void RunHSTUKernel(
     using L0TileShapeQK = Shape<Int<qkL0TileM>, Int<qkL0TileN>, Int<qkL0TileK>>;
     using TileCopyQK = Gemm::Tile::PackedTileCopyTlaToUB<
         ArchTag, ElementQ, LayoutTagQ, ElementK, LayoutTagK, ElementS, LayoutTagS, void,
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512)
+        Gemm::Tile::CopyL0CToUBMode::NO_SPLIT>;
+#else
         Gemm::Tile::CopyL0CToUBMode::SPLIT_M>;
+#endif
     using BlockMmadQK = Gemm::Block::BlockMmadTla<
         DispatchPolicyQK, L1TileShapeQK, L0TileShapeQK, ElementQ, ElementK, ElementS, void, TileCopyQK>;
 
@@ -136,7 +150,11 @@ void RunHSTUKernel(
 
     auto params = HstuKernel::ToUnderlyingArguments(arguments, deviceWorkspace);
 
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3511 || CATLASS_ARCH == 3512)
+    HstuInferKernel<HstuKernel><<<aicCoreNum, 0, stream>>>(params);
+#else
     HstuInferKernel<HstuKernel><<<aicCoreNum, nullptr, stream>>>(params);
+#endif
 }
 
 #endif

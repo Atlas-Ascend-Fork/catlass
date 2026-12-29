@@ -33,6 +33,16 @@ inline bool isFp4PairType(::mlir::Type type)
 
 ::mlir::LogicalResult getTlaIndexTreeLeaves(::llvm::ArrayRef<int64_t> tree, ::llvm::SmallVectorImpl<int64_t>& leaves);
 
+inline bool isRmemTensorType(::mlir::Type type)
+{
+    auto tensor = ::llvm::dyn_cast<TlaTensorType>(type);
+    return tensor && tensor.getPtr().getAddrspace() == ::AddressSpace::rmem;
+}
+
+/// Number of elements in the storage span, including stride holes.
+::mlir::FailureOr<int64_t> getRmemStorageSize(
+    ::llvm::ArrayRef<int64_t> shape, ::llvm::ArrayRef<int64_t> strides, int64_t elementBytes);
+
 /// GM-side MX scale blocks. NZFamily descriptors -- the 2x2 nested tree of
 /// tla::MakeMxScaleLayout with the plain matrix dimension spelled as a
 /// (1, dim) pair whose leading leaf carries stride 0. The tag records which
@@ -79,15 +89,22 @@ inline bool isVectorLayout(::LayoutTag layoutTag)
     return layoutTag == ::LayoutTag::VectorLayout;
 }
 
+/// SmallC0 uses a flat descriptor. Its origin retains the unpadded matrix shape.
+inline bool isSmallC0Layout(::LayoutTag tag)
+{
+    return tag == ::LayoutTag::zNSmallC0 || tag == ::LayoutTag::nZSmallC0;
+}
+
 /// Linear layouts carry a flat (non-fractal) shape/stride pair. VectorLayout is one of
 /// them, so every linear rule -- rank-1 or rank-2 metadata, unit padding in
 /// descriptor slots 2 and 3, `layout()(coord)` addressing -- covers it too.
 ///
 /// This is the single classifier for that family; the descriptor/schema code and
-/// the dialect verifiers all ask it rather than re-listing the three tags.
+/// the dialect verifiers all ask it rather than re-listing the tags.
 inline bool isLinearLayout(::LayoutTag layoutTag)
 {
-    return layoutTag == ::LayoutTag::RowMajor || layoutTag == ::LayoutTag::ColumnMajor || isVectorLayout(layoutTag);
+    return layoutTag == ::LayoutTag::RowMajor || layoutTag == ::LayoutTag::ColumnMajor || isVectorLayout(layoutTag) ||
+           isSmallC0Layout(layoutTag);
 }
 
 inline bool isOfficialL1FillElementType(::mlir::Type type)
@@ -104,6 +121,32 @@ inline bool isImg2colElementType(::mlir::Type type)
            ::llvm::isa<::tla::HiFloat8Type>(type);
 }
 
+inline constexpr int64_t kSsbufSlotBytes = 32;
+
+/// Native storage for one SSBuf scalar. Narrow values use the low bits of a
+/// 32-bit word because 8- and 16-bit Scalar accesses to SSBuf fault on 950DT.
+inline ::mlir::Type getSsbufStorageType(::mlir::Type type)
+{
+    if (type.isF32() || type.isF64())
+        return type;
+    if (type.isInteger(64))
+        return ::mlir::IntegerType::get(type.getContext(), 64);
+    if (type.isInteger(1) || type.isInteger(8) || type.isInteger(16) || type.isInteger(32) || type.isF16() ||
+        type.isBF16())
+        return ::mlir::IntegerType::get(type.getContext(), 32);
+    return {};
+}
+
+inline ::mlir::Type getComplexComponentType(::mlir::Type type)
+{
+    if (auto complexTy = ::llvm::dyn_cast<::mlir::ComplexType>(type)) {
+        auto component = complexTy.getElementType();
+        if (component.isF16() || component.isF32())
+            return component;
+    }
+    return {};
+}
+
 inline int64_t getByteSizeOfFixedWidthScalarType(::mlir::Type type)
 {
     if (type.isBF16() || type.isF16())
@@ -112,6 +155,8 @@ inline int64_t getByteSizeOfFixedWidthScalarType(::mlir::Type type)
         return 4;
     if (type.isF64())
         return 8;
+    if (auto component = getComplexComponentType(type))
+        return 2 * getByteSizeOfFixedWidthScalarType(component);
     // fp8 cube operand formats (f8E4M3FN / f8E5M2) are byte-sized.
     if (::llvm::isa<::mlir::Float8E4M3FNType, ::mlir::Float8E5M2Type>(type))
         return 1;
@@ -260,6 +305,29 @@ inline std::optional<PackedStorePredicateGeometry> getPackedStorePredicateGeomet
 inline bool isPackedFp4Type(::mlir::Type type)
 {
     return ::llvm::isa<::tla::Float4E2M1Type, ::tla::Float4E1M2Type>(type);
+}
+
+/// Keep verification and BC symbol selection on the same set of registered routes.
+inline bool isSupportedSmallC0Copy(
+    ::AddressSpace src, ::LayoutTag from, ::AddressSpace dst, ::LayoutTag to, ::mlir::Type elem)
+{
+    auto integer = ::llvm::dyn_cast<::mlir::IntegerType>(elem);
+    bool supportedInt = integer && !integer.isSigned() &&
+                        (integer.getWidth() == 8 || integer.getWidth() == 16 || integer.getWidth() == 32);
+    if (!supportedInt && !elem.isSignlessInteger(1) && !elem.isF16() && !elem.isF32() && !elem.isBF16() &&
+        !elem.isFloat8E4M3FN() && !elem.isFloat8E5M2() && !::llvm::isa<::tla::HiFloat8Type>(elem) &&
+        !isPackedFp4Type(elem))
+        return false;
+    if (src == ::AddressSpace::gm && dst == ::AddressSpace::l1)
+        return (from == ::LayoutTag::RowMajor && to == ::LayoutTag::zNSmallC0) ||
+               (from == ::LayoutTag::ColumnMajor && to == ::LayoutTag::nZSmallC0);
+    if (src != ::AddressSpace::l1)
+        return false;
+    // Byte-wise transposition cannot repack FP4 nibbles. L0B always transposes.
+    if (dst == ::AddressSpace::l0a && to == ::LayoutTag::zN)
+        return from == ::LayoutTag::zNSmallC0 || (from == ::LayoutTag::nZSmallC0 && !isPackedFp4Type(elem));
+    return dst == ::AddressSpace::l0b && to == ::LayoutTag::nZ && from == ::LayoutTag::zNSmallC0 &&
+           !isPackedFp4Type(elem);
 }
 
 /// True for an element format this dialect defines itself because MLIR has no

@@ -22,8 +22,8 @@ Note that this document only summarizes samples related to matrix multiplication
 <details>
 <summary><strong><font size="4">00_basic_matmul</font></strong></summary>
 
-- Theoretical template: [`Common`](#theoretical-template-list)
-- Engineering optimization: [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list)
+- Theoretical template: [Common](#theoretical-template-list)
+- Engineering optimization: [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list)
 - Key deliverables
   - host: [00_basic_matmul](../../../../examples/00_basic_matmul/basic_matmul.cpp)
   - kernel: [basic_matmul.hpp](../../../../include/catlass/gemm/kernel/basic_matmul.hpp)
@@ -35,10 +35,10 @@ Note that this document only summarizes samples related to matrix multiplication
 <details>
 <summary><strong><font size="4">04_padding_matmul</font></strong></summary>
 
-- Theoretical template: [`Common`](#theoretical-template-list)
+- Theoretical template: [Common](#theoretical-template-list)
 - Engineering optimization:
-  - [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list)
-  - [`Read bandwidth optimization (Padding) - PaddingMatrixND`](#engineering-optimization-list)
+  - [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list)
+  - [Read bandwidth optimization (Padding) - PaddingMatrixND](#engineering-optimization-list)
 - Key deliverables
   - host: [04_padding_matmul](../../../../examples/04_padding_matmul/padding_matmul.cpp)
   - kernel: [padding_matmul.hpp](../../../../include/catlass/gemm/kernel/padding_matmul.hpp)
@@ -50,13 +50,13 @@ Note that this document only summarizes samples related to matrix multiplication
 <details>
 <summary><strong><font size="4">06_optimized_matmul</font></strong></summary>
 
-- Theoretical template: [`Common`](#theoretical-template-list)
+- Theoretical template: [Common](#theoretical-template-list)
 - Engineering optimization:
-  - [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list)
-  - [`Pipeline optimization (Preload)`](#engineering-optimization-list)
-  - [`Read bandwidth optimization (Padding) - PaddingMatrixNZ`](#engineering-optimization-list)
-  - [`Read bandwidth optimization (ShuffleK)`](#engineering-optimization-list)
-  - [`Read bandwidth optimization (instruction replacement in small-M scenarios)`](#engineering-optimization-list) (requires modifying the sample to enable)
+  - [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list)
+  - [Pipeline optimization (Preload)](#engineering-optimization-list)
+  - [Read bandwidth optimization (Padding) - PaddingMatrixNZ](#engineering-optimization-list)
+  - [Read bandwidth optimization (ShuffleK)](#engineering-optimization-list)
+  - [Read bandwidth optimization (instruction replacement in small-M scenarios)](#engineering-optimization-list) (requires modifying the sample to enable)
 - Key deliverables
   - host: [06_optimized_matmul](../../../../examples/06_optimized_matmul/optimized_matmul.cpp)
   - kernel: [optimized_matmul.hpp](../../../../include/catlass/gemm/kernel/optimized_matmul.hpp)
@@ -70,8 +70,8 @@ Note that this document only summarizes samples related to matrix multiplication
 <details>
 <summary><strong><font size="4">09_splitk_matmul</font></strong></summary>
 
-- Theoretical template: [`MultiCoreSplitK`](#theoretical-template-list)
-- Engineering optimization: [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list)
+- Theoretical template: [MultiCoreSplitK](#theoretical-template-list)
+- Engineering optimization: [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list)
 - Key deliverables
   - host: [09_splitk_matmul](../../../../examples/09_splitk_matmul/splitk_matmul.cpp)
   - kernel: [splitk_matmul.hpp](../../../../include/catlass/gemm/kernel/splitk_matmul.hpp)
@@ -85,11 +85,11 @@ Note that this document only summarizes samples related to matrix multiplication
 
 (This sample primarily demonstrates the adaptation method for NZ-layout inputs. It can also be adapted to ND-layout inputs, with no MIX operator compilation and launch overhead.)
 
-- Theoretical template: [`Common`](#theoretical-template-list)
+- Theoretical template: [Common](#theoretical-template-list)
 - Engineering optimization:
-  - [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list)
-  - [`Pipeline optimization (Preload)`](#engineering-optimization-list)
-  - [`Read bandwidth optimization (ShuffleK)`](#engineering-optimization-list)
+  - [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list)
+  - [Pipeline optimization (Preload)](#engineering-optimization-list)
+  - [Read bandwidth optimization (ShuffleK)](#engineering-optimization-list)
 - Key deliverables
   - host: [21_basic_matmul_preload_zN](../../../../examples/21_basic_matmul_preload_zN/basic_matmul_preload_zN.cpp)
   - kernel: [basic_matmul_preload.hpp](../../../../include/catlass/gemm/kernel/basic_matmul_preload.hpp)
@@ -101,10 +101,10 @@ Note that this document only summarizes samples related to matrix multiplication
 <details>
 <summary><strong><font size="4">22_padding_splitk_matmul</font></strong></summary>
 
-- Theoretical template: [`MultiCoreSplitK`](#theoretical-template-list)
+- Theoretical template: [MultiCoreSplitK](#theoretical-template-list)
 - Engineering optimization:
-  - [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list)
-  - [`Read bandwidth optimization (Padding) - PaddingMatrixND`](#engineering-optimization-list)
+  - [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list)
+  - [Read bandwidth optimization (Padding) - PaddingMatrixND](#engineering-optimization-list)
 - Key deliverables
   - host: [22_padding_splitk_matmul](../../../../examples/22_padding_splitk_matmul/padding_splitk_matmul.cpp)
   - kernel: [padding_splitk_matmul.hpp](../../../../include/catlass/gemm/kernel/padding_splitk_matmul.hpp)
@@ -120,10 +120,10 @@ Note that this document only summarizes samples related to matrix multiplication
 
 (This sample and its related components only implement full loading of matrix A. To implement full loading of matrix B, refer to the key deliverables for self-development.)
 
-- Theoretical template: [`Common`](#theoretical-template-list)
+- Theoretical template: [Common](#theoretical-template-list)
 - Engineering optimization:
-  - [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list) (The fully loaded matrix A does not use multi-buffering in L1.)
-  - [`Read bandwidth optimization (L1 residency)`](#engineering-optimization-list)
+  - [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list) (The fully loaded matrix A does not use multi-buffering in L1.)
+  - [Read bandwidth optimization (L1 residency)](#engineering-optimization-list)
 - Key deliverables
   - host: [25_matmul_full_loadA](../../../../examples/25_matmul_full_loadA/matmul_full_loadA.cpp)
   - kernel: [matmul_full_loadA.hpp](../../../../include/catlass/gemm/kernel/matmul_full_loadA.hpp)
@@ -136,10 +136,10 @@ Note that this document only summarizes samples related to matrix multiplication
 <details>
 <summary><strong><font size="4">31_small_matmul</font></strong></summary>
 
-- Theoretical template: [`Common`](#theoretical-template-list)
+- Theoretical template: [Common](#theoretical-template-list)
 - Engineering optimization:
-  - [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list)
-  - [`Scalar overhead reduction`](#engineering-optimization-list)
+  - [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list)
+  - [Scalar overhead reduction](#engineering-optimization-list)
 - Key deliverables
   - host: [31_small_matmul](../../../../examples/31_small_matmul/small_matmul.cpp)
   - kernel: [small_matmul.hpp](../../../../include/catlass/gemm/kernel/small_matmul.hpp)
@@ -152,11 +152,11 @@ Note that this document only summarizes samples related to matrix multiplication
 <details>
 <summary><strong><font size="4">34_single_core_splitk_matmul</font></strong></summary>
 
-- Theoretical template: [`SingleCoreSplitK`](#theoretical-template-list)
+- Theoretical template: [SingleCoreSplitK](#theoretical-template-list)
 - Engineering optimization:
-  - [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list)
-  - [`Read bandwidth optimization (Padding) - PaddingMatrixNZ`](#engineering-optimization-list)
-  - [`Write bandwidth optimization`](#engineering-optimization-list)
+  - [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list)
+  - [Read bandwidth optimization (Padding) - PaddingMatrixNZ](#engineering-optimization-list)
+  - [Write bandwidth optimization](#engineering-optimization-list)
 - Key deliverables
   - host: [34_single_core_splitk_matmul](../../../../examples/34_single_core_splitk_matmul/single_core_splitk.cpp)
   - kernel: [single_core_slicek_matmul.hpp](../../../../include/catlass/gemm/kernel/single_core_slicek_matmul.hpp)
@@ -172,8 +172,8 @@ Note that this document only summarizes samples related to matrix multiplication
 
 - Theoretical template: StreamK (`tail-round multi-core split-K`); see the [design document](../../../../examples/102_dynamic_optimized_matmul/docs/en/StreamkMatmul_en.md)
 - Engineering optimization:
-  - [`Pipeline optimization (Multi-Buffer)`](#engineering-optimization-list)
-  - [`Read bandwidth optimization (ShuffleK)`](#engineering-optimization-list)
+  - [Pipeline optimization (Multi-Buffer)](#engineering-optimization-list)
+  - [Read bandwidth optimization (ShuffleK)](#engineering-optimization-list)
 - Key deliverables
   - host: [37_streamk_matmul](../../../../examples/37_streamk_matmul/streamk_matmul.cpp)
   - kernel: [streamk_matmul.hpp](../../../../include/catlass/gemm/kernel/streamk_matmul.hpp)
@@ -291,13 +291,13 @@ Compared to the Common template, to reduce the amount of data read and further i
 
 ### Amount of Data Read
 
-Using the data read formula in the `Common` template, scale $n_1$ to $N$. Alternatively, from the perspective of tiling basic task blocks from matrix A, get $\frac{MK}{m_1k_1}$ basic blocks tiled. Each basic block moves in this matrix A tile and the corresponding entire B matrix tile. The amount of data moved is $m_1k_1+k_1N$:
+Using the data read formula in the `Common` template, scale $n_1$ to $N$. Alternatively, from the perspective of tiling basic task blocks from matrix A, get $\frac{MK}{m_1k_1}$ basic task blocks tiled. Each basic task block moves in this matrix A tile and the corresponding entire B matrix tile. The amount of data moved is $m_1k_1+k_1N$:
 
 $2Byte * [m_1k_1+k_1N] * \frac{MK}{m_1k_1} = 2Byte * MNK * [\frac{1}{m_1}+\frac{1}{N}]$
 
 ### Amount of Data Written
 
-Tile matrix A into basic task blocks, producing $\frac{MK}{m_1k_1}$ basic blocks. Each basic task block computes and moves out $m_1N$ results. The total amount of data written is:
+Tile matrix A into basic task blocks, producing $\frac{MK}{m_1k_1}$ basic task blocks. Each basic task block computes and moves out $m_1N$ results. The total amount of data written is:
 
 $2Byte * MNK / k_1$
 
@@ -320,7 +320,7 @@ The following figure shows a simple scenario under a `Common` template. For a si
 
 An example of the instruction pipeline diagram for each pipe is as follows:
 
-<img src="https://raw.gitcode.com/user-images/assets/7801479/1dca48b1-2b5d-450c-9f66-18dbc1f7e2d1/8pingpong1.png" alt="Instruction pipeline with a single buffer: MTE2, MTE1, CUBE, and FIXPIPE run serially through copyGmToL1A/copyGmToL1B, copyL1ToL0A/copyL1ToL0B, tileMmad, and copyL0CToGm without overlap" width="100%">
+<img src="https://raw.gitcode.com/user-images/assets/7801479/1dca48b1-2b5d-450c-9f66-18dbc1f7e2d1/8pingpong1.png" alt="Instruction pipeline with a single buffer: MTE2, MTE1, Cube, and FIXPIPE run serially through copyGmToL1A/copyGmToL1B, copyL1ToL0A/copyL1ToL0B, tileMmad, and copyL0CToGm without overlap" width="100%">
 
 If, when loading data tiles into AIC's L1/L0A/L0B/L0C, you always try to fill all the space, it leads to serialized pipelines across different pipes, resulting in low efficiency.
 
@@ -332,7 +332,7 @@ Use the conventional optimization technique Multi-Buffer. Enable multi-buffering
 
 An example of the instruction pipeline diagram for each pipe is as follows. `0` and `1` on MTE1 instructions indicate ping-pong pipelining:
 
-<img src="https://raw.gitcode.com/user-images/assets/7801479/5917e1ca-dea0-4e00-8322-ef5ba2f32f46/8pingpong3.png" alt="Instruction pipeline with double buffering: MTE2, MTE1, CUBE, and FIXPIPE alternate between 0/1 buffers, overlapping data movement and computation" width="100%">
+<img src="https://raw.gitcode.com/user-images/assets/7801479/5917e1ca-dea0-4e00-8322-ef5ba2f32f46/8pingpong3.png" alt="Instruction pipeline with double buffering: MTE2, MTE1, Cube, and FIXPIPE alternate between 0/1 buffers, overlapping data movement and computation" width="100%">
 
 ⚠️ Note that when combined with `L1 residency` optimization, disable multi-buffering for the resident tiles of matrix A/B.
 
@@ -443,7 +443,7 @@ Typically, all AIC cores start moving data from the first tile along the $K$ dir
 
 ### Optimization Solution
 
-<img src="https://raw.gitcode.com/user-images/assets/7801479/3b79fdb8-1154-46fa-bde8-057950d16b86/5shuffleK.png" alt="ShuffleK: rows of matB along the K axis are permuted so that blocks of matA and matB mapped by Swizzle<2, 1> are computed by the same core" width="100%">
+<img src="https://raw.gitcode.com/user-images/assets/7801479/3b79fdb8-1154-46fa-bde8-057950d16b86/5shuffleK.png" alt="ShuffleK: rows of matB along the K axis are permuted so that blocks of matA and matB mapped by Swizzle&lt;2, 1&gt; are computed by the same core" width="100%">
 
 Using the `Common` template as an example:
 

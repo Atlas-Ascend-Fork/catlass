@@ -110,6 +110,11 @@ while [[ $# -gt 0 ]]; do
         -D*)
             CMAKE_OPTIONS+=("$1")
             ;;
+        -*)
+            echo -e "${ERROR}Unknown option: $1${NC}" >&2
+            show_help
+            exit 1
+            ;;
         *)
             if [[ -z "$TARGET" ]]; then
                 TARGET="$1"
@@ -122,6 +127,12 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
+
+if [[ -z "$TARGET" ]]; then
+    echo -e "${ERROR}No target specified${NC}" >&2
+    show_help
+    exit 1
+fi
 
 function check_3rdparty() {
     if [[ ! -f "$CMAKE_SOURCE_DIR/3rdparty/googletest/CMakeLists.txt" && "$TARGET" == "catlass_unittest" ]]; then
@@ -145,21 +156,14 @@ if [[ "$CLEAN" == true ]]; then
     echo -e "Complete!${NC}"
 fi
 
-if [[ -z "$TARGET" ]]; then
-    echo -e "${ERROR}No target specified${NC}" >&2
-    show_help
-    exit 1
-fi
-
 mkdir -p "$BUILD_DIR" "$OUTPUT_DIR"
 
 function build_python_extension() {
     echo -e "${INFO}Building Python extension...${NC}"
-    export CATLASS_CMAKE_OPTIONS="${CMAKE_OPTIONS[@]}"
     cd "$CMAKE_SOURCE_DIR/examples/python_extension" || exit 1
     rm -rf build dist ./*.egg-info
-    python3 setup.py bdist_wheel --dist-dir "$OUTPUT_DIR/python_extension"
-    unset CATLASS_CMAKE_OPTIONS
+    python3 setup.py bdist_wheel --dist-dir "$OUTPUT_DIR/python_extension" \
+        --catlass-cmake-args "${CMAKE_OPTIONS[@]}"
     echo -e "${INFO}Python extension built successfully${NC}"
 }
 

@@ -109,6 +109,11 @@ static bool CanImplement(
              << ", kvHeads=" << kvHeads << endl;
         return false;
     }
+    // The Softmax tile shape is shared by all input types, mask and cache modes.
+    if (!FAInferConfig<half>::Kernel::CanImplement(qSeqlen, kvSeqlen)) {
+        cerr << "[ERROR] Unsupported Flash Attention Softmax tile shape." << endl;
+        return false;
+    }
     if (numHeads % kvHeads != 0) {
         cerr << "[ERROR] numHeads (" << numHeads << ") must be a positive multiple of kvHeads (" << kvHeads
              << ") for GQA/MQA." << endl;
@@ -118,9 +123,8 @@ static bool CanImplement(
         cerr << "[ERROR] dtype must be 'half' or 'bf16'." << endl;
         return false;
     }
-    if (embeddingSize < 1 || embeddingSize > 128) {
-        cerr << "[ERROR] embeddingSize must be in [1, 128] (the current template only implements BlockMmadPV "
-                "output to UB), got "
+    if (embeddingSize != 128) {
+        cerr << "[ERROR] embeddingSize must be 128 because the current kernel uses a fixed head dimension of 128, got "
              << embeddingSize << endl;
         return false;
     }

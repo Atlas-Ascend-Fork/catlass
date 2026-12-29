@@ -32,9 +32,18 @@ from catlass._mlir._mlir_libs._mlir import (  # type: ignore[import-not-found]
     register_value_caster as _register_value_caster,
 )
 from catlass._mlir.dialects import arith as _mlir_arith  # type: ignore[import-not-found]
+from catlass._mlir.dialects import scf as _mlir_scf  # type: ignore[import-not-found]
 
 from . import _tla_type_bridge
-from .params import CastParams, RoundMode, SatMode
+from .params import (
+    CastParams,
+    CTRLValue,
+    OverrideStrategy,
+    RoundMode,
+    SatMode,
+    SaturationMode,
+    StagedOverrideStrategy,
+)
 from catlass._mlir.dialects import tla as _tla_ops_gen  # type: ignore[import-not-found]
 from .base_dsl import ast_helpers as _ast_helpers
 from .base_dsl.op import _ExternUsage, dsl_user_op, _capture_user_loc
@@ -43,6 +52,7 @@ from .base_dsl.typing import (
     Bool,
     Float16,
     Float32,
+    Float64,
     Int8,
     Int16,
     Int32,
@@ -53,6 +63,7 @@ from .base_dsl.typing import (
     UInt32,
     UInt64,
     as_numeric,
+    _ComplexScalar,
     _float_literal_attr,
     _emit_integer_literal,
 )
@@ -91,7 +102,10 @@ from .types import (
     dtype_size_bytes,
     dtype_size_bits,
     is_bool_element_type,
+    _COMPLEX_COMPONENT_TYPES,
+    _VECTOR_X2_ELEMENT_TYPES,
     _replace_flat_leaves_in_tree,
+    _tree_structure_mask,
 )
 from .params import (
     AtomicMode,
@@ -103,7 +117,7 @@ from .params import (
     ComputeOrder,
     CopyGmToUbParams,
     CopyL0C2DstParams,
-    CopyBlockParams,
+    CopyL12UBParams,
     CopyPadParams,
     CopyParams,
     CopyUbToGmParams,
@@ -111,10 +125,12 @@ from .params import (
     HistogramsParams,
     HistogramsType,
     L0C2UBMode,
+    L12UBMode,
     DsbTarget,
     LogAlgo,
     MemType,
     QuantMode,
+    GatherMode,
     ReduceMode,
 )
 
@@ -437,6 +453,7 @@ _MAKE_TENSOR_SUPPORTED_ELEMENT_TYPES = frozenset(
     # addresses them element-wise. f8e8m0 is the microscaling scale element,
     # only ever moved, never computed on.
     {
+        *_COMPLEX_COMPONENT_TYPES,
         "f4e2m1",
         "f4e1m2",
         "f8e8m0",
@@ -945,6 +962,8 @@ class _Pointer(Pointer):
         """
         _require_frontend_state("ptr_add")
         _require_category("ptr_add", "ptr", self, "pointer", 0)
+        if self.addrspace is AddressSpace.ssbuf:
+            _op_error("ptr_add", "SSBuf pointers only support tla.make_tensor")
         loc = _capture_user_loc()
         ctx = loc.context if loc is not None else mlir_ir.Context()
         alloc_size_bytes = getattr(self, "_alloc_size_bytes", None)
@@ -1012,8 +1031,8 @@ class VectorSSA(_RegisterSSA):
     """Frontend proxy for a register-resident data vector SSA value.
 
     ``VectorSSA[dtype]`` and ``VectorSSA[dtype, 1]`` describe one vector register.
-    ``VectorSSA[dtype, 2]`` describes a 64-lane Int64 or UInt64 register pair.
-    Double-VL SIMD is not recommended with CANN toolkit 9.2.0.
+    ``VectorSSA[dtype, 2]`` describes an Int64, UInt64, ComplexFloat16 or ComplexFloat32 register pair.
+    Integer double-VL SIMD is not recommended with CANN toolkit 9.2.0.
 
     Arithmetic overloads (inside ``tla.vec.func``) map to the matching Core APIs:
 
@@ -1033,7 +1052,7 @@ class VectorSSA(_RegisterSSA):
     def __class_getitem__(
         cls, args: type[Numeric] | tuple[type[Numeric], int]
     ) -> TlaVectorSSATypeDescriptor | TlaVectorSSAx2TypeDescriptor:
-        """Describe one full vector register or a b64 register pair."""
+        """Describe a full vector register or a register pair."""
         if isinstance(args, tuple):
             if len(args) != 2:
                 raise TypeError("VectorSSA expects [dtype] or [dtype, register_count]")
@@ -1046,8 +1065,8 @@ class VectorSSA(_RegisterSSA):
         if not isinstance(dtype, type) or not issubclass(dtype, Numeric):
             raise TypeError("VectorSSA[dtype] requires a concrete TLA numeric type")
         if register_count == 2:
-            if dtype is not Int64 and dtype is not UInt64:
-                raise TypeError("VectorSSA[dtype, 2] requires Int64 or UInt64")
+            if dtype.dtype not in _VECTOR_X2_ELEMENT_TYPES:
+                raise TypeError("VectorSSA[dtype, 2] requires Int64 or UInt64, ComplexFloat16, or ComplexFloat32")
             return TlaVectorSSAx2TypeDescriptor(_dtype_to_str(dtype.dtype))
 
         from .tla.ffi import _full_register_type
@@ -1088,10 +1107,15 @@ class VectorSSA(_RegisterSSA):
         Description:
             Reduce this register-resident vector under a mask. `mode` picks
             the reduction scope:
-            - `ReduceMode.INTER_BLOCK` (default): reduce across all lanes
-              (`tla.ReductionOp.ADD` / `MAX` / `MIN`) to a one-lane fragment.
-              Broadcast the result back to full width with
-              `tla.full(fragment, dtype=...)`.
+
+            - `ReduceMode.INTER_BLOCK` (default): reduce across all lanes.
+              A single-VL input supports `ADD`, `MAX`, and `MIN` and returns
+              a one-lane fragment. Use `tla.full(fragment, dtype=...)` to
+              broadcast it to one VL. A double-VL input supports `ADD`, `MAX`,
+              and `MIN` and returns a double-VL vector of the same type with the
+              reduction in lane 0. Use
+              `tla.full(result, dtype=..., length=tla.arch.VLx2)` with the
+              input dtype to broadcast lane 0 to both VLs.
             - `ReduceMode.INTRA_BLOCK`: reduce each 32-byte data block
               independently (`tla.ReductionOp.ADD` / `MAX` / `MIN`); each
               block's result is written contiguously to the least significant
@@ -1115,10 +1139,14 @@ class VectorSSA(_RegisterSSA):
             - `reduction_profile`: Reserved; only `None` is supported today. Optional, default `None`.
 
             Constraints:
+            - Double-VL reduction requires an `Int64` or `UInt64` vector in
+              SIMD mode, `ReduceMode.INTER_BLOCK`, and an explicit 64-lane
+              mask. For `ADD`, if the mask disables lane 0, the result in
+              lane 0 is zero even when other lanes participate.
             - Must be called inside a `@tla.kernel`-decorated kernel function.
             - Must be called inside `tla.vec.func()`; `INTRA_BLOCK` and
               `PAIR_WISE` require `tla.vec.func(mode="simd")`.
-            - Element type must be one of f16/f32/i16/i32/u16/u32.
+            - Single-VL input element types are f16/f32/i16/i32/u16/u32.
               `PAIR_WISE` supports only f16/f32.
             - `init_value` and `reduction_profile` must be omitted or `None`.
             - `INTER_BLOCK`: a fully masked-off block yields the hardware
@@ -1167,6 +1195,7 @@ class VectorSSA(_RegisterSSA):
         params: CastParams,
         mask: Any | None = None,
         *,
+        length: _Sentinel | None = None,
         loc: mlir_ir.Location | None = None,
     ) -> Any:
         """Directory: SIMD Vector Compute / Type Conversion
@@ -1202,9 +1231,9 @@ class VectorSSA(_RegisterSSA):
             The `round_mode` parameter takes a `RoundMode` value.
             These rounding rules apply to finite values within the destination type's range.
 
-            ###### Ties to even with `CAST_RINT`
+            ###### Ties to even with `CAST_ROUNDEVEN`
 
-            | Floating-point conversion | Values to round to | `CAST_RINT` at a midpoint |
+            | Floating-point conversion | Values to round to | `CAST_ROUNDEVEN` at a midpoint |
             | --- | --- | --- |
             | Same type (`Float16`, `BFloat16`, or `Float32`) | Round to an integer value and keep the original floating-point type. | Choose the even integer. For `Float32` → `Float32`, `2.5` becomes `2.0` and `3.5` becomes `4.0`. |
             | Different precisions when rounding is needed | Round to a value that the destination floating-point type can represent. | Choose the value whose binary significand ends in `0`. For `Float32` → `Float16`, `256.375` is exactly halfway between adjacent `Float16` values `256.25` and `256.5`. Their binary significands end in `01` and `10`, so the result is `256.5`. |
@@ -1214,13 +1243,15 @@ class VectorSSA(_RegisterSSA):
             | Mode | How it rounds |
             | --- | --- |
             | `CAST_NONE` | Uses the default rounding rule for the conversion. |
-            | `CAST_RINT` | Picks the nearest candidate value. At a midpoint, rounds to even. When converting to an integer type, `2.5` becomes `2` and `3.5` becomes `4`. |
+            | `CAST_ROUNDEVEN` | Picks the nearest candidate value. At a midpoint, rounds to even. When converting to an integer type, `2.5` becomes `2` and `3.5` becomes `4`. |
             | `CAST_ROUND` | Picks the nearest candidate value. At a midpoint, picks the one farther from zero. When converting to an integer, 2.5 becomes 3 and -2.5 becomes -3. |
             | `CAST_FLOOR` | Rounds down. When converting to an integer, 1.25 becomes 1 and -1.25 becomes -2. |
             | `CAST_CEIL` | Rounds up. When converting to an integer, 1.25 becomes 2 and -1.25 becomes -1. |
             | `CAST_TRUNC` | Rounds toward zero. When converting to an integer, 1.75 becomes 1 and -1.75 becomes -1. |
             | `CAST_ODD` | Keeps values that the destination type can represent exactly. If the conversion loses precision, it truncates toward zero and sets the lowest retained bit to 1. |
             | `CAST_HYBRID` | When converting to `HiFloat8`, uses `CAST_ROUND` for some input ranges. In other ranges, bits of the input determine whether to round away from zero. The result can differ from the nearest representable value. |
+
+            `CAST_RINT` is a compatibility alias of `CAST_ROUNDEVEN`.
 
             ##### Default rounding with `CAST_NONE`
 
@@ -1229,7 +1260,7 @@ class VectorSSA(_RegisterSSA):
 
             | Conversion | Default behavior of `CAST_NONE` |
             | --- | --- |
-            | Conversions that support `CAST_RINT` | Uses `CAST_RINT`, including for rounding to an integer value in the same floating-point type. |
+            | Conversions that support `CAST_ROUNDEVEN` | Uses `CAST_ROUNDEVEN`, including for rounding to an integer value in the same floating-point type. |
             | `Float16`, `Float32` → `HiFloat8` | Uses `CAST_ROUND`. |
             | Conversions that allow only `CAST_NONE` | Use `CAST_NONE` as a placeholder. The conversion follows a fixed rule. |
 
@@ -1261,7 +1292,8 @@ class VectorSSA(_RegisterSSA):
 
             With `OverrideStrategy.USE_GLOBAL`, the `conversion_mode` and saturation
             settings in `CTRLValue` must select behavior allowed for the conversion
-            in the table below. `CastParams` must still satisfy the table's constraints.
+            in [Allowed modes by conversion](#allowed-modes-by-conversion). `CastParams`
+            must still satisfy that table's constraints.
             An incompatible global setting can produce incorrect results even when
             the cast compiles.
 
@@ -1272,13 +1304,13 @@ class VectorSSA(_RegisterSSA):
 
             | Conversion | Allowed `round_mode` | Allowed `sat_mode` |
             | --- | --- | --- |
-            | `Float16`, `BFloat16` → `Float8E4M3FN`, `Float8E5M2` (composite)<br>`Float32` → `Float8E4M3FN`, `Float8E5M2` | `CAST_NONE`, `CAST_RINT` | `SAT`, `NOSAT` |
+            | `Float16`, `BFloat16` → `Float8E4M3FN`, `Float8E5M2` (composite)<br>`Float32` → `Float8E4M3FN`, `Float8E5M2` | `CAST_NONE`, `CAST_ROUNDEVEN` | `SAT`, `NOSAT` |
             | `Float16`, `Float32` → `HiFloat8` | `CAST_NONE`, `CAST_ROUND`, `CAST_HYBRID` | `SAT`, `NOSAT` |
-            | `Float16` → `Int4x2`, `Int8`, `Int16`, `UInt8`<br>`BFloat16` → `Float16`, `Int32`<br>`Float32` → `BFloat16`, `Int16`, `Int32`, `Int64` | `CAST_NONE`, `CAST_RINT`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC` | `SAT`, `NOSAT` |
-            | `Float32` → `Float16` | `CAST_NONE`, `CAST_RINT`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC`, `CAST_ODD` | `SAT`, `NOSAT` |
+            | `Float16` → `Int4x2`, `Int8`, `Int16`, `UInt8`<br>`BFloat16` → `Float16`, `Int32`<br>`Float32` → `BFloat16`, `Int16`, `Int32`, `Int64` | `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC` | `SAT`, `NOSAT` |
+            | `Float32` → `Float16` | `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC`, `CAST_ODD` | `SAT`, `NOSAT` |
             | `Int16` → `Int4x2`, `UInt8`<br>`Int32` → `Int16`, `UInt8`, `UInt16`<br>`Int64` → `Int32`<br>`UInt16` → `UInt8`<br>`UInt32` → `Int16`, `UInt8`, `UInt16` | `CAST_NONE` | `SAT`, `NOSAT` |
             | `Int16`, `Int32` → `Int8` | `CAST_NONE` | `NOSAT` |
-            | `Float16` → `Float16`, `BFloat16`, `Int32`<br>`BFloat16` → `BFloat16`, `Float4E2M1x2`, `Float4E1M2x2`<br>`Float32`, `Int32`, `Int64` → `Float32`<br>`Int16` → `Float16` | `CAST_NONE`, `CAST_RINT`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC` | `UNKNOWN` |
+            | `Float16` → `Float16`, `BFloat16`, `Int32`<br>`BFloat16` → `BFloat16`, `Float4E2M1x2`, `Float4E1M2x2`<br>`Float32`, `Int32`, `Int64` → `Float32`<br>`Int16` → `Float16` | `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`, `CAST_CEIL`, `CAST_TRUNC` | `UNKNOWN` |
             | `Float16`, `BFloat16`, `Int16` → `Float32`<br>`Float8E4M3FN`, `Float8E5M2` → `Float16`, `BFloat16` (composite)<br>`Float8E4M3FN`, `Float8E5M2` → `Float32`<br>`HiFloat8` → `Float16`, `Float32`<br>`BFloat16` → `Float8E8M0` (composite)<br>`Float8E8M0` → `BFloat16` (composite)<br>`Float4E2M1x2`, `Float4E1M2x2` → `BFloat16`<br>`Int4x2` → `Int16`, `Float16`, `BFloat16`<br>`Int8` → `Int16`, `Int32`, `Float16`<br>`Int16` → `Int32`, `UInt32`<br>`Int32` → `Int64`<br>`UInt8` → `UInt16`, `UInt32`, `Float16`<br>`UInt8` → `Float32` (composite)<br>`UInt16` → `UInt32` | `CAST_NONE` | `UNKNOWN` |
 
             The `BFloat16` to `Float8E8M0` conversion encodes positive and negative
@@ -1291,31 +1323,46 @@ class VectorSSA(_RegisterSSA):
             | Conversion | Allowed `reg_slot` | Position |
             | --- | --- | --- |
             | Packed 4-bit conversions<br>Integer conversions where one type is four times as wide as the other<br>`UInt8` → `Float32`<br>`Float32` ↔ `Float8E4M3FN`, `Float8E5M2`, `HiFloat8` | `ZERO`, `ONE`, `TWO`, `THREE` | Positions 0 through 3 on the narrower side of the conversion. |
-            | Other supported conversions | `ZERO`, `ONE` | When a conversion uses two slots, `ZERO` selects even positions and `ONE` selects odd positions on the narrower side. |
+            | Single-VL `Int32` or `Float32` → double-VL `Int64`<br>Double-VL `Int64` → single-VL `Int32` or `Float32` | `ZERO` | All 64 lanes map one-to-one. Unselected destination lanes are zero. |
+            | Other supported single-VL conversions | `ZERO`, `ONE` | When a conversion uses two slots, `ZERO` selects even positions and `ONE` selects odd positions on the narrower side. |
 
         Parameters:
             - `dst_type` (`type[Numeric]`): Target type from the supported conversion table.
             - `params` (`CastParams`): Required. Defaults match `CastParams()`:
-                - `reg_slot` (`RegSlot`, default `ZERO`): see Register slot above.
-                - `sat_mode` (`SatMode`, default `UNKNOWN`): see Saturation modes
-                  above. Configurable routes need an explicit `SAT`/`NOSAT` and
+                - `reg_slot` (`RegSlot`, default `ZERO`): see [Register slot](#register-slot).
+                - `sat_mode` (`SatMode`, default `UNKNOWN`): see [Saturation modes](#saturation-modes).
+                  Configurable routes need an explicit `SAT`/`NOSAT` and
                   usually `CTRLValue.saturation_strategy=USE_API`.
-                - `round_mode` (`RoundMode`, default `CAST_NONE`): see Rounding
-                  modes / Default rounding with `CAST_NONE` above.
+                - `round_mode` (`RoundMode`, default `CAST_NONE`): see [Rounding modes](#rounding-modes)
+                  and [Default rounding with `CAST_NONE`](#default-rounding-with-cast_none).
             - `mask` (`MaskSSA | None`): Selects the source positions to convert. The default
               `None` enables all mask positions. The conversion fills unselected destination
               positions with zero. When packing 4-bit values, the even positions of a mask
               for 128 source elements select the pairs. You can also create a mask with
               `dtype=tla.UInt32`. Each of its 64 positions selects one pair.
+            - `length` (`_Sentinel | None`): Optional keyword-only parameter. Use
+              `tla.arch.VLx2` to convert one full `Int32` or `Float32` register to double-VL `Int64`. Defaults to `None`.
 
         Constraints:
-            - Use a type pair from the supported conversions and choose the modes in the
-              table for that direction. Invalid combinations raise a compile-time error.
+            - With a full `Int32` source, `to(tla.Int64, params, length=tla.arch.VLx2)`
+              sign-extends all 64 lanes and requires `CAST_NONE`.
+            - With a double-VL `Int64` source, `to(tla.Float32, params, length=None)`
+              returns a single-VL `Float32` result with 64 lanes. Supported rounding
+              modes are `CAST_NONE`, `CAST_ROUNDEVEN`, `CAST_ROUND`, `CAST_FLOOR`,
+              `CAST_CEIL`, and `CAST_TRUNC`.
+            - `Float32` to double-VL `Int64` and double-VL `Int64` to `Int32` require `SAT` or
+              `NOSAT`. The other double-VL conversions use `SatMode.UNKNOWN`. All double-VL
+              conversions require `RegSlot.ZERO` and an explicit mask must have 64 lanes.
+            - Avoid widening `Int32` to double-VL `Int64` inside a runtime loop
+              with CANN 9.2.0. BiSheng can report `Unsupported Inst must be hoisted`
+              when compiling this pattern.
+            - Use a type pair from the supported conversions and choose the modes in
+              [Allowed modes by conversion](#allowed-modes-by-conversion). Invalid
+              combinations raise a compile-time error.
             - Call in `tla.vec.func(mode="simd")` inside a `@tla.kernel` function.
               For scalar conversions in SIMT mode, use `Numeric.to`.
 
-            In this `@tla.kernel` example, `i16_ub` holds 128 `Int16` elements
-            and `fp32_ub` holds 64 `Float32` elements. Both tensors are in UB.
+            In this `@tla.kernel` example, `i16_ub` holds 128 `Int16` elements and `fp32_ub` holds 64 `Float32` elements. Both tensors are in UB.
 
         Example:
             ```python
@@ -1333,7 +1380,7 @@ class VectorSSA(_RegisterSSA):
                     as_hif8 = fp32_ub.load().to(tla.HiFloat8, narrow)
             ```
         """
-        _require_category("cast", "operand", self, "vector_ssa", 0)
+        _require_categories("cast", "operand", self, ("vector_ssa", "vector_ssa_x2"), 0)
         if not (isinstance(dst_type, type) and issubclass(dst_type, Numeric) and dst_type.dtype):
             _op_error(
                 "cast",
@@ -1353,12 +1400,47 @@ class VectorSSA(_RegisterSSA):
                 "cast",
                 f"invalid argument 'params' (position 1): expected CastParams, got {_type_name(params)}",
             )
-        if mask is not None:
-            _require_category("cast", "mask", mask, "mask_ssa", 2)
         _require_frontend_state("cast")
-        _runtime._require_enclosing_region("cast", "vec.func")
         operand_value = _as_value(self)
         context = operand_value.type.context
+        wide_dest = _is_double_vl(length, op_name="cast")
+        wide_source = _category(self) == "vector_ssa_x2"
+        if wide_dest or wide_source:
+            _runtime._require_kernel_simd_region("cast")
+            if wide_source and wide_dest:
+                _op_error("cast", "omit length or pass None when casting from a double-VL source")
+            wide_type = TlaVectorSSAx2TypeDescriptor("i64").to_mlir_type(context)
+            if params.reg_slot is not RegSlot.ZERO:
+                _op_error("cast", "double-VL cast requires RegSlot.ZERO")
+            if wide_dest:
+                src = _vector_ssa_type_for_mlir_value(operand_value)
+                if dst_type is not Int64 or src.valid_lanes != 64 or src.element_type not in ("i32", "f32"):
+                    _op_error("cast", "double-VL widening requires full Int32 or Float32 to Int64")
+                has_saturation = src.element_type == "f32"
+                has_rounding = has_saturation
+                result = wide_type
+            else:
+                if operand_value.type != wide_type or dst_type not in (Int32, Float32):
+                    _op_error("cast", "double-VL narrowing requires Int64 to Int32 or Float32")
+                has_saturation = dst_type is Int32
+                has_rounding = dst_type is Float32
+                result = _full_vector_ssa_descriptor(dst_type.dtype).to_mlir_type(context)
+            if has_saturation and params.sat_mode not in (SatMode.SAT, SatMode.NOSAT):
+                _op_error("cast", "double-VL cast on this type pair requires SatMode.SAT or SatMode.NOSAT")
+            if not has_saturation and params.sat_mode is not SatMode.UNKNOWN:
+                _op_error("cast", "double-VL cast on this type pair requires SatMode.UNKNOWN")
+            if not has_rounding and params.round_mode is not RoundMode.CAST_NONE:
+                _op_error("cast", "double-VL cast on this type pair requires CAST_NONE")
+            if params.round_mode in (RoundMode.CAST_ODD, RoundMode.CAST_HYBRID):
+                _op_error("cast", "unsupported double-VL cast rounding mode")
+            with context:
+                trait = mlir_ir.DenseI32ArrayAttr.get(params.codes())
+            mask_value = _vector_x2_mask_value("cast", mask, wide_type) if mask is not None else None
+            return VectorSSA(_tla_ops_gen.cast(result, operand_value, trait, mask=mask_value, loc=loc))
+
+        if mask is not None:
+            _require_category("cast", "mask", mask, "mask_ssa", 2)
+        _runtime._require_enclosing_region("cast", "vec.func")
         src_desc = _vector_ssa_type_for_mlir_value(operand_value)
         dst_token = _dtype_to_str(dst_type)
         src_token = src_desc.element_type
@@ -1378,9 +1460,9 @@ class VectorSSA(_RegisterSSA):
         if (
             src_token in ("f16", "bf16", "f32")
             and dst_token in _CAST_FP8_DTYPES
-            and params.round_mode not in (RoundMode.CAST_RINT, RoundMode.CAST_NONE)
+            and params.round_mode not in (RoundMode.CAST_ROUNDEVEN, RoundMode.CAST_NONE)
         ):
-            _op_error("cast", f"{src_token}->{dst_token} requires CAST_RINT or CAST_NONE")
+            _op_error("cast", f"{src_token}->{dst_token} requires CAST_ROUNDEVEN or CAST_NONE")
         if dst_token == "i8" and src_token in ("i16", "i32") and params.sat_mode is not SatMode.NOSAT:
             src_name = "Int16" if src_token == "i16" else "Int32"
             _op_error("cast", f"{src_name} to Int8 requires SatMode.NOSAT")
@@ -1450,7 +1532,7 @@ class VectorSSA(_RegisterSSA):
             if fp4_narrow and params.round_mode is RoundMode.CAST_ODD:
                 _op_error(
                     "cast",
-                    "BF16->FP4x2 supports CAST_ROUND/CAST_FLOOR/CAST_CEIL/CAST_TRUNC/CAST_RINT/CAST_NONE only",
+                    "BF16->FP4x2 supports CAST_ROUND/CAST_FLOOR/CAST_CEIL/CAST_TRUNC/CAST_ROUNDEVEN/CAST_NONE only",
                 )
             if fp4_narrow and params.sat_mode is not SatMode.UNKNOWN:
                 _op_error(
@@ -1940,9 +2022,7 @@ def _const_f32(value: float, *, loc: mlir_ir.Location | None = None) -> mlir_ir.
     return op.results[0]
 
 
-# AscendC Duplicate element types, plus the TLA byte-carried formats. Complex
-# elements have no TLA vector type and stay unsupported. i64 goes through the
-# linked bitcode helper: the AVE 64-bit broadcast ABI cannot legalize.
+# The AVE 64-bit integer broadcast ABI requires a linked bitcode helper.
 _FULL_SUPPORTED_DTYPES = frozenset(
     (
         "i1",
@@ -1963,6 +2043,7 @@ _FULL_SUPPORTED_DTYPES = frozenset(
         "hif8",
         "f4e2m1x2",
         "f4e1m2x2",
+        *_COMPLEX_COMPONENT_TYPES,
     )
 )
 # Bool/hif8/e8m0/fp4x2 broadcast an i8 byte; unsigned broadcasts the same-width
@@ -2594,24 +2675,24 @@ def _mask_ssa_type_for_element_type(
             "byte-aligned type that fits a 256-byte vector register "
             "(Bool is accepted as b8-width)",
         )
-    if double_vl:
-        if token not in ("i64", "u64"):
-            _op_error(
-                "mask",
-                f"length=tla.arch.VLx2 only supports b64 (i64/u64), got {token!r}",
-            )
-        return TlaMaskSSATypeDescriptor(physical_lanes=64)
-    return TlaMaskSSATypeDescriptor(physical_lanes=_vector_lane_count(element_bytes))
+    if double_vl and token not in _VECTOR_X2_ELEMENT_TYPES:
+        _op_error(
+            "mask", f"length=tla.arch.VLx2 only supports Int64, UInt64, ComplexFloat16 or ComplexFloat32, got {token!r}"
+        )
+    lanes = _vector_lane_count(element_bytes)
+    return TlaMaskSSATypeDescriptor(physical_lanes=2 * lanes if double_vl else lanes)
 
 
-def _require_mask_matches_element_type(op_name: str, mask_value: mlir_ir.Value, element_type: str) -> None:
+def _require_mask_matches_element_type(
+    op_name: str, mask_value: mlir_ir.Value, element_type: str, *, double_vl: bool = False
+) -> None:
     """The lane check, against an element type rather than a vector value.
 
     tla.full has to validate its mask against the *result* it is about to
     build, which does not exist yet, so the check cannot start from a Value.
     """
     mask_desc = _mask_ssa_type_for_mlir_value(mask_value)
-    expected_physical_lanes = _mask_ssa_type_for_element_type(element_type).physical_lanes
+    expected_physical_lanes = _mask_ssa_type_for_element_type(element_type, double_vl=double_vl).physical_lanes
     if mask_desc.physical_lanes != expected_physical_lanes:
         _op_error(
             op_name,
@@ -2983,8 +3064,10 @@ def _require_resolved_metadata_leaves(tensor: mlir_ir.Value, tree: Any, field: s
 # Layout constants aligned with ``catlass/catlass.hpp`` and ``tla/layout.hpp``.
 _CATLASS_BYTE_PER_C0 = 32
 _CATLASS_C0_NUM_PER_FRACTAL = 16
+_CATLASS_MAX_DATA_COPY_BLOCK_COUNT = 4095
 _MX_SCALE_GM_LAYOUT_TOKENS = frozenset({"RowMajorMxScaleA", "ColMajorMxScaleA", "RowMajorMxScaleB", "ColMajorMxScaleB"})
 _LINEAR_LAYOUT_TOKENS = frozenset({"RowMajor", "ColumnMajor", "VectorLayout"})
+_SMALL_C0_LAYOUT_TOKENS = frozenset({"zNSmallC0", "nZSmallC0"})
 # Orientation of a linear layout, named once. Everything downstream -- stride
 # derivation, the dynamic GM prologue, leading-dim inference -- must ask these
 # rather than compare against "RowMajor"/"ColumnMajor" literally: a tag that is
@@ -3069,8 +3152,8 @@ def _validate_ceil_div_operand(value: int | Int32, name: str) -> None:
 
     if isinstance(literal, float):
         raise TypeError(f"ceil_div {name} must be an integer")
-    if not -(1 << 31) <= literal < (1 << 31):
-        raise ValueError(f"ceil_div {name} is outside the Int32 range")
+    if not 0 <= literal < (1 << 31):
+        raise ValueError(f"ceil_div {name} must be in the range [0, 2147483647]")
 
 
 def ceil_div(num1: int | Int32, num2: int | Int32) -> int | Int32:
@@ -3102,19 +3185,34 @@ def ceil_div(num1: int | Int32, num2: int | Int32) -> int | Int32:
     lhs = num1.value if isinstance(num1, Int32) else num1
     rhs = num2.value if isinstance(num2, Int32) else num2
     if not isinstance(lhs, mlir_ir.Value) and not isinstance(rhs, mlir_ir.Value):
-        quotient, remainder = divmod(lhs, rhs) if rhs else (0, 0)
-        result = quotient + int(remainder != 0)
+        result = (lhs + rhs - 1) // rhs if rhs != 0 else 0
         return result if type(num1) is int and type(num2) is int else Int32(result)
+
+    if not isinstance(rhs, mlir_ir.Value):
+        if rhs == 0:
+            return Int32(0)
+        adjusted = (Int32(lhs) + Int32(rhs - 1)).ir_value()
+        quotient = _mlir_arith.DivUIOp(adjusted, Int32(rhs).ir_value()).result
+        # Constant-divisor ceil_div is left as an unsigned division here. The
+        # marker lets tla-lower-scalar-ops choose a target-specific reciprocal
+        # sequence without duplicating magic-number arithmetic in the frontend.
+        quotient.owner.attributes["tla.ceil_div_fast_div"] = mlir_ir.UnitAttr.get()
+        return Int32(quotient)
 
     numerator = Int32(lhs)
     divisor = Int32(rhs)
     zero = Int32(0)
+    one = Int32(1)
     nonzero = (divisor != zero).ir_value()
-    safe_divisor = Int32(_mlir_arith.SelectOp(nonzero, divisor.ir_value(), Int32(1).ir_value()).result)
-    quotient = numerator // safe_divisor
-    remainder = numerator % safe_divisor
-    rounded = quotient + (remainder != zero).to(Int32)
-    return Int32(_mlir_arith.SelectOp(nonzero, rounded.ir_value(), zero.ir_value()).result)
+    branch = _mlir_scf.IfOp(nonzero, [Int32.mlir_type()], hasElse=True)
+    with mlir_ir.InsertionPoint(branch.then_block):
+        # The adjusted numerator fits unsigned i32, including above INT32_MAX.
+        adjusted = (numerator + divisor - one).ir_value()
+        rounded = _mlir_arith.DivUIOp(adjusted, divisor.ir_value()).result
+        _mlir_scf.YieldOp([rounded])
+    with mlir_ir.InsertionPoint(branch.else_block):
+        _mlir_scf.YieldOp([zero.ir_value()])
+    return Int32(branch.result)
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -3615,6 +3713,16 @@ def _remap_tensor_like_prefix_fields_for_layout_trees(
     c0_num_per_fractal = _CATLASS_C0_NUM_PER_FRACTAL
     origin_shape_tree: tuple[Any, ...] = (rows, cols)
     coord_tree: tuple[Any, ...] = (0, 0)
+
+    if layout_tag in _SMALL_C0_LAYOUT_TOKENS:
+        # The physical group contains four transfer units. FP4 stores two
+        # logical elements in each unit. Keep the original extent for L0.
+        width = 4 * (_FP4_PER_BYTE if dtype in _FP4_FORMATS else 1)
+        if layout_tag == "zNSmallC0":
+            shape, stride = (rows, width), (width, 1)
+        else:
+            shape, stride = (width, cols), (1, width)
+        return _RemappedTensorMetadata(shape, stride, coord_tree, origin_shape_tree, shape, stride)
 
     linear_alignment_elements = _linear_stride_alignment_elements(dtype_size_bits(dtype), linear_stride_alignment_bytes)
 
@@ -4265,7 +4373,8 @@ def _dtype_to_str(value: Any) -> str:
 
 
 def _op_error(op_name: str, message: str) -> None:
-    raise TlaCoreAPIError(f"tla.{op_name}: {message}")
+    qualified_name = op_name if op_name.startswith("tla_dist.") else f"tla.{op_name}"
+    raise TlaCoreAPIError(f"{qualified_name}: {message}")
 
 
 def _type_name(value: Any) -> str:
@@ -4567,8 +4676,9 @@ _PRINT_TENSOR_SUPPORTED_DTYPES = (
     "u32",
 )
 _PRINT_TENSOR_SUPPORTED_DTYPES_TEXT = ", ".join(_PRINT_TENSOR_SUPPORTED_DTYPES)
-_DEBUG_PRINT_SUPPORTED_DTYPES = _PRINT_TENSOR_SUPPORTED_DTYPES
-_DEBUG_PRINT_SUPPORTED_DTYPES_TEXT = _PRINT_TENSOR_SUPPORTED_DTYPES_TEXT
+_EXTENDED_TENSOR_PRINT_DTYPES = ('i1', 'bf16', 'i64', 'u64', 'f8e4m3fn', 'f8e5m2', 'f8e8m0', 'hif8')
+_DEBUG_PRINT_SUPPORTED_DTYPES = (*_PRINT_TENSOR_SUPPORTED_DTYPES, "i1", "bf16", "i64", "u64")
+_DEBUG_PRINT_SUPPORTED_DTYPES_TEXT = ", ".join(_DEBUG_PRINT_SUPPORTED_DTYPES)
 
 
 def _is_supported_debug_print_scalar_type(value_type: mlir_ir.Type) -> bool:
@@ -4577,7 +4687,7 @@ def _is_supported_debug_print_scalar_type(value_type: mlir_ir.Type) -> bool:
     if not mlir_ir.IntegerType.isinstance(value_type):
         return False
     int_type = mlir_ir.IntegerType(value_type)
-    return int_type.width in (8, 16, 32) and (int_type.is_signless or int_type.is_unsigned)
+    return int_type.width in (8, 16, 32, 64) and (int_type.is_signless or int_type.is_unsigned)
 
 
 def _print_scalar_type_error(value_type: Any) -> NoReturn:
@@ -4595,7 +4705,7 @@ _DEBUG_PRINT_FORMAT_SLOT_BYTES = 8
 
 class _TlaPrintSignature(inspect.Signature):
     def __str__(self) -> str:
-        return "(value, *args, /)"
+        return "(value, /, *args, desc=None)"
 
 
 def _validate_debug_print_format_text(format_value: str) -> None:
@@ -4674,45 +4784,26 @@ def _check_formatted_print_arg(value: Any) -> None:
         isinstance(resolved, mlir_ir.Value) and _tla_type_bridge.type_is_tensor(resolved.type)
     ):
         _op_error("print", "tensor arguments are unsupported in formatted print calls")
-    if isinstance(resolved, bool):
-        _print_scalar_type_error("bool")
 
 
 def _materialize_debug_print_numeric(value: Numeric, *, loc: mlir_ir.Location | None) -> mlir_ir.Value:
     value_type = type(value).mlir_type()
-    if isinstance(value.value, mlir_ir.Value):
-        if type(value).is_integer and not type(value).signed and value.value.type != value_type:
-            # Printing uses the operand type to select unsigned formatting and extension.
-            return mlir_ir.Operation.create(
-                "builtin.unrealized_conversion_cast",
-                operands=[value.value],
-                results=[value_type],
-                loc=loc,
-            ).results[0]
-        return value.value
-    if mlir_ir.IntegerType.isinstance(value_type):
-        int_type = mlir_ir.IntegerType(value_type)
-        if int_type.is_unsigned:
-            signless_type = mlir_ir.IntegerType.get_signless(int_type.width)
-            constant = mlir_ir.Operation.create(
-                "arith.constant",
-                results=[signless_type],
-                attributes={"value": mlir_ir.IntegerAttr.get(signless_type, int(value.value))},
-                loc=loc,
-            ).results[0]
-            return mlir_ir.Operation.create(
-                "builtin.unrealized_conversion_cast",
-                operands=[constant],
-                results=[value_type],
-                loc=loc,
-            ).results[0]
-    return value.ir_value(loc=loc)
+    operand = value.value if isinstance(value.value, mlir_ir.Value) else value.ir_value(loc=loc)
+    if type(value).is_integer and not type(value).signed and operand.type != value_type:
+        # SIMT uses signless integers, but printing selects its format and extension from the operand type.
+        return mlir_ir.Operation.create(
+            "builtin.unrealized_conversion_cast",
+            operands=[operand],
+            results=[value_type],
+            loc=loc,
+        ).results[0]
+    return operand
 
 
 def _print_scalar_operand(value: Any, *, loc: mlir_ir.Location | None) -> mlir_ir.Value:
     resolved = _resolve_bound_value(value)
     if isinstance(resolved, bool):
-        _print_scalar_type_error("bool")
+        return _const_i32(int(resolved), loc=loc)
     if isinstance(resolved, int):
         if not _DEBUG_PRINT_I32_MIN <= resolved <= _DEBUG_PRINT_I32_MAX:
             _op_error("print", f"Python int {resolved} is outside signless i32 range")
@@ -4723,30 +4814,43 @@ def _print_scalar_operand(value: Any, *, loc: mlir_ir.Location | None) -> mlir_i
         dtype = type(resolved).dtype.lower()
         if dtype not in _DEBUG_PRINT_SUPPORTED_DTYPES:
             _print_scalar_type_error(dtype)
-        return _materialize_debug_print_numeric(resolved, loc=loc)
+        if isinstance(resolved, Bool):
+            return resolved.to(Int32).ir_value(loc=loc)
+        if isinstance(resolved, BFloat16):
+            return resolved.to(Float32).ir_value(loc=loc)
+        resolved = _materialize_debug_print_numeric(resolved, loc=loc)
     if isinstance(resolved, VectorSSA):
         resolved = _resolve_bound_value(resolved.value)
     if not isinstance(resolved, mlir_ir.Value):
         _print_scalar_type_error(_type_name(value))
 
     value_type = resolved.type
+    if mlir_ir.IntegerType.isinstance(value_type) and mlir_ir.IntegerType(value_type).width == 1:
+        return Bool(resolved).to(Int32).ir_value(loc=loc)
+    if isinstance(value_type, mlir_ir.BF16Type):
+        return BFloat16(resolved).to(Float32).ir_value(loc=loc)
     if _is_supported_debug_print_scalar_type(value_type):
+        if _is_wide_print_operand(resolved) and _runtime._has_enclosing_region("vec.func"):
+            _op_error("print", "64-bit scalar printing requires scalar code outside tla.vec.func")
         return resolved
     _print_scalar_type_error(value_type)
 
 
+def _is_wide_print_operand(value: mlir_ir.Value) -> bool:
+    return mlir_ir.IntegerType.isinstance(value.type) and mlir_ir.IntegerType(value.type).width == 64
+
+
 def _emit_scalar_print(value: Any, *, loc: mlir_ir.Location | None) -> None:
-    if isinstance(value, bool):
-        _print_scalar_type_error("bool")
     if isinstance(value, int) and not _DEBUG_PRINT_I32_MIN <= value <= _DEBUG_PRINT_I32_MAX:
         _op_error("print", f"Python int {value} is outside signless i32 range")
     _require_frontend_state("print")
     _runtime._require_enclosing_cube_or_vector("print")
-    _tla_ops_gen.debug_print([_print_scalar_operand(value, loc=loc)], loc=loc)
+    operand = _print_scalar_operand(value, loc=loc)
+    _tla_ops_gen.debug_print([operand], loc=loc)
 
 
 def _emit_formatted_print(format_value: str, args: Sequence[Any], *, loc: mlir_ir.Location | None) -> None:
-    field_count, _ = _parse_debug_print_format(format_value)
+    field_count, generated_length = _parse_debug_print_format(format_value)
     if field_count != len(args):
         _op_error(
             "print",
@@ -4763,6 +4867,7 @@ def _emit_formatted_print(format_value: str, args: Sequence[Any], *, loc: mlir_i
         if not _is_supported_debug_print_scalar_type(operand_type):
             _print_scalar_type_error(operand_type)
         operands.append(operand)
+    _check_debug_print_record_size(field_count, generated_length + sum(map(_is_wide_print_operand, operands)))
     _tla_ops_gen.debug_print(operands, format=format_value, loc=loc)
 
 
@@ -4811,7 +4916,7 @@ def _static_nz_physical_element_offset(descriptor: TlaTensorTypeDescriptor, coor
     return sum(index * stride for index, stride in zip(packed_coord, packed_stride, strict=True))
 
 
-def _emit_tensor_print(value: Any, length: Any, *, loc: mlir_ir.Location | None) -> None:
+def _emit_tensor_print(value: Any, length: Any, *, desc: int | None = None, loc: mlir_ir.Location | None) -> None:
     """Dump a physical prefix of one rank-1/rank-2 supported GM, UB, L1, or L0C tensor.
 
     Read contiguously from the view's starting address without following strides.
@@ -4839,19 +4944,21 @@ def _emit_tensor_print(value: Any, length: Any, *, loc: mlir_ir.Location | None)
         _op_error("print", "tensor printing inside a SIMD vec.func requires UB storage")
     if addrspace not in ("gm", "ub", "l1", "l0c"):
         _op_error("print", "requires a GM-, UB-, L1-, or L0C-resident tensor")
-    if descriptor.element_type not in _PRINT_TENSOR_SUPPORTED_DTYPES:
+    supported_dtypes = _PRINT_TENSOR_SUPPORTED_DTYPES
+    if not in_vf:
+        supported_dtypes += _EXTENDED_TENSOR_PRINT_DTYPES
+    if descriptor.element_type not in supported_dtypes:
         _op_error(
             "print",
-            f"unsupported tensor dtype {descriptor.element_type}; supported dtypes: "
-            f"{_PRINT_TENSOR_SUPPORTED_DTYPES_TEXT}",
+            f"unsupported tensor dtype {descriptor.element_type}; supported dtypes: {', '.join(supported_dtypes)}",
         )
     if addrspace == "ub" and not in_vector:
         _op_error("print", "UB tensor printing requires AIV placement")
     if addrspace == "l1":
         if not in_cube:
             _op_error("print", "L1 tensor printing requires AIC placement")
-        if descriptor.layout_tag not in ("zN", "nZ"):
-            _op_error("print", "L1 tensor printing requires a zN or nZ layout")
+        if descriptor.layout_tag not in ("zN", "nZ", "VectorLayout"):
+            _op_error("print", "L1 tensor printing requires a zN, nZ, or VectorLayout layout")
     if addrspace == "l0c":
         if not in_cube:
             _op_error("print", "L0C tensor printing requires AIC placement")
@@ -4859,8 +4966,7 @@ def _emit_tensor_print(value: Any, length: Any, *, loc: mlir_ir.Location | None)
             _op_error("print", "L0C tensor printing requires L0Clayout")
     logical_shape = (
         descriptor.origin_shape
-        if addrspace in ("l1", "l0c")
-        or descriptor.layout_tag
+        if descriptor.layout_tag
         in (
             "zN",
             "nZ",
@@ -4880,27 +4986,33 @@ def _emit_tensor_print(value: Any, length: Any, *, loc: mlir_ir.Location | None)
     dynamic_shape = any(extent < 0 for extent in shape)
     if addrspace == "l1":
         coord = _print_tensor_shape_pattern_leaves(descriptor.coord)
-        if len(shape) != 2 or len(coord) != 2 or any(value < 0 for value in (*shape, *coord)):
-            _op_error(
-                "print",
-                "L1 tensor printing requires static rank-2 shape and coordinates",
-            )
-        rows, cols = shape
-        row, col = coord
-        c0_elements, _ = _c0_geometry(dtype_size_bits(descriptor.element_type))
-        if descriptor.layout_tag == "zN":
-            if cols != c0_elements:
-                _op_error(
-                    "print",
-                    f"zN L1 tensor printing requires logical shape [M, {c0_elements}] for {descriptor.element_type}",
-                )
+        if descriptor.layout_tag == "VectorLayout":
+            stride = _print_tensor_shape_pattern_leaves(descriptor.stride)
+            if len(shape) != 1 or len(coord) != 1 or stride != (1,) or any(value < 0 for value in (*shape, *coord)):
+                _op_error("print", "L1 VectorLayout printing requires a static contiguous rank-1 view")
+            element_offset = coord[0]
         else:
-            if rows != c0_elements:
+            if len(shape) != 2 or len(coord) != 2 or any(value < 0 for value in (*shape, *coord)):
                 _op_error(
                     "print",
-                    f"nZ L1 tensor printing requires logical shape [{c0_elements}, N] for {descriptor.element_type}",
+                    "L1 tensor printing requires static rank-2 shape and coordinates",
                 )
-        element_offset = _static_nz_physical_element_offset(descriptor, (row, col))
+            rows, cols = shape
+            row, col = coord
+            c0_elements, _ = _c0_geometry(dtype_size_bits(descriptor.element_type))
+            if descriptor.layout_tag == "zN":
+                if cols != c0_elements:
+                    _op_error(
+                        "print",
+                        f"zN L1 tensor printing requires logical shape [M, {c0_elements}] for {descriptor.element_type}",
+                    )
+            else:
+                if rows != c0_elements:
+                    _op_error(
+                        "print",
+                        f"nZ L1 tensor printing requires logical shape [{c0_elements}, N] for {descriptor.element_type}",
+                    )
+            element_offset = _static_nz_physical_element_offset(descriptor, (row, col))
         element_bytes = dtype_size_bytes(descriptor.element_type)
         byte_offset = element_offset * element_bytes
         if byte_offset > _LOCAL_PRINT_MAX_BYTE_OFFSET:
@@ -4932,7 +5044,12 @@ def _emit_tensor_print(value: Any, length: Any, *, loc: mlir_ir.Location | None)
             _op_error("print", "requires a statically proven 32-byte aligned L0C address")
         shape = (16, 16)
     element_count = None if dynamic_shape else math.prod(shape)
-    max_length = 8 if addrspace == "l1" else 256 if addrspace == "l0c" else _PRINT_TENSOR_MAX_F32_ELEMENTS
+    element_bytes = dtype_size_bytes(descriptor.element_type)
+    max_length = _builtins.min(_PRINT_TENSOR_MAX_F32_ELEMENTS, _PRINT_TENSOR_MAX_F32_ELEMENTS * 4 // element_bytes)
+    if addrspace == "l1":
+        max_length = 64
+    elif addrspace == "l0c":
+        max_length = 256
     if in_vf and not _runtime._in_simt_vec_func():
         max_length = 1952 // dtype_size_bytes(descriptor.element_type)
     if length is None:
@@ -4965,12 +5082,12 @@ def _emit_tensor_print(value: Any, length: Any, *, loc: mlir_ir.Location | None)
             )
         if element_count is not None and static_length > element_count:
             _op_error("print", "length must not exceed the tensor element count")
-        if addrspace == "l0c" and static_length != 256:
-            _op_error("print", "L0C tensor printing requires exactly 256 elements")
     length_value = _as_i64_value(static_length if static_length is not None else length, loc=loc)
 
     print_op = _tla_ops_gen.print_tensor(value, length_value, shape, loc=loc)
     operation = print_op.operation
+    if desc is not None:
+        operation.attributes["tla.print.desc"] = mlir_ir.IntegerAttr.get(mlir_ir.IntegerType.get_signless(64), desc)
     parent = operation.parent
     while parent is not None:
         if parent.name in {"scf.if", "scf.for", "scf.while"}:
@@ -5012,18 +5129,26 @@ def print(*args: object, **kwargs: object) -> None:
 
         Parameters:
         - *`args`* (`object`): Values to print (variadic positional arguments). Required.
-        - **`kwargs`** (`object`): Keyword arguments are not accepted; passing any raises an error. Optional.
+        - `desc` (`int | None`): Optional label for distinguishing Tensor print records in scalar regions. The label appears in the output. If an integer is provided, it must be a compile-time Python `int` within the `uint32` range.
 
         Constraints:
         - Call inside `tla.cube()` / `tla.vector()` or their SIMD/SIMT `tla.vec.func` regions; output order across threads, cores and channels is unspecified.
-        - Supported dtypes are `f16`, `f32`, `i8`, `i16`, `i32`, `u8`, `u16` and `u32`. Cube prints GM/L1/L0C Tensors, outer Vector prints GM/UB Tensors, SIMD prints scalars, registers and UB Tensors, and SIMT prints per-thread scalars and statically shaped GM/UB Tensors.
+        - Supported dtypes are `f16`, `f32`, `i8`, `i16`, `i32`, `u8`, `u16` and `u32`. Cube prints GM/L1/L0C Tensors, outer Vector prints GM/UB Tensors, SIMD prints scalars, registers and UB Tensors, and SIMT prints per-thread scalars and statically shaped GM/UB Tensors. Outer Cube and outer Vector Tensor printing also supports Bool, BF16, Int64, UInt64 and the FP8 E4M3FN, E5M2, E8M0 and HiFloat8 formats.
+        - Scalar printing additionally accepts Bool and BF16. Int64 and UInt64 are supported in scalar AIC/AIV code outside vector functions.
         - Strings must be host-side `str` values with ASCII characters only and no NUL bytes. A format string accepts at most eight empty `{}` fields, whose count must equal the number of arguments; format specifiers, indexes and names such as `{:d}`, `{0}` and `{name}` are rejected. `{{`/`}}` print literal braces and `%` prints literally.
         - GM/UB Tensors are rank 1 or 2; printing reads a contiguous prefix from the view start and ignores strides. The caller ensures the data is ready and readable.
         - `length` is an integer element count, omitted only for a static Tensor whose elements all fit one call. A register defaults to its valid element count, or its physical capacity when that count is dynamic.
-        - L1 requires Cube placement, a 32-byte-aligned zN/nZ dense prefix with a 32-byte C0 dimension, and at most 8 elements; L0C requires Cube placement, L0Clayout and a 32-byte-aligned 16x16 view (256 elements). L1 and L0C cannot be combined, and L0A/L0B are unsupported.
+        - Of L1, L0A, L0B, and L0C, only L1 and L0C tensors can be printed.
+        - A kernel cannot combine L1 and L0C printing.
+        - L1 tensors must be on Cube. At most 64 elements can be printed.
+          - Both `VectorLayout` and `zN`/`nZ` require a 32-byte-aligned starting address.
+          - `VectorLayout` supports only contiguous prefixes.
+          - `zN`/`nZ` supports only dense prefixes whose `C0` dimension occupies 32 bytes.
+        - L0C tensors must be on Cube and use `L0Clayout`.
+          - The backing view must be 16 × 16 (256 elements) with a 32-byte-aligned starting address.
         - SIMD orders print reads against preceding/subsequent Vector stores. SIMT printing does not synchronize threads; shared UB requires a block-wide barrier. Other dependencies remain the caller's responsibility.
         - Printing adds buffer, transfer and stream-synchronization costs; remove calls before performance measurements.
-        - Per-call limits, alignment, runtime length handling, synchronization examples, log capacity, truncation and error recovery are described in the Printing Guide.
+        - Per-call limits: a Cube print of a GM Tensor and an outer Vector print of a GM or UB Tensor accept at most 131056 Int64 or UInt64 elements and at most 262112 elements of other dtypes; a SIMD register print covers at most one 256-byte register; a SIMD UB Tensor print covers at most 1952 data bytes; a SIMT print of a statically shaped GM or UB Tensor accepts at most 262112 elements. Alignment, runtime length handling, synchronization examples, log capacity, truncation and error recovery rules are in the [Printing Guide](../kernel_development/evaluation/print.md).
 
         Example:
         ```python
@@ -5044,8 +5169,15 @@ def print(*args: object, **kwargs: object) -> None:
                     tla.print(source_gm, 8)
         ```
     """
-    if kwargs:
-        _op_error("print", "does not accept keyword arguments")
+    if kwargs and (kwargs.keys() != {"desc"} or not args or _category(args[0]) != "tensor"):
+        _op_error("print", "does not accept keyword arguments other than desc for tensor printing")
+    desc = kwargs.get("desc")
+    if desc is not None:
+        if type(desc) is not int or not 0 <= desc < 2**32:
+            _op_error("print", "desc must be a compile-time uint32 integer")
+        if _runtime._has_enclosing_region("vec.func"):
+            _op_error("print", "desc requires scalar code outside tla.vec.func")
+
     if len(args) < 1:
         _op_error("print", f"expects at least one positional argument; got {len(args)}")
 
@@ -5063,10 +5195,11 @@ def print(*args: object, **kwargs: object) -> None:
                 f"tensor printing expects one tensor and optional length; got {len(args)} arguments",
             )
         if _runtime._current_frontend_state() is None:
-            return _emit_tensor_print(value, args[1] if len(args) == 2 else None, loc=None)
+            return _emit_tensor_print(value, args[1] if len(args) == 2 else None, desc=desc, loc=None)
         return _emit_tensor_print(
             value,
             args[1] if len(args) == 2 else None,
+            desc=desc,
             loc=_capture_user_loc(),
         )
     if isinstance(value, str):
@@ -5084,6 +5217,7 @@ print.__signature__ = _TlaPrintSignature(
     [
         inspect.Parameter("value", inspect.Parameter.POSITIONAL_ONLY),
         inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL),
+        inspect.Parameter("desc", inspect.Parameter.KEYWORD_ONLY, default=None),
     ]
 )
 
@@ -5296,9 +5430,9 @@ def make_shape(
     Description:
         Build a shape; components may be nested tuples.
 
-        Inside ``@tla.kernel``: builds packed `!tla.shape`. Outside a kernel:
-        same ``_Shape`` type with Host int-tree components for
-        ``tla.make_layout`` / Host ``tla.make_tensor``.
+        Inside `@tla.kernel`: builds packed `!tla.shape`. Outside a kernel:
+        same `_Shape` type with Host int-tree components for
+        `tla.make_layout` / Host `tla.make_tensor`.
 
         Parameters:
         - *`components`* (`IndexTree`): Shape components per dimension. Nested
@@ -5309,7 +5443,7 @@ def make_shape(
         - Kernel path: must be inside `@tla.kernel`.
         - Host path: no frontend; int trees only.
         - Provide at least one shape component.
-        - RowMajor / ColumnMajor: use a 2D shape `(M, N)`.
+        - A linear shape may be 1-D `(N,)`, 2-D `(M, N)`, or 3-D `(B, M, N)`.
         - `zN` / `nZ` / `L0Clayout` / `zNUnAlign`: for `make_layout` /
           `make_tensor`, use a nested physical shape `((m0, m1), (n0, n1))`.
           A plain 2D `(M, N)` is **not** valid for those tags; either nest it, or
@@ -5318,6 +5452,9 @@ def make_shape(
 
         Example:
         ```python
+        # Linear 1-D:
+        shape_1d = tla.make_shape(32)
+
         # RowMajor / ColumnMajor (logical 2D):
         shape = tla.make_shape(256, 128)
 
@@ -5346,8 +5483,8 @@ def make_coord(
     Description:
         Build a coordinate tree.
 
-        Inside ``@tla.kernel``: builds packed `!tla.coord`. Outside a kernel:
-        same ``_Coord`` type with Host int-tree components.
+        Inside `@tla.kernel`: builds packed `!tla.coord`. Outside a kernel:
+        same `_Coord` type with Host int-tree components.
 
         Parameters:
         - *`components`* (`IndexTree`): Coordinate components per dimension. Required.
@@ -5383,8 +5520,8 @@ def make_stride(
     Description:
         Build a stride (same nesting rules as `make_shape`).
 
-        Inside ``@tla.kernel``: builds packed `!tla.stride`. Outside a kernel:
-        same ``_Stride`` type with Host int-tree components.
+        Inside `@tla.kernel`: builds packed `!tla.stride`. Outside a kernel:
+        same `_Stride` type with Host int-tree components.
 
         Parameters:
         - *`components`* (`IndexTree`): Stride components per dimension. Required.
@@ -5394,14 +5531,16 @@ def make_stride(
 
           | Layout | Typical `make_stride(...)` | Meaning |
           | --- | --- | --- |
+          | RowMajor / ColumnMajor / VectorLayout 1-D `(N,)` | `(1,)` | Unit stride along the single axis |
           | RowMajor 2D `(M, N)` | `(N, 1)` | Row step is `N` elements; column step is 1 |
           | ColumnMajor 2D `(M, N)` | `(1, M)` | Row step is 1; column step is `M` |
           | `zN` / `nZ` / … | nested `((s00, s01), (s10, s11))` | Same nesting as physical `shape`; values must match the layout tag |
 
-          For `zN` / `nZ` / `L0Clayout` / `zNUnAlign`, C0 is 32 bytes and
-          the M-side block size is 16. Let
-          `elems_per_c0 = 32 // sizeof(dtype)` (f16→16, f32→8) and
-          `elems_per_block = elems_per_c0 * 16`.
+          For `zN` / `nZ` / `zNUnAlign`, C0 is 32 bytes and the M-side block
+          size is 16. Let `elems_per_c0 = 32 // sizeof(dtype)` (f16→16, f32→8)
+          and `elems_per_block = elems_per_c0 * 16`.
+
+          `L0Clayout` uses 16×16 fractals with 256 elements per fractal.
 
         Constraints:
         - Kernel path: must be inside `@tla.kernel`.
@@ -5413,6 +5552,9 @@ def make_stride(
 
         Example:
         ```python
+        # Linear 1-D:
+        stride_1d = tla.make_stride(1)
+
         # RowMajor 2D (logical 256x128, tightly packed):
         stride = tla.make_stride(128, 1)
 
@@ -5455,18 +5597,20 @@ def make_layout(
     Description:
         Compose a layout from shape / stride.
 
-        Inside ``@tla.kernel``: builds `!tla.layout` (maps to `tla.make_layout`);
-        ``shape`` / ``stride`` must come from ``make_shape`` / ``make_stride``.
+        Inside `@tla.kernel`: builds `!tla.layout` (maps to `tla.make_layout`);
+        `shape` / `stride` must come from `make_shape` / `make_stride`.
 
-        Outside a kernel: same ``_Layout`` type; ``shape`` / ``stride`` from Host
-        ``make_shape`` / ``make_stride`` (or equivalent int trees) for
-        Host ``tla.make_tensor``.
+        Outside a kernel: same `_Layout` type; `shape` / `stride` from Host
+        `make_shape` / `make_stride` (or equivalent int trees) for
+        Host `tla.make_tensor`.
 
         Parameters:
         - `shape` (`_Shape` | int tree): From `tla.make_shape`. Host also accepts a
-          Python int tree. RowMajor / ColumnMajor: `(M, N)` or `(B, M, N)`.
-          NZ-family layouts use `((m0, m1), (n0, n1))`, optionally preceded by
-          a scalar batch mode `(B, (m0, m1), (n0, n1))`.
+          Python int tree. RowMajor / ColumnMajor: `(N,)`, `(M, N)`, or
+          `(B, M, N)`. `make_tensor` checks whether a linear layout can
+          become a tensor. NZ-family layouts use
+          `((m0, m1), (n0, n1))`, optionally preceded by a scalar batch mode
+          `(B, (m0, m1), (n0, n1))`.
         - `stride` (`_Stride` | int tree): From `tla.make_stride`. Host also accepts
           a Python int tree with the same nesting as `shape`.
         - `origin_shape` (`_Shape` | int tree | None): Logical working shape.
@@ -5490,6 +5634,12 @@ def make_layout(
 
         Example:
         ```python
+        layout_1d = tla.make_layout(
+            tla.make_shape(32),
+            tla.make_stride(1),
+            layoutTag=tla.arch.RowMajor,
+        )
+
         layout = tla.make_layout(
             tla.make_shape(256, 128),
             tla.make_stride(128, 1),
@@ -5696,7 +5846,12 @@ def _emit_tile_view(
     _require_frontend_state("tile_view")
     _reject_simt_tensor_construction("tile_view")
     source_value = _as_value(source)
-    view_ty = _format_tensor_type_descriptor(source_value, shape._components, coord._components)
+    source_type = _tla_tensor_type_for_mlir_value(source_value)
+    if source_type.addrspace == "rmem":
+        _op_error("tile_view", "rmem tensors support only scalar element access")
+    if source_type.layout_tag in _SMALL_C0_LAYOUT_TOKENS:
+        _op_error("tile_view", "SmallC0 requires a complete L1 matrix")
+    view_ty = _format_tensor_type_descriptor(source_type, shape._components, coord._components)
     result = _tla_ops_gen.tile_view(
         _coerce_type(view_ty),
         source_value,
@@ -5713,7 +5868,12 @@ def _emit_tile_view(
         }
         tile_shape_tree = _components_to_index_tree(shape._components)
         tile_coord_tree = _components_to_index_tree(coord._components)
-        shape_meta = _metadata_from_type_tree(view_ty.shape, list(_flatten_tla_tuple(tile_shape_tree)))
+        # Tile sizes are logical dimensions, including the static ones.
+        # Packed views expose the corresponding nested physical shape.
+        shape_meta = tile_shape_tree
+        if view_ty.layout_tag in _NZ_FAMILY_LAYOUT_TOKENS:
+            packed = _materialize_layout_trees_from_origin(tile_shape_tree, view_ty.element_type, view_ty.layout_tag)
+            shape_meta = packed[0] if packed is not None else view_ty.shape
         metadata = {
             "shape": shape_meta,
             "stride": source_meta["stride"],
@@ -5799,6 +5959,8 @@ def get_tile(
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
+        - `coord` and `shape` must be flat 2-D or 3-D. A 1-D `coord` and
+          `shape` are rejected.
         - Result `coord` is `coord + source.coord`; `origin_shape` is `shape`
           cropped to the source extent; physical `shape` is regenerated from
           that crop; `stride` is unchanged.
@@ -5841,6 +6003,8 @@ def get_tile(
         )
 
     source_value = _as_value(tensor)
+    if _tla_tensor_type_for_mlir_value(source_value).addrspace == "rmem":
+        _op_error(op_name, "rmem tensors support only scalar element access")
     parent_shape = _tensor_metadata_field(source_value, "shape")
     parent_stride = _tensor_metadata_field(source_value, "stride")
     parent_coord = _tensor_metadata_field(source_value, "coord")
@@ -5927,27 +6091,35 @@ def make_tensor(
     Description:
         Build a tensor from an explicit pointer, layout, and optional coord.
 
-        Inside ``@tla.kernel``: builds packed `!tla.tensor` IR.
+        Inside `@tla.kernel`: builds packed `!tla.tensor` IR.
         Outside a kernel: same entry binds a Host tensor from Host
-        ``tla.make_ptr`` / ``tla.make_layout`` (no DLPack).
+        `tla.make_ptr` / `tla.make_layout` (no DLPack).
 
         Parameters:
         - `ptr` (`Pointer`): Underlying data pointer (`!tla.ptr` in Kernel, or
-          Host ``make_ptr``). Required.
+          Host `make_ptr`). Required.
         - `layout` (`TlaLayout`): Tensor layout from `tla.make_layout`. Required.
         - `coord` (`CoordLike | None`): Optional start coordinate; treated as zeros when omitted. Optional, default `None`.
 
         Constraints:
         - Kernel path: must be inside `@tla.kernel`; pointer, layout, and coord
           must match the target address space and dtype.
-        - Host path: no frontend; Host ``make_ptr`` / ``make_layout`` only.
+        - Host path: no frontend; Host `make_ptr` / `make_layout` only.
           Nested NZFamily 2x2 trees must satisfy layout traits and have a flat
           logical origin `(M, N)`. Trait-valid partial views are allowed. For a
-          full-tile remap and buffer validation, use ``from_dlpack``. ``loc`` is ignored.
+          full-tile remap and buffer validation, use `from_dlpack`. `loc` is ignored.
         - `coord` defaults to a zero coord matching the layout's rank (rank-2 ->
           `make_coord(0, 0)`, rank-1 -> `make_coord(0)`). Element type and address
           space come from `ptr`; layout tag, shape, stride, and origin
           come from the layout (origin defaults to `shape`).
+        - Kernel `make_tensor` accepts a 1-D, 2-D, or 3-D linear layout.
+          When the stride of a 1-D linear tensor constructed in the kernel is static, it must be `1`.
+          A 1-D `RowMajor` or 1-D `ColumnMajor` tensor may use a dynamic stride; a dynamic stride on a 1-D `VectorLayout` tensor is rejected.
+        - Host `make_tensor` can bind a 1-D `RowMajor`, `ColumnMajor`, or
+          `VectorLayout` tensor. The conditions for passing that Host tensor
+          as a GM kernel argument are listed in the
+          [`tla.kernel`](runtime/kernel_entry.md#tlakernel) table
+          "GM tensor arguments".
         - Kernel lowering supports `RowMajor`, `ColumnMajor`, `VectorLayout`, `zN`, `nZ`,
           `L0Clayout`, `zNUnAlign`, on-chip MX scale tags `zZMxScale` and `nNMxScale`,
           and GM MX scale tags `RowMajorMxScaleA`, `ColMajorMxScaleA`, `RowMajorMxScaleB`,
@@ -6012,14 +6184,15 @@ def make_tensor(
         or (dtype in _B64_STAGING_DTYPES and addr == "gm" and layout._layout_tag == "RowMajor")
         or (
             dtype in _B64_STAGING_DTYPES
-            and addr in _B64_STAGING_ADDRSPACES
+            and (addr in _B64_STAGING_ADDRSPACES or addr == "ssbuf")
             and layout._layout_tag == _B64_STAGING_LAYOUT_TAG
         )
     ):
         raise TlaLoweringError(
             f"tla.make_tensor expects a supported element type, got [{dtype}]"
             + (
-                "; i64/u64/f64 are accepted in UB and RowMajor GM tiles, and i64/u64/f64 as GM/L1 VectorLayout tiles"
+                "; i64/u64/f64 are accepted in UB and RowMajor GM tiles, and as GM/L1 VectorLayout tiles"
+                " or SSBuf VectorLayout scalar views"
                 if dtype in _B64_STAGING_DTYPES
                 else ""
             )
@@ -6107,6 +6280,24 @@ def make_tensor(
     )
     coord_type_tree = _components_to_type_tree(coord._components)
 
+    if addr == "ssbuf":
+        slot_count = shape_type_tree[0] if len(shape_type_tree) == 1 else None
+        if (
+            layout._layout_tag != "VectorLayout"
+            or not isinstance(slot_count, int)
+            or slot_count <= 0
+            or stride_type_tree != (1,)
+            or origin_type_tree != shape_type_tree
+            or coord_type_tree != (0,)
+        ):
+            _op_error(
+                "make_tensor",
+                "SSBuf requires a static rank-1 VectorLayout with unit stride, matching origin shape and zero coordinate",
+            )
+        allocation_bytes = getattr(ptr, "_alloc_size_bytes", None)
+        if allocation_bytes is not None and slot_count * _SSBUF_SLOT_BYTES > allocation_bytes:
+            _op_error("make_tensor", "SSBuf view exceeds its allocation")
+
     result_desc = TlaTensorTypeDescriptor(
         layout=TlaLayoutDescriptor(
             shape=TlaIndexTreeType("shape", shape_type_tree),
@@ -6150,6 +6341,132 @@ def make_tensor(
     return _Tensor(out)
 
 
+_RMEM_SCALAR_DTYPE_TOKENS = frozenset(
+    {"i1", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "bf16", "f32", "f64"}
+)
+
+
+@dsl_user_op
+def make_rmem_tensor(
+    layout_or_shape: _Layout | _Shape | int | tuple,
+    dtype: type[Numeric],
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Tensor:
+    """Directory: Basic Data Types and Operations
+
+    Description:
+        Allocate a tensor in `rmem` with the specified element type and either a layout or a shape. The elements are uninitialized. Use constant or runtime integer indices to access individual elements.
+
+        The compiler usually allocates the tensor on the stack.
+
+        Parameters:
+        - `layout_or_shape` (`_Layout | _Shape | int | tuple`): Static layout
+          from `tla.make_layout`, static shape from `tla.make_shape`, positive
+          integer, or nonempty tuple of positive integers.
+        - `dtype` (`type[Numeric]`): Element type. Supports `Bool`, 8-, 16-,
+          32-, and 64-bit signed and unsigned integers, `Float16`, `BFloat16`,
+          `Float32`, and `Float64`.
+
+        Returns:
+
+        - `Tensor`: A tensor in `AddressSpace.rmem` for scalar element access.
+
+        Constraints:
+        - Call inside `@tla.kernel`.
+        - Use `RowMajor`, `ColumnMajor`, or `VectorLayout` for a custom layout. Dimension sizes must be positive and strides must be zero or positive. If you set `origin_shape`, give it the same value as `shape`.
+        - Write each element before reading it.
+
+        Additional notes:
+
+        When you access an RMEM tensor with compile-time constant indices, the compiler can keep its elements in registers. If it puts an array on the stack, the core or thread that runs the `tla.make_rmem_tensor` call determines which stack holds it.
+
+        - A call on a Cube Core, including a call in `tla.cube()`, uses the AI Core stack of that core.
+        - A call on a Vector Core outside a SIMT vector function uses the AI Core stack of that core. This includes the outer scalar code in `tla.vector()`.
+        - A call inside `tla.vec.func` with `mode="simt"` uses the stack of the executing SIMT thread.
+
+        Each core and each SIMT thread has its own stack space. An array uses only space on the stack that holds it.
+
+        > Stack overflow warning
+        >
+        > Avoid allocating large RMEM arrays. An array on the stack shares space with other local data on that stack. The stack can overflow if the total stack use exceeds its limit.
+        >
+        > - If the kernel needs more AI Core stack space than `aicore_stack_size`, loading can fail with `acl.rt.binary_load_from_data failed with ret=107000`. To identify a stack size issue, look for `min stack size is ... bytes, larger than current process configured stack size ... bytes` in the CANN log.
+        > - If the device detects a SIMT stack overflow, CANN can report `VEC_ERR_DC_STACK_ADDR_OVFL_T0` (`The VEC SIMT stack overflows.`).
+
+        Example:
+        ```python
+        @tla.kernel
+        def local_table(out: tla.Tensor, i: tla.Int32, value: tla.Int32) -> None:
+            table = tla.make_rmem_tensor((4, 8), tla.Int32)
+            table[i, 2] = value
+            out[0] = table[i, 2]
+        ```
+    """
+    op_name = "make_rmem_tensor"
+    _require_frontend_state(op_name)
+    if not isinstance(dtype, type) or not issubclass(dtype, Numeric) or dtype.dtype not in _RMEM_SCALAR_DTYPE_TOKENS:
+        _op_error(op_name, f"expected a supported scalar Numeric element type, got {dtype!r}")
+
+    layout = layout_or_shape if isinstance(layout_or_shape, _Layout) else None
+    if layout is not None:
+        shape = _components_to_type_tree(layout._shape._components)
+    elif isinstance(layout_or_shape, _Shape):
+        shape = _components_to_type_tree(layout_or_shape._components)
+    else:
+        shape = (layout_or_shape,) if isinstance(layout_or_shape, int) else layout_or_shape
+    if not isinstance(shape, tuple):
+        _op_error(op_name, "expected a static shape or layout")
+    _check_index_tree_group_depth(op_name, shape)
+    extents = _flatten_tla_tuple(shape)
+    max_size = (1 << 63) - 1
+    if any(isinstance(n, bool) or not isinstance(n, int) or not 0 < n <= max_size for n in extents):
+        _op_error(op_name, "shape extents must be static positive integers within signed 64-bit range")
+
+    if layout is None:
+        leaf_strides = []
+        size = 1
+        for extent in reversed(extents):
+            leaf_strides.append(size)
+            size *= extent
+        leaf_strides.reverse()
+        stride = _replace_flat_leaves_in_tree(shape, leaf_strides)
+        layout_tag = "RowMajor"
+    else:
+        layout_tag = _name_token(layout._layout_tag)
+        if layout_tag not in _LINEAR_LAYOUT_TOKENS:
+            _op_error(op_name, f"expected a linear layout, got {layout_tag!r}")
+        stride = _components_to_type_tree(layout._stride._components)
+        if _tree_structure_mask(stride) != _tree_structure_mask(shape):
+            _op_error(op_name, "layout shape and stride must have the same grouping")
+        leaf_strides = _flatten_tla_tuple(stride)
+        if any(not isinstance(s, int) or not 0 <= s <= max_size for s in leaf_strides):
+            _op_error(op_name, "layout strides must be static nonnegative integers within signed 64-bit range")
+        if layout._origin_shape is not None and _components_to_type_tree(layout._origin_shape._components) != shape:
+            _op_error(op_name, "layout origin shape must equal its shape")
+        size = 1 + sum((n - 1) * s for n, s in zip(extents, leaf_strides, strict=True))
+
+    element_bytes = dtype_size_bytes(dtype.dtype)
+    if size * element_bytes > max_size:
+        _op_error(op_name, "allocation size in bytes exceeds signed 64-bit range")
+    shape_type = TlaIndexTreeType("shape", shape)
+    desc = TlaTensorTypeDescriptor(
+        layout=TlaLayoutDescriptor(
+            shape=shape_type,
+            stride=TlaIndexTreeType("stride", stride),
+            origin_shape=shape_type,
+            layout_tag=layout_tag,
+        ),
+        coord=_replace_flat_leaves_in_tree(shape, (0 for _ in extents)),
+        element_type=dtype.dtype,
+        addrspace=AddressSpace.rmem.name,
+        ptr_alignment=element_bytes,
+    )
+    result = _tla_ops_gen.make_rmem_tensor(_coerce_type(desc), loc=loc)
+    _register_tla_tensor_type(result, desc)
+    return _Tensor(result)
+
+
 @dsl_user_op
 def make_tensor_like(
     ptr: Pointer,
@@ -6172,6 +6489,7 @@ def make_tensor_like(
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - The reference tile must provide usable structured tensor metadata.
         - Element type comes from `ptr`'s `!tla.ptr` pointee; only on-chip destination pointers are accepted.
+        - For a static 2D GM matrix, select `tla.arch.zNSmallC0` for `RowMajor` or `tla.arch.nZSmallC0` for `ColumnMajor` to pack each L1 row or column into four transfer units. Each unit holds one element or two packed FP4 elements.
 
         Example:
         ```python
@@ -6190,6 +6508,8 @@ def make_tensor_like(
             "tla.make_tensor_like expects ``like`` to carry structured Tla tensor metadata; "
             f"got {str(like_value.type)!r}"
         ) from exc
+    if like_type.addrspace == "rmem":
+        _op_error("make_tensor_like", "rmem tensors support only scalar element access")
     if len(like_type.origin_shape) == 3:
         _op_error(
             "make_tensor_like",
@@ -6338,6 +6658,10 @@ def make_tensor_like(
         addrspace=addr,
         ptr_alignment=ptr_alignment,
     )
+    if layout in _SMALL_C0_LAYOUT_TOKENS or (
+        like_type.layout_tag in _SMALL_C0_LAYOUT_TOKENS and addr in ("l0a", "l0b")
+    ):
+        _check_small_c0_copy("make_tensor_like", like_type, result_desc, getattr(ptr, "_alloc_size_bytes", None))
     ctx = loc.context if loc is not None else mlir_ir.Context.current
     layout_tag_attr = mlir_ir.Attribute.parse(f"#tla.layout_tag<{layout}>", ctx)
     attributes = {"layoutTag": layout_tag_attr}
@@ -6415,20 +6739,30 @@ _IMG2COL_DTYPES = (
     "f8e4m3fn",
     "f8e5m2",
 )
-_L1_TO_UB_DTYPES = (
-    "i1",
+_UB_TO_L1_MATRIX_DTYPES = (
+    "f32",
+    "f16",
+    "bf16",
     "i8",
+    "i1",
+    "i16",
+    "i32",
     "u8",
-    "hif8",
+    "u16",
+    "u32",
     "f8e4m3fn",
     "f8e5m2",
-    "f8e8m0",
-    "i16",
-    "u16",
-    "f16",
-    "f32",
-    "bf16",
+    "hif8",
+    "f4e2m1",
+    "f4e1m2",
 )
+_UB_TO_L1_LAYOUTS = {
+    ("RowMajor", "zN"): _UB_TO_L1_MATRIX_DTYPES,
+    ("zN", "zN"): _UB_TO_L1_MATRIX_DTYPES,
+    ("zNUnAlign", "zN"): ("f32", "f16", "bf16", "i8", "f8e4m3fn", "f8e5m2", "hif8"),
+    ("zZMxScale", "zZMxScale"): ("f8e8m0",),
+    ("nNMxScale", "nNMxScale"): ("f8e8m0",),
+}
 _L1_TO_BIAS_DTYPE_PAIRS = {
     ("f32", "f32"),
     ("i32", "i32"),
@@ -6448,46 +6782,35 @@ _L1_TO_L0_2D_DTYPES = (
     "f4e1m2",
 )
 
+_GM_TO_L1_MATRIX_DTYPES = (
+    "f32",
+    "f16",
+    "bf16",
+    "i8",
+    "i1",
+    "hif8",
+    "i16",
+    "i32",
+    "u8",
+    "u16",
+    "u32",
+    "f8e4m3fn",
+    "f8e5m2",
+    "f4e2m1",
+    "f4e1m2",
+)
+# A transpose would need to repack the nibbles across byte boundaries.
+_SMALL_C0_TRANSPOSE_DTYPES = tuple(t for t in _GM_TO_L1_MATRIX_DTYPES if t not in _FP4_FORMATS)
+
 # fmt: off
 # Cube copy
 _SUPPORTED_CUBE_COPY_ROUTES = {
     # (src_addr, src_layout, dst_addr, dst_layout) : dtypes
     # GM->L1
-    ("gm", "RowMajor", "l1", "zN"): (
-        "f32",
-        "f16",
-        "bf16",
-        "i8",
-        # AscendC bool is b8; TileCopyTla accepts bool (SizeOfBits==8).
-        "i1",
-        "hif8",
-        "i16",
-        "i32",
-        "u8",
-        "u16",
-        "u32",
-        "f8e4m3fn",
-        "f8e5m2",
-        "f4e2m1",
-        "f4e1m2",
-    ),
-    ("gm", "ColumnMajor", "l1", "nZ"): (
-        "f32",
-        "f16",
-        "bf16",
-        "i8",
-        "i1",
-        "hif8",
-        "i16",
-        "i32",
-        "u8",
-        "u16",
-        "u32",
-        "f8e4m3fn",
-        "f8e5m2",
-        "f4e2m1",
-        "f4e1m2",
-    ),
+    ("gm", "RowMajor", "l1", "zN"): _GM_TO_L1_MATRIX_DTYPES,
+    ("gm", "ColumnMajor", "l1", "nZ"): _GM_TO_L1_MATRIX_DTYPES,
+    ("gm", "RowMajor", "l1", "zNSmallC0"): _GM_TO_L1_MATRIX_DTYPES,
+    ("gm", "ColumnMajor", "l1", "nZSmallC0"): _GM_TO_L1_MATRIX_DTYPES,
     # A GM tile already laid out in fractal order. The source tag mirrors the
     # destination's zN, and the copy is a plain block move -- no ND -> zN
     # reorder. Only the aligned zN is a GM source here; the tight M-axis packing
@@ -6555,8 +6878,16 @@ _SUPPORTED_CUBE_COPY_ROUTES = {
         "f8e5m2",
         "hif8",
     ),
-    ("l1", "VectorLayout", "ub", "VectorLayout"): _L1_TO_UB_DTYPES,
+    **{("l1", l1, "ub", ub): dtypes for (ub, l1), dtypes in _UB_TO_L1_LAYOUTS.items()},
+    ("l1", "RowMajor", "ub", "RowMajor"): (*_UB_TO_L1_MATRIX_DTYPES, "f8e8m0"),
+    ("l1", "VectorLayout", "ub", "VectorLayout"): (*_UB_TO_L1_MATRIX_DTYPES, "f8e8m0"),
     ("l1", "VectorLayout", "biasbuf", "VectorLayout"): ("f32", "i32", "f16", "bf16"),
+    ("l1", "RowMajor", "biasbuf", "RowMajor"): ("f32", "i32", "f16", "bf16"),
+
+    # L1->L0 SmallC0 loads expand a compact matrix into complete fractals.
+    ("l1", "zNSmallC0", "l0a", "zN"): _GM_TO_L1_MATRIX_DTYPES,
+    ("l1", "nZSmallC0", "l0a", "zN"): _SMALL_C0_TRANSPOSE_DTYPES,
+    ("l1", "zNSmallC0", "l0b", "nZ"): _SMALL_C0_TRANSPOSE_DTYPES,
 
     # L1->L0 — AscendC LoadData 2dv2 accepts u32 but not u16 on dav-3510.
     ("l1", "zN", "l0a", "zN"): _L1_TO_L0_2D_DTYPES,
@@ -6580,6 +6911,7 @@ _SUPPORTED_CUBE_MXFP_WITH_SCALE_COPY_ROUTES = {
 _SUPPORTED_VECTOR_COPY_ROUTES = {
     # (src_addr, src_layout, dst_addr, dst_layout) : dtypes
     ("gm", "RowMajor", "ub", "RowMajor"): (
+        *_COMPLEX_COMPONENT_TYPES,
         "i64",
         "u64",
         "f64",
@@ -6629,6 +6961,7 @@ _SUPPORTED_VECTOR_COPY_ROUTES = {
         "i4x2",
     ),
     ("ub", "RowMajor", "gm", "RowMajor"): (
+        *_COMPLEX_COMPONENT_TYPES,
         "i64",
         "u64",
         "f64",
@@ -6723,52 +7056,7 @@ _SUPPORTED_VECTOR_COPY_ROUTES = {
         "hif8",
         "i4x2",
     ),
-    ("ub", "RowMajor", "l1", "zN"): (
-        "f32",
-        "f16",
-        "bf16",
-        "i8",
-        "i1",
-        "i16",
-        "i32",
-        "u8",
-        "u16",
-        "u32",
-        "f8e4m3fn",
-        "f8e5m2",
-        "hif8",
-        "f4e2m1",
-        "f4e1m2",
-    ),
-    ("ub", "zN", "l1", "zN"): (
-        "f32",
-        "f16",
-        "bf16",
-        "i8",
-        "i1",
-        "i16",
-        "i32",
-        "u8",
-        "u16",
-        "u32",
-        "f8e4m3fn",
-        "f8e5m2",
-        "hif8",
-        "f4e2m1",
-        "f4e1m2",
-    ),
-    # The block scale keeps its own fractal layouts on both sides.
-    ("ub", "zZMxScale", "l1", "zZMxScale"): ("f8e8m0",),
-    ("ub", "nNMxScale", "l1", "nNMxScale"): ("f8e8m0",),
-    ("ub", "zNUnAlign", "l1", "zN"): (
-        "f32",
-        "f16",
-        "bf16",
-        "i8",
-        "f8e4m3fn",
-        "f8e5m2",
-        "hif8",
-    ),
+    **{("ub", ub, "l1", l1): dtypes for (ub, l1), dtypes in _UB_TO_L1_LAYOUTS.items()},
 }
 
 # Cube Copy Fixpipe
@@ -6776,16 +7064,21 @@ _SUPPORTED_CUBE_FIXPIPE_ROUTES = {
     # (dst_addr, dst_layout, split_mode, quant_mode, relu) : {src_dtype: dst_dtypes}
     ("gm", "RowMajor", "-", "NO_QUANT", False): {"f32": ("f32", "f16", "bf16"), "i32": ("i32",)},
     ("gm", "ColumnMajor", "-", "NO_QUANT", False): {"f32": ("f32", "f16", "bf16"), "i32": ("i32",)},
+    ("gm", "zN",  "-", "NO_QUANT", False): {"f32": ("f32", "f16", "bf16")},
     ("l1", "zN",  "-", "NO_QUANT", False): {"f32": ("f32", "f16", "bf16"), "i32": ("i32",)},
 
     ("ub", "RowMajor", "nosplit", "NO_QUANT", False): {"f32": ("f32", "f16", "bf16"), "i32": ("i32",)},
     ("ub", "RowMajor", "split", "NO_QUANT", False): {"f32": ("f32",), "i32": ("i32",)},
+    ("ub", "L0Clayout", "nosplit", "NO_QUANT", False): {"f32": ("f32",), "i32": ("i32",)},
+    ("ub", "L0Clayout", "SPLIT_M", "NO_QUANT", False): {"f32": ("f32",), "i32": ("i32",)},
+    ("ub", "L0Clayout", "SPLIT_N", "NO_QUANT", False): {"f32": ("f32",), "i32": ("i32",)},
     ("ub", "ColumnMajor", "nosplit", "NO_QUANT", False): {"f32": ("f32", "f16", "bf16"), "i32": ("i32",)},
 
     # ReLU rides on the fixpipe transfer itself, so it exists only where a
     # no-split variant is registered: split_M / split_N have no ReLU symbol.
     ("gm", "RowMajor", "-", "NO_QUANT", True): {"f32": ("f32", "f16", "bf16"), "i32": ("i32",)},
     ("gm", "ColumnMajor", "-", "NO_QUANT", True): {"f32": ("f32", "f16", "bf16"), "i32": ("i32",)},
+    ("gm", "zN",  "-", "NO_QUANT", True): {"f32": ("f32", "f16", "bf16")},
     ("l1", "zN",  "-", "NO_QUANT", True): {"f32": ("f32", "f16", "bf16"), "i32": ("i32",)},
 
     ("ub", "RowMajor", "nosplit", "NO_QUANT", True): {"f32": ("f32", "f16", "bf16"), "i32": ("i32",)},
@@ -6807,6 +7100,8 @@ _SUPPORTED_CUBE_FIXPIPE_ROUTES = {
         "f32": ("f32", "f16", "bf16", "i8", "u8", "f8e4m3fn", "hif8"),
         "i32": ("f16", "bf16", "i8", "u8"),
     },
+    ("gm", "zN",  "-", "PER_TENSOR", False): {"f32": ("i8", "u8"), "i32": ("i8", "u8")},
+    ("gm", "zN",  "-", "PER_TENSOR", True): {"f32": ("i8", "u8"), "i32": ("i8", "u8")},
     ("ub", "RowMajor", "nosplit", "PER_TENSOR", False): {
         "f32": ("f32", "f16", "bf16", "i8", "u8", "f8e4m3fn", "hif8"),
         "i32": ("f16", "bf16", "i8", "u8"),
@@ -6840,6 +7135,8 @@ _SUPPORTED_CUBE_FIXPIPE_ROUTES = {
         "f32": ("f32", "f16", "bf16", "i8", "u8", "f8e4m3fn", "hif8"),
         "i32": ("f16", "bf16", "i8", "u8"),
     },
+    ("gm", "zN",  "-", "PER_CHANNEL", False): {"f32": ("i8", "u8"), "i32": ("i8", "u8")},
+    ("gm", "zN",  "-", "PER_CHANNEL", True): {"f32": ("i8", "u8"), "i32": ("i8", "u8")},
     ("ub", "RowMajor", "nosplit", "PER_CHANNEL", False): {
         "f32": ("f32", "f16", "bf16", "i8", "u8", "f8e4m3fn", "hif8"),
         "i32": ("f16", "bf16", "i8", "u8"),
@@ -6886,6 +7183,69 @@ def _validate_supported_copy(
         elif key in _SUPPORTED_VECTOR_COPY_ROUTES:
             return dtype in _SUPPORTED_VECTOR_COPY_ROUTES[key]
     return False
+
+
+def _check_small_c0_copy(
+    op: str,
+    src: TlaTensorTypeDescriptor,
+    dst: TlaTensorTypeDescriptor,
+    allocation_bytes: int | None = None,
+) -> None:
+    """Check the complete matrix described by either side of a SmallC0 copy."""
+    from .base_dsl.arch import _get_localmem_align_bytes, get_localmem_capacity_bytes
+
+    dtype = src.element_type
+    if src.layout_tag == "nZSmallC0" and dst.addrspace == "l0b":
+        _op_error(op, "nZSmallC0 cannot be loaded into L0B")
+    route = (src.addrspace, src.layout_tag, dst.addrspace, dst.layout_tag)
+    if dtype != dst.element_type or dtype not in _SUPPORTED_CUBE_COPY_ROUTES.get(route, ()):
+        _op_error(
+            op,
+            f"unsupported SmallC0 route {src.addrspace}({src.layout_tag}, {dtype}) -> "
+            f"{dst.addrspace}({dst.layout_tag}, {dst.element_type})",
+        )
+    origin = src.origin_shape
+    if not _is_flat_pair(origin) or None in origin or origin != dst.origin_shape:
+        _op_error(op, "SmallC0 requires matching static 2D logical shapes")
+    if src.coord != (0, 0) or dst.coord != (0, 0):
+        _op_error(op, "SmallC0 requires zero coordinates")
+
+    l1 = dst if dst.addrspace == "l1" else src
+    row_major = l1.layout_tag == "zNSmallC0"
+    groups, extent = origin if row_major else origin[::-1]
+    per_unit = _FP4_PER_BYTE if dtype in _FP4_FORMATS else 1
+    if not 1 <= groups <= 16384:
+        _op_error(op, "SmallC0 requires 1 to 16384 groups")
+    if extent % per_unit or not 1 <= extent // per_unit <= 4:
+        _op_error(op, "SmallC0 requires 1 to 4 elements per group, or 2, 4, 6 or 8 logical FP4 elements")
+    if src.addrspace == "gm":
+        if src.shape != origin or not _is_flat_pair(src.stride) or None in src.stride:
+            _op_error(op, "SmallC0 requires a complete GM matrix with static strides")
+        pitch, inner = src.stride if row_major else src.stride[::-1]
+        if (
+            inner != 1
+            or pitch < extent
+            or pitch % per_unit
+            or pitch * dtype_size_bits(dtype) // _BITS_PER_BYTE >= 1 << 40
+        ):
+            _op_error(op, "SmallC0 requires a unit inner stride and a valid GM pitch in whole transfer units")
+
+    for tile in (src, dst):
+        if tile.addrspace == "gm":
+            continue
+        expected = _remap_tensor_like_prefix_fields_for_layout_trees(origin, dtype, tile.layout_tag)
+        if expected is None or tile.shape != expected.shape or tile.stride != expected.stride:
+            _op_error(op, "SmallC0 requires compact L1 and complete contiguous L0 layouts")
+        scope = tile.addrspace.upper()
+        alignment = _get_localmem_align_bytes(scope)
+        if tile.ptr_alignment % alignment:
+            _op_error(op, f"SmallC0 requires {alignment}-byte alignment in {scope}")
+        size = math.prod(expected.flat_shape) * dtype_size_bits(dtype) // _BITS_PER_BYTE
+        required = _round_up(size, alignment)
+        if required > get_localmem_capacity_bytes(scope):
+            _op_error(op, f"SmallC0 matrix exceeds {scope} capacity")
+        if tile is dst and allocation_bytes is not None and required > allocation_bytes:
+            _op_error(op, f"SmallC0 requires {required} bytes in {scope}, got {allocation_bytes}")
 
 
 # L0C→UB Fixpipe 1-byte destinations: Fixpipe RoundUp's the UB write extent
@@ -6987,7 +7347,10 @@ def _validate_supported_fixpipe(
     if dst_addr != "ub" and params.l0c2ub_mode != L0C2UBMode.NO_SPLIT_VEC_0:
         _op_error("copy", "fixpipe to gm/l1 split_mode should be `NO_SPLIT_VEC_0`")
 
-    if dst_addr == "ub":
+    if dst_addr == "ub" and dst_layout == "L0Clayout":
+        is_nosplit = params.l0c2ub_mode in (L0C2UBMode.NO_SPLIT_VEC_0, L0C2UBMode.NO_SPLIT_VEC_1)
+        split_mode = "nosplit" if is_nosplit else str(params.l0c2ub_mode)
+    elif dst_addr == "ub":
         is_split = params.l0c2ub_mode in (L0C2UBMode.SPLIT_M, L0C2UBMode.SPLIT_N)
         split_mode = "split" if is_split else "nosplit"
     else:
@@ -7004,6 +7367,70 @@ def _validate_supported_fixpipe(
         if src_dtype in _SUPPORTED_CUBE_FIXPIPE_ROUTES[key]:
             return dst_dtype in _SUPPORTED_CUBE_FIXPIPE_ROUTES[key][src_dtype]
     return False
+
+
+def _check_fixpipe_ub_nz(src: TlaTensorTypeDescriptor, dst: TlaTensorTypeDescriptor, mode: L0C2UBMode) -> None:
+    m, n = src.origin_shape
+    m_step = 32 if mode == L0C2UBMode.SPLIT_M else 16
+    n_step = 32 if mode == L0C2UBMode.SPLIT_N else 16
+    if m is None or n is None or not 0 < m <= 65535 or not 0 < n <= 4095 or m % m_step or n % n_step:
+        _op_error(
+            "copy",
+            f"NZ {mode} requires static positive source extents M % {m_step} == 0 "
+            f"and N % {n_step} == 0 within the FixPipe size fields (M <= 65535, N <= 4095)",
+        )
+    if dst.origin_shape != src.origin_shape:
+        _op_error("copy", f"NZ {mode} requires matching full source and destination shapes")
+    for tile in (src, dst):
+        if (
+            tile.coord != (0, 0)
+            or tile.shape != ((16, m // 16), (16, n // 16))
+            or tile.stride != ((16, 256), (1, m * 16))
+        ):
+            _op_error("copy", f"NZ {mode} requires compact, zero-coordinate L0Clayout tiles")
+
+
+def _check_fixpipe_gm_zn(
+    src: TlaTensorTypeDescriptor,
+    dst: TlaTensorTypeDescriptor,
+    dst_dtype: str,
+    params: CopyL0C2DstParams,
+) -> None:
+    m, n = src.origin_shape
+    dst_bits = dtype_size_bits(dst.element_type)
+    n_step = {32: 8, 16: 16}.get(dst_bits, 32)
+    if m is None or n is None or not 0 < m <= 65535 or not 0 < n <= 4095 or n % n_step:
+        _op_error(
+            "copy",
+            "L0C to GM zN requires static source extents M <= 65535 and N <= 4095 "
+            f"with N a multiple of {n_step} for the {dst_dtype} destination",
+        )
+    if params.quant_mode == QuantMode.PER_CHANNEL and n > 512:
+        _op_error("copy", "L0C to GM zN per-channel quant requires N <= 512")
+    if dst_dtype == "f32" and params.quant_mode == QuantMode.NO_QUANT and params.unit_flag != 0:
+        _op_error("copy", "L0C to GM zN f32 output uses the channel split and requires unit_flag = 0")
+    if any(
+        leaf is None for leaf in (*dst.origin_shape, *_flatten_tla_tuple(dst.shape), *_flatten_tla_tuple(dst.stride))
+    ):
+        _op_error(
+            "copy",
+            "L0C to GM zN requires a static destination layout; build the tile in the kernel over a GM pointer "
+            "instead of passing a zN tensor argument",
+        )
+    if dst.origin_shape != src.origin_shape:
+        _op_error("copy", "L0C to GM zN requires matching source and destination shapes")
+    rows = (m + 15) // 16
+    rows_ru = rows * 16
+    c0 = 256 // dst_bits
+    for tile, shape, stride in (
+        (src, ((16, rows), (16, (n + 15) // 16)), ((16, 256), (1, rows_ru * 16))),
+        (dst, ((16, rows), (c0, (n + c0 - 1) // c0)), ((c0, 16 * c0), (1, rows_ru * c0))),
+    ):
+        if tile.coord != (0, 0) or tile.shape != shape or tile.stride != stride:
+            _op_error(
+                "copy",
+                "L0C to GM zN requires compact, zero-coordinate source and destination tiles",
+            )
 
 
 # CopyPad coverage for ``tla.copy(..., params=CopyPadParams(...))`` docs.
@@ -7038,7 +7465,7 @@ _COPY_PAD_GM_UB_SAFE_DTYPES_DOC = (
 )
 _COPY_PAD_GM_L1_SAFE_DTYPES_DOC = (*_COPY_PAD_SAFE_DTYPES_DOC, "hif8")
 _SUPPORTED_COPY_PAD_ROUTES = {
-    ("gm", "RowMajor", "ub", "RowMajor"): _COPY_PAD_GM_UB_SAFE_DTYPES_DOC,
+    ("gm", "RowMajor", "ub", "RowMajor"): (*_COPY_PAD_GM_UB_SAFE_DTYPES_DOC, *_COMPLEX_COMPONENT_TYPES),
     ("gm", "VectorLayout", "ub", "VectorLayout"): _COPY_PAD_GM_UB_SAFE_DTYPES_DOC,
     ("gm", "VectorLayout", "l1", "VectorLayout"): _COPY_PAD_GM_L1_SAFE_DTYPES_DOC,
 }
@@ -7048,7 +7475,10 @@ def _modify_doc_copy(fn: Callable[..., Any]) -> None:
     """Append the supported copy route table to copy doc."""
 
     def _stringify_types(types):
-        return ",".join([f"`{t}`" for t in types])
+        labels = (
+            Numeric.from_dtype_token(dtype).__name__ if dtype in _COMPLEX_COMPONENT_TYPES else dtype for dtype in types
+        )
+        return ",".join(f"`{label}`" for label in labels)
 
     cube_list = [
         "\n",
@@ -7093,11 +7523,31 @@ def _modify_doc_copy(fn: Callable[..., Any]) -> None:
         "Supported cube fixpipe routes, copy from l0c->gm/l1/ub.",
         "The fixpipe support on-the-fly quant and relu, quant mode support `NO_QUANT`, `PER_TENSOR`, `PER_CHANNEL`.",
         "The fixpipe has these rules:",
-        "- the fixpipe chain is (l0c acc) -> quant(optional) -> relu(optional) -> copy out to dst.",
+        "- the fixpipe chain is (l0c acc) -> quant scale (optional) -> relu (optional) -> quant offset (optional) -> copy out to dst. "
+        "ReLU acts on the scaled value, before the offset.",
         "- `NO_QUANT` mode includes pure data cast, `f32`->`f16`, `f32`->`bf16`",
         "- If the dst is ub, there's an extra `split_mode`, support nosplit(`NO_SPLIT_VEC_0`, `NO_SPLIT_VEC_1`), and split(`SPLIT_M`, `SPLIT_N`)",
         "- If dst is (ub, ColumnMajor), only support `nosplit` mode",
         "- In to ub is `split` mode, any quant_mode/relu is disabled, neither pure cast, so only `f32`->`f32` and `i32`->`i32` is enabled",
+        "- Native NZ export uses `L0Clayout` on both L0C and UB, with `nosplit`, `SPLIT_M` or `SPLIT_N`. "
+        "Both copy operands describe compact static `(M, N)` tiles with zero coordinates and matching "
+        "`f32` or `i32` element types, with no quant_mode or ReLU. Positive extents satisfy `M <= 65535` and `N <= 4095`. "
+        "`SPLIT_M` needs `M % 32 == 0`: each AIV reserves space for `(M/2, N)` and receives its half of the rows "
+        "in 16×16 fractals, with 16 contiguous columns per row and a column-block stride of `(M/2) * 16` elements. "
+        "After FIX completion, create a compact `(M/2, N)` `L0Clayout` view over the local UB tile. "
+        "`SPLIT_N` needs `N % 32 == 0`: each AIV reserves space for `(M, N/2)` and receives its contiguous half "
+        "of the fractal columns, with a column-block stride of `M * 16` elements. "
+        "After FIX completion, create a compact `(M, N/2)` `L0Clayout` view over the local UB tile. "
+        "`nosplit` needs `M % 16 == 0` and `N % 16 == 0`: the AIV picked by `NO_SPLIT_VEC_0` or `NO_SPLIT_VEC_1` "
+        "reserves space for the whole `(M, N)`. "
+        "Use a cross-core flag to order reads after FIX.",
+        "- A GM destination with the `zN` layout keeps whole fractal columns: `f32` output rides the channel "
+        "split and needs `unit_flag = 0`, and the quant modes stop at `i8` / `u8`. Both copy operands "
+        "describe compact static `(M, N)` tiles with zero coordinates and matching shapes, so build the "
+        "destination in the kernel over a GM pointer with `layoutTag=tla.arch.zN`; a `zN` GM kernel argument "
+        "is dynamic and is refused. "
+        "`N` is a multiple of 8 for `f32`, 16 for `f16` / `bf16` and 32 for `i8` / `u8`, "
+        "with `M <= 65535` and `N <= 4095`. Per-channel quant needs `N <= 512`.",
         "- A quantized copy to l1 supports only the `zN` layout",
         "- L0C→UB 1-byte destinations (`i8`/`u8`/`f8e4m3fn`/`hif8`): Fixpipe "
         "always RoundUp's the write axis (RowMajor `N` / ColumnMajor `M`) to "
@@ -7129,6 +7579,8 @@ def _modify_doc_copy(fn: Callable[..., Any]) -> None:
     vec_list = [
         "\n",
         "Supported vector copy routes\n",
+        "Complex copies require contiguous rank-1 `RowMajor` tiles with the same dtype, static tile shapes, "
+        "and matching static logical extents (`origin_shape`). Use `params=None` and `scale=None`.\n",
         "|`src_addr`|`src_layout`|`dst_addr`|`dst_layout`|`dtypes`|",
         "|----------|------------|----------|------------|--------|",
     ]
@@ -7333,7 +7785,52 @@ def _tensor_fill_impl(
     _tla_ops_gen.fill(dest, value_val, coord_val, shape_val, loc=loc)
 
 
-def _ubub_static_geometry(src_desc, dst_desc, src_dtype):
+def _static_tensor_ptr_add_offset_elements(tensor_value, element_bits):
+    """Return a constant pointer offset before a tensor view, in elements.
+
+    Tensor coordinates are carried by the descriptor. This helper accounts for
+    an additional ``ptr_add`` on the backing pointer so the two offsets can be
+    combined when checking a block-move origin. ``ptr_add`` counts elements of
+    the pointer's current pointee type, which can differ from the tensor's
+    logical type after a ``recast_ptr``. Accumulate physical bits first, then
+    convert them to the tensor element count.
+    """
+    offset_bits = 0
+    value = tensor_value
+    while not isinstance(value.owner, mlir_ir.Block):
+        producer = value.owner
+        if producer.name in (
+            "tla.complex_component_view",
+            "tla.make_tensor",
+            "tla.make_tensor_like",
+            "tla.tile_view",
+            "tla.tensor_desc",
+        ):
+            value = _as_value(producer.operands[0])
+            continue
+        if producer.name == "tla.recast_ptr":
+            value = _as_value(producer.operands[0])
+            continue
+        if producer.name == "tla.ptr_add":
+            constant = _const_int_value(producer.operands[1])
+            if constant is None:
+                return None
+            ptr_type = PtrType.try_cast(producer.operands[0].type)
+            if ptr_type is None:
+                return None
+            pointee_bits = dtype_size_bits(_dtype_to_str(ptr_type.pointee))
+            if pointee_bits <= 0:
+                return None
+            offset_bits += constant * pointee_bits
+            value = _as_value(producer.operands[0])
+            continue
+        break
+    if offset_bits % element_bits:
+        return None
+    return offset_bits // element_bits
+
+
+def _ubub_static_geometry(src_desc, dst_desc, src_dtype, src_value=None, dst_value=None):
     """Static block geometry of a UB->UB copy, or ``None`` when it is not
     statically known (dynamic or non-2D shapes, or a src/dst shape mismatch).
 
@@ -7342,6 +7839,9 @@ def _ubub_static_geometry(src_desc, dst_desc, src_dtype):
     bytes first would hide exactly the misalignment this geometry exists to
     catch.
     """
+    bits = dtype_size_bits(src_dtype)
+    if bits <= 0:
+        return None
     try:
         # The extent is the origin shape: it is the tile's valid region, while
         # ``shape`` is the packing it is addressed through, which a tail tile
@@ -7356,14 +7856,17 @@ def _ubub_static_geometry(src_desc, dst_desc, src_dtype):
         if (rows, cols) != (int(d_shape[-2]), int(d_shape[-1])):
             return None
         # The coordinate is the tile's origin inside its parent, in elements.
-        s_base = int(s_coord[-2]) * s_pitch + int(s_coord[-1])
-        d_base = int(d_coord[-2]) * d_pitch + int(d_coord[-1])
+        src_ptr_offset = _static_tensor_ptr_add_offset_elements(src_value, bits) if src_value is not None else 0
+        dst_ptr_offset = _static_tensor_ptr_add_offset_elements(dst_value, bits) if dst_value is not None else 0
+        if src_ptr_offset is None or dst_ptr_offset is None:
+            return None
+        s_base = src_ptr_offset + int(s_coord[-2]) * s_pitch + int(s_coord[-1])
+        d_base = dst_ptr_offset + int(d_coord[-2]) * d_pitch + int(d_coord[-1])
     except (TypeError, ValueError, IndexError, KeyError):
         return None
     # The move's block is ``BYTE_PER_BLK`` (32) bytes of elements. A width it
     # cannot split into whole blocks has no copyable geometry at all, so this
     # fails closed instead of reporting zero-byte lengths that pass every check.
-    bits = dtype_size_bits(src_dtype)
     block_bits = 256
     if bits <= 0 or block_bits % bits != 0:
         _op_error(
@@ -7763,6 +8266,81 @@ def _copy_pad_align_up(value: int, align: int) -> int:
     return ((value + align - 1) // align) * align
 
 
+def _complex_tensor_extent(op_name: str, desc: TlaTensorTypeDescriptor) -> int:
+    shape = _flat_rank1_leaf_from_tree(desc.shape)
+    extent = _flat_rank1_leaf_from_tree(desc.origin_shape)
+    if (
+        desc.layout_tag != "RowMajor"
+        or desc.stride != (1,)
+        or not isinstance(shape, int)
+        or not isinstance(extent, int)
+        or extent > shape
+    ):
+        _op_error(op_name, "complex tensors require a contiguous rank-1 RowMajor view with a static extent")
+    return extent
+
+
+def _complex_register_type(op_name: str, desc: TlaTensorTypeDescriptor) -> TlaVectorSSATypeDescriptor:
+    _runtime._require_kernel_simd_region(op_name)
+    extent = _complex_tensor_extent(op_name, desc)
+    try:
+        return TlaVectorSSATypeDescriptor(extent, desc.element_type)
+    except ValueError as exc:
+        capacity = _vector_lane_count(dtype_size_bytes(desc.element_type))
+        raise TlaCoreAPIError(f"tla.{op_name}: complex SIMD extent must be in [1, {capacity}], got {extent}") from exc
+
+
+def _complex_component_view(
+    value: mlir_ir.Value, desc: TlaTensorTypeDescriptor, loc: mlir_ir.Location | None, *, packed: bool = False
+) -> _Tensor:
+    if packed:
+        component_desc = desc.with_updates(element_type=f"u{8 * dtype_size_bytes(desc.element_type)}")
+    else:
+        coord = desc.coord[0]
+        component_desc = desc.with_updates(
+            shape=(2 * desc.shape[0],),
+            origin_shape=(2 * desc.origin_shape[0],),
+            coord=(None if coord is None else 2 * coord,),
+            element_type=_COMPLEX_COMPONENT_TYPES[desc.element_type].dtype,
+        )
+    result = _tla_ops_gen.complex_component_view(component_desc.to_mlir_type(value.type.context), value, loc=loc)
+    _register_tla_tensor_type(result, component_desc)
+    return _Tensor(result)
+
+
+def _validate_complex_gm_to_l1_extent(src: TlaTensorTypeDescriptor, dst: TlaTensorTypeDescriptor) -> None:
+    rank = 1 if dst.layout_tag == "VectorLayout" else 2
+    src_extents = _flatten_tla_tuple(src.origin_shape)
+    dst_extents = _flatten_tla_tuple(dst.origin_shape)
+    if len(src_extents) != rank or len(dst_extents) != rank:
+        _op_error("copy", f"complex GM to L1 copy requires rank-{rank} logical extents")
+    if any(
+        source is not None and dest is not None and dest < source
+        for source, dest in zip(src_extents, dst_extents, strict=True)
+    ):
+        _op_error("copy", "complex GM to L1 destination logical extents must cover the source")
+
+    if rank == 2:
+        if not _is_nz_family_2x2_tree(dst.shape) or not _is_nz_family_2x2_tree(dst.stride):
+            _op_error("copy", "complex GM to L1 NZ destination requires a nested fractal layout")
+        c0, _ = _c0_geometry(dtype_size_bits(src.element_type))
+        strided_axis = 0 if dst.layout_tag == "zN" else 1
+        packed_axis = 1 - strided_axis
+        inner_stride = dst.stride[strided_axis][0]
+        outer_stride = dst.stride[packed_axis][1]
+        if inner_stride is not None and inner_stride != c0:
+            _op_error("copy", "complex GM to L1 NZ destination requires a C0 inner stride")
+        if outer_stride is not None and (
+            outer_stride % c0
+            or outer_stride // c0 > 65535
+            or (src_extents[strided_axis] is not None and outer_stride // c0 < src_extents[strided_axis])
+        ):
+            _op_error("copy", "complex GM to L1 NZ destination pitch must cover the source in C0 blocks")
+        packed_start = dst.coord[packed_axis]
+        if packed_start is not None and packed_start % c0:
+            _op_error("copy", "complex GM to L1 NZ destination must start at a C0-aligned packed coordinate")
+
+
 @dsl_user_op
 def copy(
     dst: Tensor,
@@ -7775,308 +8353,11 @@ def copy(
 ) -> None:
     """Directory: Data Movement
     Description:
-        Copy a tile from `src` to `dst`. Supported routes and dtypes are listed
-        after Constraints.
-
-        Parameters:
-        - `dst` (`Tensor`): Destination tile. Required.
-        - `src` (`Tensor`): Source tile. Required.
-        - `params` (`CopyParams | None`): Path-specific params:
-          `CopyL0C2DstParams`, `CopyGmToUbParams`, `CopyUbToGmParams`,
-          `CopyPadParams`, or `CopyBlockParams` for L1 -> UB or L1 -> BiasTable.
-          Default `None` (exact-byte copy / no pad /
-          default fixpipe). Field details for each class follow.
-            - `CopyL0C2DstParams`: L0C → GM/L1/UB fixpipe options. Supported
-              dtype/quant/relu/split combinations are listed in the Cube
-              fixpipe table below. Fields:
-                - `unit_flag` (`int`, default `0`): compile-time flag in
-                  `{0, 0b11}` only. Distinct from `tla.mmad` /
-                  `tla.mmad_mx` `unit_flag`, which also allows `0b10`.
-                - `relu_enable` (`bool`, default `False`): optional ReLU after
-                  quant on routes that allow it (see the fixpipe table).
-                - `quant_mode` (`QuantMode`, default `NO_QUANT`): see table below.
-                - `quant_scale` (`float | tla.Float32 | None`, default `None`):
-                  required when `quant_mode` is `PER_TENSOR`. Accepts a Python
-                  `float` or a runtime `tla.Float32` scalar.
-                - `quant_offset` (`int | tla.Int32 | None`, default `None`):
-                  only meaningful with `PER_TENSOR`. Accepts a Python `int` or
-                  a runtime `tla.Int32` scalar. Both must fit the signed 9-bit
-                  Offset field `[-256, 255]` (the frontend checks static `int`;
-                  runtime values are the caller's responsibility — out-of-range
-                  values are truncated to 9 bits in the Fixpipe encoding). When
-                  set, destination element type must be `i8` or `u8`.
-                - `quant_tensor` (`Tensor | None`, default `None`): required
-                  when `quant_mode` is `PER_CHANNEL` (dequant parameters tile).
-                - `l0c2ub_mode` (`L0C2UBMode`, default `NO_SPLIT_VEC_0`):
-                  L0C→UB split selection; maps to the fixpipe table
-                  `split_mode` column (see table below).
-                - `atomic_mode` (`AtomicMode`, default `NONE`): per-copy L0C→GM
-                  atomic writeback after conversion / quant / ReLU (no
-                  `tla.arch.set_ctrl` needed). See Constraints / `AtomicMode`
-                  table; same enum as `CopyUbToGmParams.atomic_mode`.
-            - `CopyGmToUbParams`: GM → UB load options. Fields:
-                - `compact` (`bool`, default `False`): when `True` on Ascend
-                  950, pack destination UB rows to the valid width (see
-                  Constraints). Requires matching RowMajor extents/types.
-            - `CopyUbToGmParams`: UB → GM writeback options. Fields:
-                - `atomic_mode` (`AtomicMode`, default `NONE`): per-copy atomic
-                  writeback (no `tla.arch.set_ctrl` needed); see `AtomicMode`
-                  table below.
-                - `compact` (`bool`, default `False`): when `True` on Ascend
-                  950, store packed UB rows (see Constraints). Mutually
-                  exclusive with a non-`NONE` `atomic_mode`.
-            - `CopyPadParams`: enables DataCopyPad (`isPad=true`) on GM→UB or
-              GM→L1 VectorLayout→VectorLayout (cube). Supported routes/dtypes
-              are listed in the CopyPad table below. Optional fields
-              (may be set together; each defaults to `0`):
-                - `left_padding`: elements padded on the left of the innermost
-                  axis (compile-time int or runtime integer/index SSA). Must
-                  not be bool/tla.Bool/i1.
-                - `right_padding`: elements padded on the right of the innermost
-                  axis (same type rules as `left_padding`).
-                - `padding_value`: fill for padded elements. Default `0` means
-                  zero-fill.
-            - `CopyBlockParams` sets the block count, source block length, and source
-              and destination gaps for flat L1 -> UB or L1 -> BiasTable copies.
-              Length and gaps use 32-byte units. For L1 -> UB, `aiv_id` selects
-              vector core 0 or 1 in a C1V2 mixed kernel. Omitting the params
-              copies a contiguous run to vector core 0's UB.
-        - `scale` (`Tensor | None`): L1 OCP `f8e8m0` shared-exponent tile for
-          L1→L0A/L0B MX load. Stored as `i8`/`u8`; destination tag is
-          `tla.arch.zZMxScale` (L0A) or `tla.arch.nNMxScale` (L0B).
-          Default `None`.
-        - `cache_policy` (`CachePolicy | None`): Optional L2 cache hint for the
-          GM endpoint of this copy (`DISABLE` / `NORMAL`). On `GM→*` routes it
-          tags the GM src; on `*→GM` routes it tags the GM dst. There is no
-          GM→GM copy route. Default `None` (omit the hint; BC uses NORMAL).
-          On non-GM routes any explicit value (including `NORMAL`) is rejected;
-          omit the argument instead.
-
-        `CopyL0C2DstParams.quant_mode` values:
-
-        | Value | Meaning |
-        |---|---|
-        | `NO_QUANT` | No on-the-fly quant |
-        | `PER_TENSOR` | Requires `quant_scale`; optional `quant_offset` |
-        | `PER_CHANNEL` | Requires `quant_tensor` |
-
-        `CopyL0C2DstParams.l0c2ub_mode` values:
-
-        | Value | Meaning |
-        |---|---|
-        | `NO_SPLIT_VEC_0` | No split, vector slot 0 |
-        | `NO_SPLIT_VEC_1` | No split, vector slot 1 |
-        | `SPLIT_M` | Split along M |
-        | `SPLIT_N` | Split along N |
-
-        `AtomicMode` values (`CopyL0C2DstParams.atomic_mode` /
-        `CopyUbToGmParams.atomic_mode`):
-
-        | Value | Meaning |
-        |---|---|
-        | `NONE` | Do not change CTRL for this copy (follow current atomic state; kernel entry disables atomics — not a forced plain overwrite) |
-        | `ADD` | Per-copy atomic add with old GM value; compiler enables then disables around this copy |
-        | `MAX` | Per-copy atomic max with old GM value; compiler enables then disables around this copy |
-        | `MIN` | Per-copy atomic min with old GM value; compiler enables then disables around this copy |
-
-        Constraints:
-        - Must be called inside a `@tla.kernel`-decorated kernel function.
-        - Must be called inside `tla.cube()` or `tla.vector()`.
-        - Copy size follows each tile's `origin_shape`.
-        - UB→GM / L0C→GM support **per-copy** atomics via `params.atomic_mode`
-          (`ADD` / `MAX` / `MIN`): the compiler enables the atomic for this
-          copy and disables it afterward. No `tla.arch.set_ctrl` is required
-          before or after. Default `NONE` (or omitting `params`) does **not**
-          change CTRL — it follows the current atomic state. Kernel entry
-          disables atomics, so with no prior `set_ctrl` a `NONE`/two-arg copy
-          overwrites GM. If atomics were turned on with `tla.arch.set_ctrl`,
-          a later `NONE`/omitted-`params` copy still inherits that state; set
-          `atomic_format=AtomicFormat.DISABLED` to restore overwrite.
-          Atomic GM element types: i8, i16, i32, f16, bf16, f32. For L0C,
-          conversion / quant / ReLU run before the atomic op.
-          For UB→GM, supply `CopyUbToGmParams` or omit `params`. Within that
-          object, `atomic_mode` must be an `AtomicMode` member and defaults
-          to `AtomicMode.NONE`.
-        - When `params` is `CopyPadParams`: see the CopyPad coverage table
-          below. Side counts must not be bool/tla.Bool/i1; a static side
-          count must satisfy pad bytes ≤ 32B; with static extents, dst
-          innermost ≥ src + left + right.
-        - For static `padding_value`, use `bool` or `tla.Bool` for `i1`, a bare
-          `int` or a matching Numeric for integer types, and a bare `float` or
-          a matching Numeric for `f16`, `bf16`, `f32`, and `f64`. For `hif8`,
-          `f8e4m3fn`, `f8e5m2`, `f4e2m1x2`, `f4e1m2x2`, and `i4x2`, pass an integer
-          as `padding_value`. Its low 8 bits form the fill byte.
-        - Runtime `padding_value` takes an integer or `index` value carrying
-          the fill value's bit pattern in the source dtype. The fill value
-          for `i1` must be static.
-        - `i64`, `u64`, and `f64` support only zero-fill. A static fill value
-          must be `0`. The backend always fills with zero when given a runtime value.
-        - On Ascend 950, two logical rank-3 views `(B, M, N)` select batched
-          GM-to-L1 layout conversion. `f8e4m3fn` and `f8e5m2` support RowMajor→zN
-          and ColumnMajor→nZ. `f8e8m0` supports the four GM MX-scale routes below.
-          Batch count is `origin_shape[0]`; source and destination matrix
-          strides are each layout's leading stride, in elements. Inner strides
-          retain their 2-D meaning. Both logical extents must match, including
-          runtime values. Zero batches or zero matrix extents perform no DMA.
-          Other rank-3 layout/dtype combinations fail at compilation instead
-          of falling back to a 2-D copy.
-        - Batched copies require `params=None` and `scale=None`, a batch count
-          in 0..65535, and positive destination batch strides aligned to 32
-          bytes and at most 65535 32-byte blocks. `f8e8m0` source matrix strides
-          must preserve exponent pairs. Runtime geometry must satisfy the same
-          constraints. The caller supplies enough backing storage and disjoint
-          destination matrices; interleaved NZ layouts are permitted.
-        - On Ascend 950, `CopyGmToUbParams(compact=True)` loads packed UB
-          rows and `CopyUbToGmParams(compact=True)` stores packed UB rows.
-          Both require matching RowMajor tile extents and element types.
-          Use the element types listed for the corresponding RowMajor route.
-          Both column strides must be 1. The UB row stride must equal the
-          valid row width. The GM row stride can be larger. For runtime geometry,
-          the caller ensures the GM row stride covers the valid width and the
-          extents fit one DMA request. For a compact load, use a 32-byte-aligned
-          UB destination address.
-        - Packed fp4 is staged as bytes on the routes that convert the
-          descriptor before copying -- GM->UB, UB->GM and UB->L1 -- so each
-          tile's innermost `origin_shape`, its innermost origin coordinate and
-          the stride the conversion halves must all be even: two fp4 elements
-          share a byte, and an odd one of the three lands half a byte off. The
-          halved stride is the row stride of a `RowMajor` tile and the pitch
-          between C0 columns of a `zN` tile, so a `zN` destination on UB->L1
-          carries the requirement as well. A value known only at run time
-          cannot be shown to be even and is refused as well. The cube's GM->L1
-          fp4 route keeps its own denomination and is unconstrained, and
-          `tla.experimental.mx_to` still accepts an odd extent -- such a tile
-          simply cannot be staged through a byte descriptor.
-        - `scale` is only valid on L1→L0A/L0B; the loaded tile must then be
-          consumed by `tla.mmad_mx`.
-        - For MX scale destinations (`zZMxScale` / `nNMxScale`), the source
-          tile must span full L1 rows; stack scale blocks along rows.
-          Checked only when row pitch is statically known.
-        - UB→UB counts in whole 32-byte blocks; rows round up. Rejected if the
-          origin is not 32B-aligned, or multi-row pitch cannot hold the rounded
-          row. Destination tagged `ColumnMajor` is a transpose: tile shape must
-          be whole 16×C0 blocks, or 32×32 for 1-byte types.
-        - Flat GM -> L1, L1 -> UB, and L1 -> BiasTable copies use rank-1
-          `VectorLayout`. L1 -> UB and L1 -> BiasTable accept `CopyBlockParams`
-          for multi-block transfers. L1 and UB addresses must be aligned
-          to 32 bytes, and BiasTable addresses to 64 bytes.
-        - BiasTable copies support `f32` -> `f32`, `i32` -> `i32`,
-          `f16` -> `f32`, and `bf16` -> `f32`. With explicit block parameters,
-          `block_len` must be even and `aiv_id` must be 0. For a contiguous
-          conversion, the source extent must be a multiple of 64 bytes, and
-          the destination must hold at least as many elements as the source.
-        - PER_CHANNEL dequant parameters (`CopyL0C2DstParams.quant_tensor`)
-          are a rank-1 `VectorLayout` tile in the `L1` address space, element
-          type `u64`, unit stride. One element carries the dequant parameter
-          shared by every element of one output channel, so the run must hold
-          exactly one element per channel of the destination tile, ``originShape[1]``
-          after `tile_view` cropping. When both lengths are static, a mismatch
-          fails compilation.
-        - Under `@tla.kernel(core_ratio=tla.arch.C1V1)` (Ascend 950 CV 1:1),
-          `L0C`→`UB` and `L1`→`UB` are rejected. Copy `L0C`->`UB` through `GM` instead:
-          `L0C`→`GM` and then `GM`→`UB`.
-        - L0C→UB 1-byte destinations (`i8`/`u8`/`f8e4m3fn`/`hif8`): Fixpipe
-          always RoundUp's the write axis (RowMajor `N` / ColumnMajor `M`)
-          to a 32-element block, independent of `unit_flag`. Static UB pitch
-          must be `>= RoundUp(extent, 32)` (RowMajor `stride0`, ColumnMajor
-          `stride1`), or pad overwrites the next row / goes OOB. Prefer
-          aligning the write-axis extent to 32. With `unit_flag != 0`, mmad
-          counts fractals by 16, so a static unaligned extent also hangs;
-          the frontend then requires `N % 32 == 0` (RowMajor) or
-          `M % 32 == 0` (ColumnMajor). `unit_flag=0` only removes the hang —
-          pitch must still cover the RoundUp write (and mmad must use flag
-          sync). Dynamic extents/pitches skip these checks (caller
-          contract). GM 1-byte destinations are not under this rule.
-        - **Prepacked `GM` tiles:** a buffer already packed in fractal order is
-          tagged `zN` (or `nZ` for the transposed packing) and copied to the
-          matching `L1` tile with no re-layout. Only the aligned `zN` / `nZ` are
-          `GM` source tags — the tight M-axis is `zNUnAlign` on the `UB`→`L1`
-          route, and the `GM` `zNUnAlign` route is the NC1HWC0 feature map that
-          feeds `tla.experimental.img2col`. Size both ends for the padded tile:
-          `ceil(M/16) * 16` rows for `zN`, and `ceil(M/C0) * C0` rows by
-          `ceil(N/16) * 16` columns for `nZ`, since the block move walks whole
-          fractals and the last row group travels in full.
-        - Whole-tile DMA uses `tla.copy`. For register-level UB unaligned
-          access, use `tensor.load` / `tensor.store` with `UnalignLoadParams` /
-          `UnalignStoreParams`.
-        - **Shapes not aligned to 32 bytes:** C0 is 32 bytes. For ND GM↔UB,
-          prefer a leading dimension whose byte size is a multiple of 32.
-          Otherwise keep `origin_shape` as the real size and enlarge the
-          physical layout, or use unaligned load/store.
-
-        Example:
-        ```python
-        # --- 1) Aligned GM ↔ UB (RowMajor, 32B-friendly) ---
-        with tla.vector():
-            tla.copy(dst=x_ub, src=x_gm)
-            tla.copy(
-                dst=x_ub,
-                src=x_gm,
-                cache_policy=tla.params.CachePolicy.DISABLE,
-            )  # optional L2 hint on GM src
-            tla.copy(dst=y_gm, src=y_ub)
-
-        # --- 2) ND → zN: GM RowMajor → L1 zN ---
-        l1_a = tla.make_tensor_like(l1_ptr, gm_a, layoutTag=tla.arch.zN)
-        with tla.cube():
-            tla.copy(dst=l1_a, src=gm_a)
-
-        # --- 3) M not a multiple of 16: zNUnAlign ---
-        # Before: rows may be runtime and not a multiple of 16.
-        l1_unalign = tla.make_tensor_like(l1_ptr, gm_tile, layoutTag=tla.arch.zNUnAlign)
-        with tla.cube():
-            tla.copy(dst=l1_unalign, src=gm_tile)
-
-        # Batched f8e4m3fn or f8e5m2: both tensor layouts carry the batch geometry.
-        # src_step and dst_step are independent element strides.
-        src3 = tla.make_tensor(src_ptr, tla.make_layout(
-            tla.make_shape(batch_count, valid_rows, 128),
-            tla.make_stride(src_step, 128, 1)))
-        dst3 = tla.make_tensor(dst_ptr, tla.make_layout(
-            tla.make_shape(batch_count, (16, 8), (32, 4)),
-            tla.make_stride(dst_step, (32, 512), (1, 4096)),
-            origin_shape=tla.make_shape(batch_count, valid_rows, 128),
-            layoutTag=tla.arch.zN))
-        with tla.cube():
-            tla.copy(dst3, src3)
-
-        # --- 4) Prepacked GM zN: a plain block move, no re-layout ---
-        # The host buffer is already zN-packed and padded to ceil(M/16) * 16 rows.
-        # Both ends carry the same tree, so the copy reorders nothing.
-        gm_zn = tla.make_tensor(
-            gm_ptr, tla.make_layout_with_tag((m_pad16, k), dtype_a, tla.arch.zN)
-        )
-        l1_zn = tla.make_tensor_like(l1_ptr, gm_zn, tla.arch.zN)
-        with tla.cube():
-            tla.copy(dst=l1_zn, src=gm_zn)
-
-        # --- 5) Prepacked GM nZ: the transposed packing, same idea ---
-        # nZ pads both axes -- ceil(M/C0) * C0 rows by ceil(N/16) * 16 columns --
-        # and the copy steps whole C0-row groups, so both buffers carry it.
-        gm_nz = tla.make_tensor(
-            gm_ptr, tla.make_layout_with_tag((m_pad_c0, n_pad16), dtype_a, tla.arch.nZ)
-        )
-        l1_nz = tla.make_tensor_like(l1_ptr, gm_nz, tla.arch.nZ)
-        with tla.cube():
-            tla.copy(dst=l1_nz, src=gm_nz)
-
-        # --- 6) Flat contiguous run: VectorLayout ---
-        # A 1-N bias row is one run of elements, not a (1, N) tile. Both
-        # endpoints of the staging pipeline carry the same tag: GM -> L1 first,
-        # then L1 -> the bias table buffer.
-        gm_bias = tla.tile_view(gm_bias_full, tla.make_shape(n), tla.make_coord(0))
-        l1_bias = tla.make_tensor_like(l1_bias_ptr, gm_bias, tla.arch.VectorLayout)
-        l0_bias = tla.make_tensor_like(l0_bias_ptr, l1_bias, tla.arch.VectorLayout)
-        with tla.cube():
-            tla.copy(dst=l1_bias, src=gm_bias)
-            tla.copy(dst=l0_bias, src=l1_bias)
-            tla.mmad(l0_c, l0_a, l0_b, init_c=True, unit_flag=0, bias=l0_bias)
-
-        # Related (register path, not tla.copy): unaligned UB ↔ vector register
-        #   with tla.vec.func(mode="simd"):
-        #       x_reg = x_ub.load(tla.params.UnalignLoadParams())
-        #       y_ub.store(y_reg, tla.params.UnalignStoreParams())
-        ```
+        Hand-maintained reference (do not treat this docstring as the docs):
+        python/tla_dsl/docs/zh/api/language/data_movement/
+        python/tla_dsl/docs/en/api/language/data_movement/
+        If you change routes, params, dtypes, or rejection rules, update the
+        matching page under both trees in the same change.
     """
     _require_category("copy", "dst", dst, "tensor", 0)
     _require_category("copy", "src", src, "tensor", 1)
@@ -8086,15 +8367,159 @@ def copy(
     src_desc = _tla_tensor_type_for_mlir_value(src_value)
     dst_desc = _tla_tensor_type_for_mlir_value(dst_value)
 
-    # Cube data-path copies (GM->L1, L1->L0A/L0B, L0C->GM, L0C->UB) must
-    # live in a tla.cube region; vector staging copies (GM<->UB, UB->L1) must
-    # live in a tla.vector region. Mirrors tla.copy's MLIR verifier. Reading .addrspace
-    # needs registered tensor metadata, which is unavailable for values carried
-    # through scf.if/scf.for; when it can't be resolved, skip the frontend check
-    # and let the MLIR verifier enforce placement.
+    # Match the MLIR verifier's region requirement for each copy route.
     _route = (src_desc.addrspace.lower(), dst_desc.addrspace.lower())
-
-    if _route in _COPY_CUBE_ROUTES:
+    if _route == ("ub", "l1") and src_desc.element_type == dst_desc.element_type == "complex<f16>":
+        _runtime._require_enclosing_region("copy", "vector")
+        if params is not None or scale is not None:
+            _op_error("copy", "complex UB to L1 copy requires default copy parameters")
+        if src_desc.layout_tag not in ("RowMajor", "zN") or dst_desc.layout_tag != "zN":
+            _op_error("copy", "complex UB to L1 copy requires a RowMajor or zN source and a zN destination")
+        src_extent, dst_extent = src_desc.origin_shape, dst_desc.origin_shape
+        if (
+            len(src_extent) != 2
+            or len(dst_extent) != 2
+            or any(
+                src_dim is not None and dst_dim is not None and src_dim != dst_dim
+                for src_dim, dst_dim in zip(src_extent, dst_extent, strict=True)
+            )
+        ):
+            _op_error("copy", "complex UB to L1 copy requires matching rank-2 logical extents")
+        if 0 in src_extent:
+            return
+        for operand_name, operand_value in (("source", src_value), ("destination", dst_value)):
+            effective_alignment = _scalar_pointer_alignment(_emit_tensor_ptr(operand_value))
+            if effective_alignment < _CATLASS_BYTE_PER_C0:
+                _op_error(
+                    "copy",
+                    f"complex UB to L1 copy requires the {operand_name} effective tensor address to be 32-byte aligned",
+                )
+        block_elems = _CATLASS_BYTE_PER_C0 // dtype_size_bytes(src_desc.element_type)
+        if any(desc.coord[1] is not None and desc.coord[1] % block_elems for desc in (src_desc, dst_desc)):
+            _op_error("copy", "complex UB to L1 copy requires block-aligned source and destination columns")
+        # The DMA uses contiguous C0 blocks as rows and expresses the pitch between block columns in C0 units.
+        rows = src_extent[0] if src_extent[0] is not None else dst_extent[0]
+        if rows is not None and rows > _CATLASS_MAX_DATA_COPY_BLOCK_COUNT:
+            _op_error("copy", "complex UB to L1 copy row count must be at most 4095")
+        for operand, desc in (("source", src_desc), ("destination", dst_desc)):
+            if desc.layout_tag != "zN":
+                continue
+            row_step, _ = desc.stride[0]
+            _, column_pitch = desc.stride[1]
+            if row_step is not None and row_step != block_elems:
+                _op_error("copy", f"complex UB to L1 copy requires the zN {operand} row stride to be one C0 block")
+            if column_pitch is not None:
+                if column_pitch <= 0 or column_pitch % block_elems:
+                    _op_error("copy", f"complex UB to L1 copy requires a block-aligned zN {operand} column pitch")
+                if rows is not None and column_pitch < ((desc.coord[0] or 0) + rows) * block_elems:
+                    _op_error("copy", f"complex UB to L1 copy requires the zN {operand} column pitch to cover its rows")
+        valid_width = src_extent[1]
+        block_width = _copy_pad_align_up(valid_width, block_elems) if valid_width is not None else None
+        if src_desc.layout_tag == "RowMajor":
+            if block_width is not None and block_width // block_elems > _CATLASS_MAX_DATA_COPY_BLOCK_COUNT:
+                _op_error("copy", "complex UB to L1 copy block count must be at most 4095")
+            row_stride, column_stride = src_desc.stride
+            if column_stride != 1 or (
+                row_stride is not None and (row_stride < block_elems or row_stride % block_elems)
+            ):
+                _op_error("copy", "complex UB to L1 copy requires contiguous rows starting on 32-byte boundaries")
+            physical_width = src_desc.shape[1]
+            if block_width is not None:
+                if row_stride is not None:
+                    has_storage = row_stride >= block_width
+                else:
+                    has_storage = physical_width is not None and physical_width >= block_width
+                if not has_storage:
+                    _op_error("copy", "complex UB to L1 copy requires source storage for complete 32-byte blocks")
+        elif src_desc.layout_tag == "zN":
+            source_blocks = src_desc.shape[1][1]
+            if source_blocks is not None and source_blocks > _CATLASS_MAX_DATA_COPY_BLOCK_COUNT:
+                _op_error("copy", "complex UB to L1 copy block count must be at most 4095")
+            if block_width is not None and source_blocks is not None and source_blocks != block_width // block_elems:
+                _op_error("copy", "complex UB to L1 copy requires a zN source with exactly the logical C0 blocks")
+    complex_gm_to_l1_strided = False
+    if _route == ("gm", "l1") and src_desc.element_type in _COMPLEX_COMPONENT_TYPES:
+        if src_desc.element_type != dst_desc.element_type:
+            _op_error("copy", "complex copy requires matching complex dtypes")
+        layouts = (src_desc.layout_tag, dst_desc.layout_tag)
+        complex_gm_to_l1_strided = layouts == ("RowMajor", "RowMajor")
+        vector_layout = layouts == ("VectorLayout", "VectorLayout")
+        if not (vector_layout or complex_gm_to_l1_strided) and not (
+            src_desc.element_type == "complex<f16>" and layouts in {("RowMajor", "zN"), ("ColumnMajor", "nZ")}
+        ):
+            _op_error("copy", f"unsupported complex GM to L1 copy layout {layouts[0]} -> {layouts[1]}")
+        if scale is not None or (params is not None and not (vector_layout and isinstance(params, CopyPadParams))):
+            _op_error("copy", "complex GM to L1 copy accepts only CopyPadParams on VectorLayout")
+        if params is None and not complex_gm_to_l1_strided:
+            _validate_complex_gm_to_l1_extent(src_desc, dst_desc)
+        # Copies and pad widths count complete complex elements. Reuse the
+        # unsigned DMA routes without changing the layout or either coordinate.
+    if _route == ("ub", "ub") and src_desc.element_type in _COMPLEX_COMPONENT_TYPES:
+        if src_desc.element_type != dst_desc.element_type:
+            _op_error("copy", "complex copy requires matching complex dtypes")
+        if src_desc.layout_tag != "RowMajor" or dst_desc.layout_tag != "RowMajor":
+            _op_error("copy", "complex UB to UB copy requires two RowMajor tiles")
+        if params is not None or scale is not None:
+            _op_error("copy", "complex UB to UB copy takes its geometry from the layouts")
+        src_shape, dst_shape = src_desc.origin_shape, dst_desc.origin_shape
+        if len(src_shape) == 1:
+            src_shape = (1, *src_shape)
+        if len(dst_shape) == 1:
+            dst_shape = (1, *dst_shape)
+        if (
+            len(src_shape) != 2
+            or len(dst_shape) != 2
+            or any(s is not None and d is not None and s != d for s, d in zip(src_shape, dst_shape, strict=True))
+        ):
+            _op_error("copy", "complex UB to UB copy requires matching rank-1 or rank-2 logical extents")
+        if src_desc.stride[-1] != 1 or dst_desc.stride[-1] != 1:
+            _op_error("copy", "complex UB to UB copy requires unit column strides")
+    if src_desc.element_type in _COMPLEX_COMPONENT_TYPES and _route in {("ub", "l1"), ("gm", "l1"), ("ub", "ub")}:
+        src_value = _as_value(_complex_component_view(src_value, src_desc, loc, packed=True))
+        dst_value = _as_value(_complex_component_view(dst_value, dst_desc, loc, packed=True))
+        src_desc = _tla_tensor_type_for_mlir_value(src_value)
+        dst_desc = _tla_tensor_type_for_mlir_value(dst_value)
+    if src_desc.element_type in _COMPLEX_COMPONENT_TYPES or dst_desc.element_type in _COMPLEX_COMPONENT_TYPES:
+        if src_desc.element_type != dst_desc.element_type:
+            _op_error("copy", "complex copy requires matching complex dtypes")
+        padded = isinstance(params, CopyPadParams) and _route == ("gm", "ub")
+        if _route not in {("gm", "ub"), ("ub", "gm")} or (params is not None and not padded) or scale is not None:
+            _op_error("copy", "complex copy supports GM/UB movement and optional GM to UB CopyPadParams")
+        _runtime._require_enclosing_region("copy", "vector")
+        src_origin, dst_origin = src_desc.origin_shape, dst_desc.origin_shape
+        rank = len(src_origin)
+        if (
+            rank not in (1, 2)
+            or len(dst_origin) != rank
+            or any(desc.layout_tag != "RowMajor" or desc.stride[-1] != 1 for desc in (src_desc, dst_desc))
+        ):
+            _op_error("copy", "complex copy requires matching rank-1 or rank-2 RowMajor tiles with unit column stride")
+        match_axes = rank - 1 if padded else rank
+        if any(
+            a is not None and b is not None and a != b
+            for a, b in zip(src_origin[:match_axes], dst_origin[:match_axes], strict=True)
+        ):
+            _op_error("copy", "complex copy requires matching logical extents")
+        if rank == 2:
+            ub_desc = dst_desc if _route[1] == "ub" else src_desc
+            ub_rows, ub_cols = ub_desc.origin_shape
+            ub_pitch = ub_desc.stride[0]
+            if ub_rows is not None and ub_rows > 1 and ub_pitch is not None:
+                block = 32 // dtype_size_bytes(ub_desc.element_type)
+                if ub_pitch % block or (ub_cols is not None and ub_pitch < _copy_pad_align_up(ub_cols, block)):
+                    _op_error("copy", "complex UB row stride must cover the valid row and be 32-byte aligned")
+        if not padded and 0 in src_origin:
+            return
+        # Keep the existing native ABI for static one-dimensional copies.
+        if padded or rank == 2 or any(None in desc.shape or None in desc.origin_shape for desc in (src_desc, dst_desc)):
+            dst_value = _as_value(_complex_component_view(dst_value, dst_desc, loc, packed=True))
+            src_value = _as_value(_complex_component_view(src_value, src_desc, loc, packed=True))
+            dst_desc = _tla_tensor_type_for_mlir_value(dst_value)
+            src_desc = _tla_tensor_type_for_mlir_value(src_value)
+        else:
+            _complex_tensor_extent("copy", src_desc)
+            _complex_tensor_extent("copy", dst_desc)
+    elif _route in _COPY_CUBE_ROUTES:
         _runtime._require_enclosing_region("copy", "cube")
     elif _route in _COPY_VECTOR_ROUTES:
         _runtime._require_enclosing_region("copy", "vector")
@@ -8121,6 +8546,11 @@ def copy(
     same_dtype = src_dtype == dst_dtype
     src_layout = src_desc.layout_tag
     dst_layout = dst_desc.layout_tag
+
+    if src_layout in _SMALL_C0_LAYOUT_TOKENS or dst_layout in _SMALL_C0_LAYOUT_TOKENS:
+        if params is not None or scale is not None:
+            _op_error("copy", "SmallC0 does not accept params or scale")
+        _check_small_c0_copy("copy", src_desc, dst_desc)
 
     src_rank = len(src_desc.origin_shape)
     dst_rank = len(dst_desc.origin_shape)
@@ -8185,59 +8615,29 @@ def copy(
             _op_error("copy", "compact requires RowMajor src and dst")
 
     bias_copy = _route == ("l1", "biasbuf")
-    l1_to_ub = _route == ("l1", "ub")
+    if isinstance(params, CopyL12UBParams):
+        if _route != ("l1", "ub"):
+            _op_error("copy", "CopyL12UBParams requires L1 to UB")
+        if not isinstance(params.l12ub_mode, L12UBMode):
+            _op_error("copy", "CopyL12UBParams.l12ub_mode must be a compile-time L12UBMode")
+    elif _route == ("l1", "ub") and params is not None:
+        _op_error("copy", f"L1 to UB expects None or CopyL12UBParams, got {type(params).__name__}")
     if bias_copy and (src_dtype, dst_dtype) not in _L1_TO_BIAS_DTYPE_PAIRS:
         _op_error("copy", f"unsupported L1 to BiasTable conversion {src_dtype} -> {dst_dtype}")
 
-    block_params = None
-    if isinstance(params, CopyBlockParams):
-        if not (bias_copy or l1_to_ub):
-            _op_error("copy", "CopyBlockParams requires L1 to UB or L1 to BiasTable")
-        try:
-            params._validate()
-        except ValueError as exc:
-            _op_error("copy", str(exc))
-        if bias_copy and (params.aiv_id or params.block_len % 2):
-            _op_error("copy", "BiasTable copies require aiv_id=0 and an even block_len")
-        block_params = (
-            params.block_count,
-            params.block_len,
-            params.src_gap,
-            params.dst_gap,
-            params.aiv_id,
-        )
-    if (bias_copy or l1_to_ub) and src_layout == dst_layout == "VectorLayout":
-        for name, desc, alignment in (
-            ("source", src_desc, 32),
-            ("destination", dst_desc, 64 if bias_copy else 32),
-        ):
+    if bias_copy and src_layout == dst_layout == "VectorLayout":
+        for name, desc, alignment in (("source", src_desc, 32), ("destination", dst_desc, 64)):
             (coord,) = desc.coord
             if coord is not None and coord * dtype_size_bytes(desc.element_type) % alignment:
                 _op_error("copy", f"{name} coordinate must be aligned to {alignment} bytes")
 
-    if block_params is not None and src_layout == dst_layout == "VectorLayout":
-        count, length, src_gap, dst_gap, _ = block_params
-        src_bytes = dtype_size_bytes(src_dtype)
-        if count and length and src_bytes:
-            elements_per_block = length * 32 // src_bytes
-            for name, desc, gap in (
-                ("source", src_desc, src_gap),
-                ("destination", dst_desc, dst_gap),
-            ):
-                (extent,) = desc.origin_shape
-                elem_bytes = dtype_size_bytes(desc.element_type)
-                span = count * elements_per_block * elem_bytes + (count - 1) * gap * 32
-                if extent is not None and elem_bytes and span > extent * elem_bytes:
-                    _op_error("copy", f"CopyBlockParams exceeds the {name} view")
-    elif block_params is None and (l1_to_ub or (bias_copy and not same_dtype)):
-        elem_bytes = dtype_size_bytes(src_dtype)
-        align = 32 if l1_to_ub else 64
-        (src_extent,) = src_desc.origin_shape if src_layout == "VectorLayout" else (None,)
-        (dst_extent,) = dst_desc.origin_shape if dst_layout == "VectorLayout" else (None,)
-        if src_extent is not None and elem_bytes > 0 and src_extent * elem_bytes % align:
-            _op_error("copy", f"contiguous source extent must be a multiple of {align} bytes")
-        if src_extent is not None and dst_extent is not None and dst_extent < src_extent:
-            _op_error("copy", "destination extent must cover the contiguous source extent")
+        if not same_dtype:
+            (src_extent,) = src_desc.origin_shape
+            (dst_extent,) = dst_desc.origin_shape
+            if src_extent is not None and src_extent * dtype_size_bytes(src_dtype) % 64:
+                _op_error("copy", "contiguous source extent must be a multiple of 64 bytes")
+            if src_extent is not None and dst_extent is not None and dst_extent < src_extent:
+                _op_error("copy", "destination extent must cover the contiguous source extent")
 
     if _route[0] == "l0c":
         if params is None:
@@ -8260,6 +8660,10 @@ def copy(
                 f"{src_dtype}, params={params}",
             )
         _check_fixpipe_ub_1byte_align(_route[1], dst_layout, dst_dtype, params, dst_desc)
+        if _route[1] == "ub" and dst_layout == "L0Clayout":
+            _check_fixpipe_ub_nz(src_desc, dst_desc, params.l0c2ub_mode)
+        if _route[1] == "gm" and dst_layout == "zN":
+            _check_fixpipe_gm_zn(src_desc, dst_desc, dst_dtype, params)
 
         ctx = loc.context if loc is not None else mlir_ir.Context.current
         quant_mode_attr = mlir_ir.Attribute.parse(f"#tla.quant_mode<{params.quant_mode}>", context=ctx)
@@ -8376,7 +8780,7 @@ def copy(
             )
         if scale is None:
             copy_route = (_route[0], src_layout, _route[1], dst_layout, src_dtype)
-            if not _validate_supported_copy(*copy_route):
+            if not complex_gm_to_l1_strided and not _validate_supported_copy(*copy_route):
                 _op_error(
                     "copy",
                     f"unsupported copy route {_route[0]},{src_layout} -> {_route[1]},{dst_layout} {src_dtype}",
@@ -8562,7 +8966,7 @@ def copy(
                 "copy",
                 f"UB-to-GM copy expects CopyUbToGmParams, got {type(params).__name__}",
             )
-    elif params is not None and not isinstance(params, (CopyGmToUbParams, CopyL0C2DstParams, CopyBlockParams)):
+    elif params is not None and not isinstance(params, (CopyGmToUbParams, CopyL0C2DstParams, CopyL12UBParams)):
         # Reject unknown CopyParams subclasses early when they lack atomic_mode.
         if not hasattr(params, "atomic_mode") and _route[0] != "l0c":
             _op_error(
@@ -8597,12 +9001,15 @@ def copy(
     # L2 cache hints via copy(cache_policy=...). Non-NORMAL values become
     # optional copy attrs so lowering can append the BC gmCachePolicy operand.
     ctx = loc.context if loc is not None else mlir_ir.Context.current
+    if isinstance(params, CopyL12UBParams):
+        mode = mlir_ir.Attribute.parse(f"#tla.l12ub_mode<{params.l12ub_mode}>", context=ctx)
+        params_value = _tla_ops_gen.CopyL12UBParams(
+            mlir_ir.Type.parse("!tla.copy_l12ub_params", context=ctx), mode, loc=loc
+        )
     src_cache_policy, dst_cache_policy = _resolve_copy_l2_cache_policies(_route, cache_policy)
     copy_attrs: dict[str, Any] = {}
     if compact:
         copy_attrs["compact"] = True
-    if block_params is not None:
-        copy_attrs["block_params"] = mlir_ir.DenseI32ArrayAttr.get(block_params, context=ctx)
     # Non-NORMAL policies are only returned for GM endpoints by the helper above.
     if src_cache_policy != CachePolicy.NORMAL:
         copy_attrs["src_cache_policy"] = mlir_ir.Attribute.parse(
@@ -8661,7 +9068,7 @@ def copy(
     # rounds a ragged row up to whole blocks, which only copies for the
     # geometries this guard admits.
     if _route == ("ub", "ub") and src_layout == "RowMajor" and dst_layout == "RowMajor":
-        _ubub_require_metaop_representable(_ubub_static_geometry(src_desc, dst_desc, src_dtype))
+        _ubub_require_metaop_representable(_ubub_static_geometry(src_desc, dst_desc, src_dtype, src_value, dst_value))
 
     # Transposing UB->UB is the meta-op's VNCHWCONV, which transposes whole
     # 16-row-by-C0-column blocks; this guard admits only the tiles that are a
@@ -9041,6 +9448,38 @@ def pipe_barrier(pipe: PipeLike, *, loc: mlir_ir.Location | None = None) -> None
         raise TlaLoweringError(f"in vector pipe_barrier only support {vector_pipes}, got {pipe_value}")
     pipe_attr = mlir_ir.Attribute.parse(f"#tla.pipe<{pipe_value}>", context=ctx)
     return _tla_ops_gen.pipe_barrier(pipe_attr, loc=loc)
+
+
+@dsl_user_op
+def nop(count: int = 1, *, loc: mlir_ir.Location | None = None) -> None:
+    """Directory: Sync Control
+
+    Description:
+    Issue `count` scalar NOP instructions between two all-pipe barriers.
+
+    Parameters:
+    - `count` (`int`): Compile-time number of NOP instructions. Optional,
+      default `1`. Zero and negative values emit no instructions or barriers.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside `tla.cube()` or `tla.vector()`.
+    - Must not be called inside `tla.vec.func()`; move the call outside the region.
+    - `count` must be a compile-time Python `int`; `bool` is not accepted.
+
+    Example:
+    ```python
+    with tla.vector():
+        tla.nop(4)
+    ```
+    """
+    if isinstance(count, bool) or not isinstance(count, int):
+        _op_error("nop", "count must be a compile-time Python int")
+    _require_frontend_state("nop")
+    _runtime._require_enclosing_cube_or_vector("nop")
+    if _runtime._has_enclosing_region("vec.func"):
+        _op_error("nop", "must not be called inside tla.vec.func(); move the call outside the region")
+    _tla_ops_gen.nop(count, loc=loc)
 
 
 #: Pipes a ``sync_all_aiv`` helper accepts for the trigger and the wait: the
@@ -9495,6 +9934,8 @@ def range(
     end: IndexLike | None = None,
     step: IndexLike | None = None,
     *,
+    unroll: int = -1,
+    unroll_full: bool = False,
     loc: mlir_ir.Location | None = None,
 ) -> _ast_helpers.FrontendRange:
     """Directory: Scopes and Control Flow
@@ -9505,32 +9946,53 @@ def range(
         Parameters:
         - `start` (`IndexLike`): Loop start (or exclusive end when `end` is omitted, with start 0). Required.
         - `end` (`IndexLike | None`): Exclusive loop end; when omitted, `start` is treated as the end. Optional, default `None`.
-        - `step` (`IndexLike | None`): Step; defaults to 1. Optional, default `None`.
+        - `step` (`IndexLike | None`): Loop step. Negative steps count down. Defaults to 1.
+        - `unroll` (`int`): Keyword-only compile-time integer. The default `-1` leaves unrolling to the compiler.
+          Use `1` to disable unrolling or `2` to `2147483647` to request an unroll factor.
+        - `unroll_full` (`bool`): Keyword-only compile-time flag. Set to `True` to request full unrolling.
+          Defaults to `False` and requires `unroll=-1` when enabled.
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
-        - Dynamic range; the loop body must satisfy front-end dynamic-for constraints.
+        - The loop body must satisfy the rules for device-side loops.
+        - Only loops inside `tla.vec.func(mode="simt", ...)` accept explicit unroll hints.
+          The built-in `range` accepts positional arguments only.
+        - The compiler decides whether it can apply a requested expansion. A runtime trip count
+          can prevent full unrolling. Use `tla.range_constexpr` for expansion during kernel construction.
+        - In a SIMT region, the compiler folds `tla.arch.thread_block_dim()` to the declared dimensions.
+          A step passed as a runtime kernel argument may still require a bounds check on each iteration.
 
         Example:
         ```python
-        for i in tla.range(0, n, 1):
-            ...
+        @tla.kernel
+        def increment(src: tla.Tensor, dst: tla.Tensor, n: tla.Int32):
+            with tla.vector():
+                with tla.vec.func(mode="simt", thread_block_dim=128):
+                    tid, _, _ = tla.arch.thread_idx()
+                    step, _, _ = tla.arch.thread_block_dim()
+                    for i in tla.range(tid, n, step, unroll=4):
+                        dst[i] = src[i] + 1
+                tla.pipe_barrier(tla.pipes.ALL)
         ```
     """
     del loc
-    if end is None and step is None:
+    if isinstance(unroll, bool) or not isinstance(unroll, int) or not (unroll == -1 or 1 <= unroll <= 0x7FFFFFFF):
+        _op_error("range", "unroll must be a compile-time integer equal to -1 or in [1, 2147483647]")
+    if not isinstance(unroll_full, bool):
+        _op_error("range", "unroll_full must be a compile-time bool")
+    if unroll_full and unroll != -1:
+        _op_error("range", "unroll_full=True requires unroll=-1")
+
+    if end is None:
+        if step is not None:
+            _op_error("range", "expected 1, 2, or 3 arguments")
         _require_index_or_numeric("range", "end", start, 0)
-        return _ast_helpers.range(start)
-    if step is None:
+    else:
         _require_index_or_numeric("range", "start", start, 0)
         _require_index_or_numeric("range", "end", end, 1)
-        return _ast_helpers.range(start, end)
-    if end is None:
-        _op_error("range", "expected 1, 2, or 3 arguments")
-    _require_index_or_numeric("range", "start", start, 0)
-    _require_index_or_numeric("range", "end", end, 1)
-    _require_index_or_numeric("range", "step", step, 2)
-    return _ast_helpers.range(start, end, step)
+        if step is not None:
+            _require_index_or_numeric("range", "step", step, 2)
+    return _ast_helpers.range(start, end, step, unroll=unroll, unroll_full=unroll_full)
 
 
 def _require_constexpr_range_bound(op_name: str, name: str, value: Any) -> int:
@@ -10182,31 +10644,34 @@ def full(
     dtype: type[Numeric],
     *,
     mask: Any | None = None,
+    length: _Sentinel | None = None,
     loc: mlir_ir.Location | None = None,
 ) -> VectorSSA:
     """Directory: SIMD Vector Compute / Data Fill
     Description:
-        Fill a vector SSA with a scalar, or broadcast a one-lane fragment.
+        Fill a vector SSA with a scalar, or broadcast lane 0 of a supported register source.
+        With `length=tla.arch.VLx2`, broadcast into a register pair.
 
         Parameters:
+        - `length` (`_Sentinel | None`): `tla.arch.VLx2` broadcasts into a register pair. Optional, default `None`.
         - `value` (`bool | int | float | Numeric | VectorSSA`): Fill constant, a
-          runtime scalar SSA, or a one-lane vector fragment to broadcast. Required.
+          runtime scalar SSA, or a supported vector SSA to broadcast. Required.
         - `dtype` (`type[Numeric]`): Vector element type. Required. Supported:
           Bool, i8/u8, i16/u16, i32/u32, i64/u64, f16, bf16, f32, f8e4m3fn,
-          f8e5m2, f8e8m0, hif8, f4e2m1x2, f4e1m2x2. Complex has no TLA vector
-          type and is rejected.
+          f8e5m2, f8e8m0, hif8, f4e2m1x2, f4e1m2x2, `ComplexFloat16`, and `ComplexFloat32`.
         - `mask` (`MaskSSA | None`): Predicates which lanes are written. Optional;
           defaults to writing every lane.
 
         Constraints:
+        - With `length=tla.arch.VLx2` and `dtype` of `Int64` or `UInt64`, the input can be a matching scalar, an in-range integer literal, or a matching register pair. A register source broadcasts element 0. An explicit mask has 64 lanes.
+        - A complex result takes a scalar of the same dtype or broadcasts lane 0 of a matching register or register pair. A supplied mask has one lane per complex element. For `ComplexFloat16`, the mask has 64 lanes in 1 VL and 128 lanes in 2 VL. For `ComplexFloat32`, the widths are 32 and 64 lanes respectively. [Complex register layout](../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func(mode="simd")`; `value` must be a
           Python scalar literal, a host `Numeric`, a runtime scalar SSA (e.g. a
-          kernel scalar argument or a tensor element read), or a one-lane vector
-          fragment.
+          kernel scalar argument or a tensor element read), or a supported vector SSA.
         - A runtime scalar must be the element type or its broadcast carrier:
-          Bool/hif8/e8m0/fp4x2 broadcast an i8 byte, unsigned broadcasts the
-          same-width signless integer, and every other type broadcasts itself.
+          Bool/hif8/e8m0/fp4x2 broadcast an i8 byte, and unsigned broadcasts the
+          same-width signless integer. Complex scalars supply real and imaginary components.
         - For `f16` / `bf16` vectors, pass the runtime scalar via a tensor
           element read (`tensor[i]`). Do not combine a 16-bit float kernel
           scalar ABI parameter with SIMD helper scalar calls; use the tensor
@@ -10220,11 +10685,10 @@ def full(
           values rather than rounding them. Pass an already-rounded value
           (for example 0.125), or a runtime scalar that was converted
           explicitly.
-        - 64-bit broadcasts lower through linked bitcode helpers. A 64-bit
-          fragment source needs a 64-bit reduction, which `tla.reduce` does not
-          support yet.
-        - A vector `value` must have exactly one valid lane and its element type
-          must match `dtype`.
+        - 64-bit broadcasts lower through linked bitcode helpers. A 64-bit integer fragment source needs a 64-bit reduction, which `tla.reduce` does not support yet.
+        - A vector `value` keeps lane 0 only: every result lane takes that lane and the other source lanes are ignored; its element type must match `dtype`.
+        - Without `length`, an `i64` / `u64` vector `value` must be a full register (32 lanes).
+        - An ordinary single-VL vector source must have exactly one valid lane and match `dtype`. A complex register source must have at least one valid lane.
         - `mask`, when given, must match the result element type.
 
         Example:
@@ -10234,6 +10698,7 @@ def full(
             all_lanes, _ = tla.update_mask(64, tla.Float32)
             total = src.reduce(tla.ReductionOp.ADD, mask=all_lanes)
             spread = tla.full(total, dtype=tla.Float32)
+            head = tla.full(src, dtype=tla.Float32)  # lane 0 of src
         ```
     """
     state = _runtime._current_frontend_state()
@@ -10260,41 +10725,83 @@ def full(
             f"unsupported vector element dtype {dtype.dtype}; supported dtypes are "
             f"{', '.join(sorted(_FULL_SUPPORTED_DTYPES))}",
         )
+    double_vl = _is_double_vl(length, op_name="full")
+    if dtype_token in _COMPLEX_COMPONENT_TYPES:
+        _runtime._require_kernel_simd_region("full")
+        if mask_value is not None:
+            _require_mask_matches_element_type("full", mask_value, dtype_token, double_vl=double_vl)
+        desc = TlaVectorSSAx2TypeDescriptor(dtype_token) if double_vl else _full_vector_ssa_descriptor(dtype_token)
+        result_type = _coerce_type(desc)
+        if isinstance(value, _ComplexScalar):
+            if value.dtype != dtype_token:
+                _op_error("full", "complex broadcast requires a scalar matching dtype")
+            return _emit_complex_full(value, result_type, mask=mask_value, loc=loc)
+        if _category(value) == ("vector_ssa_x2" if double_vl else "vector_ssa"):
+            source = _as_value(value)
+            if double_vl:
+                valid = source.type == result_type
+            else:
+                source_desc = _vector_ssa_type_for_mlir_value(source)
+                valid = source_desc.element_type == dtype_token and (source_desc.valid_lanes or 0) > 0
+            if valid:
+                return VectorSSA(_tla_ops_gen.full(result_type, source, mask=mask_value, loc=loc))
+        _op_error("full", "complex broadcast requires a scalar or nonempty register matching dtype and VL")
+
+    if double_vl:
+        _runtime._require_kernel_simd_region("full")
+        if dtype_token not in ("i64", "u64"):
+            _op_error("full", "length=tla.arch.VLx2 requires Int64 or UInt64")
+        context = loc.context if loc is not None else mlir_ir.Context.current
+        result_type = TlaVectorSSAx2TypeDescriptor(dtype_token).to_mlir_type(context)
+        resolved = _resolve_bound_value(value)
+        if isinstance(resolved, Numeric) and resolved.dtype != dtype_token:
+            _op_error("full", "double-VL broadcast requires a scalar matching dtype")
+        if _category(value) == "vector_ssa_x2":
+            source = _as_value(value)
+            if source.type != result_type:
+                _op_error("full", "double-VL broadcast requires a source register pair matching dtype")
+        elif isinstance(resolved, Numeric) and isinstance(resolved.value, mlir_ir.Value):
+            element_type = _full_vector_ssa_descriptor(dtype_token).element_mlir_type(context)
+            source = _numeric_ir_value_for_element_type(
+                "full", resolved, element_type, normalize_unsigned=True, loc=loc
+            )
+        elif isinstance(resolved, Numeric):
+            element_type = _full_vector_ssa_descriptor(dtype_token).element_mlir_type(context)
+            source = _numeric_ir_value_for_element_type(
+                "full", resolved, element_type, normalize_unsigned=True, loc=loc
+            )
+        else:
+            if not isinstance(resolved, int) or isinstance(resolved, bool):
+                _op_error("full", "double-VL broadcast requires an integer literal or a matching integer value")
+            source = _full_scalar_literal("full", dtype_token, resolved, context, loc=loc)
+        if mask_value is not None:
+            _require_vector_x2_mask_width("full", mask_value)
+        return VectorSSA(_tla_ops_gen.full(result_type, source, mask=mask_value, loc=loc))
+
     desc = _full_vector_ssa_descriptor(dtype_token)
     if mask_value is not None:
         # Against the result: a 64-lane f32 predicate is not valid for a
         # 128-lane f16 result, and the lowering would forward it unchanged.
         _require_mask_matches_element_type("full", mask_value, desc.element_type)
 
-    # A one-lane vector fragment (e.g. a VectorSSA.reduce result) can be broadcast
-    # directly across the register -- no scalar materialization needed, which
-    # matters because the SIMD backend cannot read a vector lane into a scalar
-    # register.
+    # A register-resident source (a one-lane fragment such as a VectorSSA.reduce
+    # result, or a full-width register) is broadcast lane 0 across the register
+    # -- no scalar materialization is needed, which matters because the SIMD
+    # backend cannot read a vector lane into a scalar register. The other lanes
+    # of the source are ignored.
     if _category(value) == "vector_ssa":
         src_value = _as_value(value)
         src_desc = _vector_ssa_type_for_mlir_value(src_value)
         if src_desc.element_type != dtype_token:
             _op_error(
                 "full",
-                f"invalid argument 'value' (position 0): fragment element type "
+                f"invalid argument 'value' (position 0): vector source element type "
                 f"{src_desc.element_type} does not match dtype {dtype_token}",
             )
-        # Only a one-lane fragment. A full-width vector would lower to the same
-        # AVE vector_broadcast, which keeps lane 0 and silently drops the rest.
-        if src_desc.valid_lanes != 1:
-            _op_error(
-                "full",
-                f"invalid argument 'value' (position 0): expected a one-lane "
-                f"vector fragment (e.g. a VectorSSA.reduce result), got "
-                f"{src_desc.valid_lanes} valid lanes; broadcasting a full-width "
-                f"vector would keep lane 0 only",
-            )
-        if dtype_token in ("i64", "u64"):
-            _op_error(
-                "full",
-                "64-bit fragment source is not supported: it needs a 64-bit "
-                "tla.reduce, which is not supported yet; pass a scalar instead",
-            )
+        # The 64-bit ops handle whole registers only: load, store and the
+        # shifts enforce the same rule.
+        if dtype_token in ("i64", "u64") and src_desc.valid_lanes != 32:
+            _op_error("full", "64-bit vector source requires a full 256-byte vector register (32 lanes)")
         return VectorSSA(_tla_ops_gen.full(_coerce_type(desc), src_value, mask=mask_value, loc=loc))
 
     resolved = _resolve_bound_value(value)
@@ -10323,12 +10830,25 @@ def full(
     if not isinstance(resolved, (bool, int, float)):
         _op_error(
             "full",
-            "value must be a Python scalar literal, host Numeric, a runtime scalar SSA, or one-lane vector fragment",
+            "value must be a Python scalar literal, host Numeric, a runtime scalar SSA, or a VectorSSA",
         )
     scalar_value = int(resolved) if isinstance(resolved, bool) else resolved
     scalar = _full_scalar_literal("full", dtype_token, scalar_value, context, loc=loc)
     result = _tla_ops_gen.full(_coerce_type(desc), scalar, mask=mask_value, loc=loc)
     return VectorSSA(result)
+
+
+def _emit_complex_full(
+    scalar: _ComplexScalar,
+    result_type: mlir_ir.Type,
+    *,
+    mask: mlir_ir.Value | None = None,
+    loc: mlir_ir.Location | None,
+) -> VectorSSA:
+    real, imag = scalar.value
+    return VectorSSA(
+        _tla_ops_gen.full(result_type, real.ir_value(loc=loc), imag=imag.ir_value(loc=loc), mask=mask, loc=loc)
+    )
 
 
 def _full_vector_ssa_descriptor(dtype_token: str) -> TlaVectorSSATypeDescriptor:
@@ -10398,6 +10918,7 @@ def arange(
     *,
     order: str = "increase",
     dtype: type[Numeric],
+    length: _Sentinel | None = None,
     loc: mlir_ir.Location | None = None,
 ) -> VectorSSA:
     """Directory: SIMD Vector Compute / Data Fill
@@ -10410,8 +10931,11 @@ def arange(
         - `order` (`str`): `'increase'` ascending or `'decrease'` descending. Optional, default `'increase'`.
         - `dtype` (`type[Numeric]`): Vector element type. Required. Supported types:
           `Int8`, `Int16`, `Int32`, `Int64`, `Float16`, `Float32`.
+        - `length` (`None | tla.arch.VLx2`): Use `tla.arch.VLx2` to produce
+          64 Int64 lanes in a register pair.
 
         Constraints:
+        - `length=tla.arch.VLx2` with `dtype=tla.Int64` produces 64 lanes in SIMD mode. In increasing order the offsets from `base` are 0 through 63. In decreasing order they are 63 through 0.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`; `order` supports only `increase` / `decrease`.
         - `base` must be an integer value. With integer dtypes a lane index that
@@ -10449,9 +10973,16 @@ def arange(
             f"{', '.join(sorted(_ARANGE_SUPPORTED_DTYPES))}",
         )
     _require_frontend_state(op_name)
-    _runtime._require_enclosing_region(op_name, "vec.func")
     desc = _full_vector_ssa_descriptor(dtype_token)
     context = loc.context if loc is not None else mlir_ir.Context.current
+    if _is_double_vl(length, op_name=op_name):
+        _runtime._require_kernel_simd_region(op_name)
+        if dtype_token != "i64":
+            _op_error(op_name, "length=tla.arch.VLx2 requires Int64")
+        start = _arange_integer_start_value(op_name, base, desc.element_mlir_type(context), loc=loc)
+        result = TlaVectorSSAx2TypeDescriptor(dtype_token).to_mlir_type(context)
+        return VectorSSA(_tla_ops_gen.arange(result, start, order=order, loc=loc))
+    _runtime._require_enclosing_region(op_name, "vec.func")
     element_type = desc.element_mlir_type(context)
     # A floating-point result is built from an integral lane sequence, so its
     # start operand keeps the matching integer width (f16 -> i16, f32 -> i32)
@@ -10475,6 +11006,9 @@ def arange(
     )
     result = _tla_ops_gen.arange(_coerce_type(desc), start_value, order=order, loc=loc)
     return VectorSSA(result)
+
+
+_COMPLEX_BINARY_OPS = frozenset({"add", "sub", "mul", "div"})
 
 
 def _emit_vector_binary(
@@ -10523,6 +11057,12 @@ def _emit_vector_binary(
             op_name,
             f"rhs has element type {rhs_desc.element_type}, expected {lhs_desc.element_type}",
         )
+    if lhs_desc.element_type in _COMPLEX_COMPONENT_TYPES:
+        if op_name not in _COMPLEX_BINARY_OPS:
+            _op_error(op_name, "complex VectorSSA supports add, sub, mul and div")
+        _runtime._require_kernel_simd_region(op_name)
+        if lhs_desc.valid_lanes is None or lhs_desc.valid_lanes != rhs_desc.valid_lanes:
+            _op_error(op_name, "complex arithmetic requires equal static valid lane counts")
     if mask_value is not None:
         _require_mask_matches_vector(op_name, mask_value, lhs_value)
     result = emitter(
@@ -10560,7 +11100,7 @@ def _as_vector_scalar_numeric(value: Any) -> Numeric | None:
 
 def _runtime_scalar_as_signless_integer(
     op_name: str,
-    scalar: Numeric,
+    scalar: Numeric | mlir_ir.Value,
     element_type: mlir_ir.Type,
     *,
     source_unsigned: bool | None = None,
@@ -10577,7 +11117,7 @@ def _runtime_scalar_as_signless_integer(
     int_ty = mlir_ir.IntegerType(element_type)
     width = int(int_ty.width)
     signless_ty = mlir_ir.IntegerType.get_signless(width)
-    value = scalar.ir_value(loc=loc)
+    value = scalar.ir_value(loc=loc) if isinstance(scalar, Numeric) else scalar
     if value.type == signless_ty:
         return value
     if isinstance(value.type, mlir_ir.IndexType):
@@ -10649,6 +11189,8 @@ def _scalar_constant_for_element_type(
     element_type: mlir_ir.Type,
     *,
     normalize_unsigned: bool = False,
+    argument_name: str = "rhs",
+    position: int = 1,
     loc: mlir_ir.Location | None = None,
 ) -> mlir_ir.Value:
     """Emit ``arith.constant`` from a host scalar literal only."""
@@ -10657,19 +11199,19 @@ def _scalar_constant_for_element_type(
         if isinstance(resolved.value, mlir_ir.Value):
             _op_error(
                 op_name,
-                "invalid argument 'rhs' (position 1): expected scalar literal, got Numeric SSA",
+                f"invalid argument '{argument_name}' (position {position}): expected scalar literal, got Numeric SSA",
             )
         resolved = resolved.value
     if isinstance(resolved, bool) or not isinstance(resolved, (int, float)):
         _op_error(
             op_name,
-            f"invalid argument 'rhs' (position 1): expected scalar, got {_type_name(scalar)}",
+            f"invalid argument '{argument_name}' (position {position}): expected scalar, got {_type_name(scalar)}",
         )
     if isinstance(element_type, mlir_ir.IndexType) or mlir_ir.IntegerType.isinstance(element_type):
         if isinstance(resolved, float) and not resolved.is_integer():
             _op_error(
                 op_name,
-                f"invalid argument 'rhs' (position 1): expected integer scalar for {element_type}, got {resolved!r}",
+                f"invalid argument '{argument_name}' (position {position}): expected integer scalar for {element_type}, got {resolved!r}",
             )
         int_value = int(resolved)
         # Check the logical dtype range before emitting the literal.
@@ -10829,6 +11371,8 @@ def _emit_vector_scalar_binary(
             "Bool VectorSSA is move-only (load/store); arithmetic is not supported",
         )
     dtype = lhs_desc.element_type
+    if dtype in _COMPLEX_COMPONENT_TYPES:
+        _op_error(op_name, "complex vector-scalar arithmetic requires a matching complex scalar")
     element_type = lhs_desc.element_mlir_type(lhs_value.type.context)
     if (
         op_name in {"add", "sub", "mul", "div", "max", "min"}
@@ -10859,6 +11403,36 @@ def _emit_vector_scalar_binary(
     return VectorSSA(result)
 
 
+def _emit_vector_x2_scalar(
+    op_name: str,
+    emitter: Any,
+    vector: Any,
+    rhs: Any,
+    scalar: Numeric,
+    *,
+    mask: Any | None = None,
+    loc: mlir_ir.Location | None = None,
+) -> VectorSSA:
+    _require_frontend_state(op_name)
+    _runtime._require_kernel_simd_region(op_name)
+    value = _as_value(vector)
+    context = value.type.context
+    dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(value.type))
+    if dtype in _COMPLEX_COMPONENT_TYPES:
+        _op_error(op_name, "complex vector-scalar arithmetic requires a matching complex scalar")
+    unsigned = dtype == "u64"
+    if scalar.dtype != dtype and not isinstance(_resolve_bound_value(rhs), int):
+        _op_error(op_name, "double-VL operation requires a scalar matching the vector element type")
+    element_type = (
+        mlir_ir.IntegerType.get_unsigned(64, context=context)
+        if unsigned
+        else mlir_ir.IntegerType.get_signless(64, context=context)
+    )
+    scalar_value = _numeric_ir_value_for_element_type(op_name, scalar, element_type, normalize_unsigned=True, loc=loc)
+    mask_value = _vector_x2_mask_value(op_name, mask, value.type) if mask is not None else None
+    return VectorSSA(emitter(value.type, value, scalar_value, mask=mask_value, loc=loc))
+
+
 def _emit_vector_binary_or_scalar(
     op_name: str,
     vector_emitter: Any,
@@ -10869,9 +11443,40 @@ def _emit_vector_binary_or_scalar(
     mask: Any | None = None,
     loc: mlir_ir.Location | None = None,
     commutative: bool = False,
+    vector_x2_emitter: Any | None = None,
+    double_vl_scalar: bool = False,
+    lhs_category: str | None = None,
+    rhs_category: str | None = None,
 ) -> VectorSSA:
-    lhs_category = _category(lhs)
-    rhs_category = _category(rhs)
+    if isinstance(lhs, _ComplexScalar) or isinstance(rhs, _ComplexScalar):
+        if op_name not in _COMPLEX_BINARY_OPS:
+            _op_error(op_name, "complex VectorSSA supports add, sub, mul and div")
+        if isinstance(rhs, _ComplexScalar):
+            rhs = _broadcast_complex_scalar(op_name, lhs, rhs, loc=loc)
+        else:
+            lhs = _broadcast_complex_scalar(op_name, rhs, lhs, loc=loc)
+    lhs_category = _category(lhs) if lhs_category is None else lhs_category
+    rhs_category = _category(rhs) if rhs_category is None else rhs_category
+    if vector_x2_emitter is not None and "vector_ssa_x2" in (lhs_category, rhs_category):
+        if double_vl_scalar and (lhs_category == "vector_ssa_x2" or commutative):
+            vector, scalar_operand = (lhs, rhs) if lhs_category == "vector_ssa_x2" else (rhs, lhs)
+            scalar = _as_vector_scalar_numeric(scalar_operand)
+            if scalar is not None:
+                emitter = getattr(_tla_ops_gen, scalar_op_name)
+                return _emit_vector_x2_scalar(op_name, emitter, vector, scalar_operand, scalar, mask=mask, loc=loc)
+        _require_frontend_state(op_name)
+        _runtime._require_kernel_simd_region(op_name)
+        _require_category(op_name, "lhs", lhs, "vector_ssa_x2", 0)
+        _require_category(op_name, "rhs", rhs, "vector_ssa_x2", 1)
+        lhs_value, rhs_value = _as_value(lhs), _as_value(rhs)
+        if lhs_value.type != rhs_value.type:
+            _op_error(op_name, "double-VL operands must have identical types")
+        dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(lhs_value.type))
+        if dtype in _COMPLEX_COMPONENT_TYPES and op_name not in _COMPLEX_BINARY_OPS:
+            _op_error(op_name, "complex VectorSSA supports add, sub, mul and div")
+        mask_value = _vector_x2_mask_value(op_name, mask, lhs_value.type) if mask is not None else None
+        return VectorSSA(vector_x2_emitter(lhs_value.type, lhs_value, rhs_value, mask=mask_value, loc=loc))
+
     lhs_num = _as_vector_scalar_numeric(lhs)
     rhs_num = _as_vector_scalar_numeric(rhs)
     if lhs_category == "vector_ssa" and rhs_category == "vector_ssa":
@@ -10913,6 +11518,49 @@ def _materialize_full_shift_mask(
     )
 
 
+def _vector_shift_scalar_value(op_name: str, shift: Any, loc: mlir_ir.Location | None) -> mlir_ir.Value:
+    shift_num = _as_vector_scalar_numeric(shift)
+    if not isinstance(shift_num, _Integer) or isinstance(shift_num, Bool):
+        _op_error(
+            op_name,
+            f"invalid argument 'shift' (position 1): expected integer scalar "
+            f"or signed VectorSSA, got {_type_name(shift)}",
+        )
+    resolved_shift = _resolve_bound_value(shift_num)
+    literal = resolved_shift.value if isinstance(resolved_shift, Numeric) else resolved_shift
+    if isinstance(literal, int) and literal < 0:
+        _op_error(op_name, "shift amount must be non-negative")
+    return _numeric_ir_value_for_element_type(op_name, shift_num, Int16.mlir_type(), loc=loc)
+
+
+def _emit_vector_x2_shift(
+    op_name: str, source: VectorSSA, shift: Any, *, mask: MaskSSA | None, loc: mlir_ir.Location | None
+) -> VectorSSA:
+    _require_frontend_state(op_name)
+    _runtime._require_kernel_simd_region(op_name)
+    source_value = _as_value(source)
+    _require_integer_vector_x2(op_name, source_value.type)
+    dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(source_value.type))
+    if mask is None:
+        mask = create_mask(pattern="ALL", dtype=Numeric.from_dtype_token(dtype), length=arch.VLx2, loc=loc)
+    mask_value = _vector_x2_mask_value(op_name, mask, source_value.type)
+    category = _category(shift)
+    if category == "vector_ssa_x2":
+        expected = TlaVectorSSAx2TypeDescriptor("i64").to_mlir_type(source_value.type.context)
+        if _as_value(shift).type != expected:
+            _op_error(op_name, "double-VL shift amounts must have dtype Int64")
+        shift = pack(shift, part=RegPart.LOW, loc=loc).bitcast(Int32, loc=loc)
+    if category in ("vector_ssa", "vector_ssa_x2"):
+        shift_value = _as_value(shift)
+        if shift_value.type != _full_vector_ssa_descriptor("i32").to_mlir_type(source_value.type.context):
+            _op_error(op_name, "double-VL shifts require a full 64-lane Int32 shift vector")
+        emitter = getattr(_tla_ops_gen, op_name)
+    else:
+        shift_value = _vector_shift_scalar_value(op_name, shift, loc)
+        emitter = getattr(_tla_ops_gen, f"{op_name}s")
+    return VectorSSA(emitter(source_value.type, source_value, shift_value, mask_value, loc=loc))
+
+
 def _emit_vector_shift(
     op_name: str,
     source: VectorSSA,
@@ -10922,6 +11570,8 @@ def _emit_vector_shift(
     loc: mlir_ir.Location | None = None,
 ) -> VectorSSA:
     """Emit a masked register shift, dispatching vector and scalar amounts."""
+    if _category(source) == "vector_ssa_x2":
+        return _emit_vector_x2_shift(op_name, source, shift, mask=mask, loc=loc)
     _require_category(op_name, "source", source, "vector_ssa", 0)
     _require_frontend_state(op_name)
     _runtime._require_enclosing_region(op_name, "vec.func")
@@ -10963,18 +11613,7 @@ def _emit_vector_shift(
             )
         emitter = getattr(_tla_ops_gen, op_name)
     else:
-        shift_num = _as_vector_scalar_numeric(shift)
-        if not isinstance(shift_num, _Integer) or isinstance(shift_num, Bool):
-            _op_error(
-                op_name,
-                f"invalid argument 'shift' (position 1): expected integer scalar "
-                f"or signed VectorSSA, got {_type_name(shift)}",
-            )
-        resolved_shift = _resolve_bound_value(shift_num)
-        literal = resolved_shift.value if isinstance(resolved_shift, Numeric) else resolved_shift
-        if isinstance(literal, int) and literal < 0:
-            _op_error(op_name, "shift amount must be non-negative")
-        shift_value = _numeric_ir_value_for_element_type(op_name, shift_num, Int16.mlir_type(), loc=loc)
+        shift_value = _vector_shift_scalar_value(op_name, shift, loc)
         emitter = getattr(_tla_ops_gen, f"{op_name}s")
 
     result = emitter(
@@ -10988,11 +11627,34 @@ def _emit_vector_shift(
 
 
 _FLOAT_UNARY_ELEMENT_TYPES = frozenset({"f16", "f32"})
+# floor, trunc and roundeven are same-type rounding casts (AVE vtrc), which
+# also have a bf16 vector form; the other float unaries still reject bf16.
+_ROUNDING_ELEMENT_TYPES = _FLOAT_UNARY_ELEMENT_TYPES | {"bf16"}
 _INTEGER_ABS_ELEMENT_TYPES = frozenset({"i8", "i16", "i32", "i64"})
 _ABS_ELEMENT_TYPES = _FLOAT_UNARY_ELEMENT_TYPES | _INTEGER_ABS_ELEMENT_TYPES
 # Packed FP4 pair carriers are byte-sized, so bitwise ops handle them exactly
 # like the integer carriers: both nibbles of a lane travel together.
 _BITWISE_UNARY_TYPES = _ABS_ELEMENT_TYPES | _FP4_PAIR_DTYPES | {"u8", "u16", "u32", "u64"}
+
+
+def _emit_signed_x2_unary(
+    op_name: str, operand: VectorSSA, *, mask: MaskSSA | None, loc: mlir_ir.Location | None
+) -> VectorSSA:
+    _require_frontend_state(op_name)
+    _runtime._require_kernel_simd_region(op_name)
+    vector_type = _as_value(operand).type
+    if _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(vector_type)) != "i64":
+        _op_error(op_name, "double-VL operation requires Int64")
+    if mask is not None:
+        _vector_x2_mask_value(op_name, mask, vector_type, position=1)
+    zero = full(0, dtype=Int64, length=arch.VLx2, loc=loc)
+    if op_name == "relu":
+        return where(cmp(operand, 0, "gt", mask=mask, loc=loc), operand, zero, loc=loc)
+    negative = sub(zero, operand, mask=mask, loc=loc)
+    if op_name == "neg":
+        return negative
+    magnitude = where(cmp(operand, 0, "lt", mask=mask, loc=loc), negative, operand, loc=loc)
+    return where(mask, magnitude, zero, loc=loc) if mask is not None else magnitude
 
 
 def _emit_vector_unary(
@@ -11004,6 +11666,8 @@ def _emit_vector_unary(
     extra_attrs: dict[str, Any] | None = None,
     loc: mlir_ir.Location | None = None,
 ) -> VectorSSA:
+    if op_name in {"abs", "neg", "relu"} and _category(operand) == "vector_ssa_x2":
+        return _emit_signed_x2_unary(op_name, operand, mask=mask, loc=loc)
     _require_category(op_name, "operand", operand, "vector_ssa", 0)
     if mask is not None:
         _require_category(op_name, "mask", mask, "mask_ssa", 1)
@@ -11017,7 +11681,7 @@ def _emit_vector_unary(
             op_name,
             "Bool VectorSSA is move-only (load/store); arithmetic is not supported",
         )
-    if op_name in {"exp", "log", "sqrt"}:
+    if op_name in {"exp", "log", "math.log2", "math.log10", "sqrt"}:
         if element_type not in _FLOAT_UNARY_ELEMENT_TYPES:
             _op_error(
                 op_name,
@@ -11075,14 +11739,24 @@ _SIMT_UNARY_OPS = {
     "sqrt": "tla.simt_sqrt",
     "abs": "tla.simt_abs",
     "log": "tla.simt_log",
+    "floor": "tla.simt_floor",
+    "trunc": "tla.simt_trunc",
+    "roundeven": "tla.simt_roundeven",
+    "round": "tla.simt_round",
+    "math.log2": "tla.simt_log2",
+    "math.log10": "tla.simt_log10",
+    "log1p": "tla.simt_log1p",
+    "rsqrt": "tla.simt_rsqrt",
 }
 
 
 # Scalar unaries that also have a form outside a SIMT region, on the core's own
 # scalar unit. These reach the backend as plain ``math`` ops, the same route
-# ``Numeric.__abs__`` takes. exp and log are absent on purpose: probing hivmc
-# shows math.exp/log on a non-SIMT scalar lower to a libm call and leave an
-# undefined expf/logf symbol, so neither is usable on this path.
+# ``Numeric.__abs__`` takes. exp, log, floor and roundeven are absent on
+# purpose: probing hivmc shows math.exp/log/floor on a non-SIMT scalar lower to
+# a libm call and leave an undefined expf/logf/floorf symbol, and math.roundeven
+# becomes a libm roundevenf call with the same undefined-symbol problem (hivmc
+# has no math.rint), so none of them is usable on this path.
 _SCALAR_UNARY_OPS = {
     "sqrt": "math.sqrt",
 }
@@ -11100,14 +11774,23 @@ def _emit_simt_unary(mnemonic: str, operand: Any, *, loc: mlir_ir.Location | Non
     _require_frontend_state(mnemonic)
     in_simt = _runtime._in_simt_vec_func()
     if not in_simt and mnemonic not in _SCALAR_UNARY_OPS:
+        vector_hint = "" if mnemonic in ("log1p", "rsqrt") else "; pass a VectorSSA for the whole-vector form"
         _op_error(
             mnemonic,
-            "on a scalar is only available inside a tla.vec.func with mode='simt'; "
-            "pass a VectorSSA for the whole-vector form",
+            f"on a scalar is only available inside a tla.vec.func with mode='simt'{vector_hint}",
         )
     num = operand if isinstance(operand, Numeric) else as_numeric(operand)
     if not type(num).is_float:
         _op_error(mnemonic, f"is float-only; got {type(num).__name__}")
+    if mnemonic in ("floor", "trunc", "roundeven", "round") and type(num).dtype not in _ROUNDING_ELEMENT_TYPES:
+        _op_error(
+            mnemonic,
+            f"requires f16, f32, or bf16 element type, got {type(num).dtype}",
+        )
+    if mnemonic == "log1p" and type(num) is not Float32:
+        _op_error(mnemonic, f"requires a Float32 scalar, got {type(num).__name__}")
+    if mnemonic in {"rsqrt", "math.log2", "math.log10"} and type(num) not in (Float16, BFloat16, Float32):
+        _op_error(mnemonic, f"requires a Float16, BFloat16 or Float32 scalar, got {type(num).__name__}")
     if not in_simt and type(num) is not _SCALAR_UNARY_ELEMENT_TYPE:
         _op_error(
             mnemonic,
@@ -11122,8 +11805,14 @@ def _emit_simt_unary(mnemonic: str, operand: Any, *, loc: mlir_ir.Location | Non
     return type(num)(result)
 
 
-def _make_scalar_aware_unary_op(mnemonic: str, doc: str | None = None) -> Callable[..., Any]:
-    vector_form = _make_unary_op(mnemonic, doc=doc)
+def _make_scalar_aware_unary_op(
+    mnemonic: str,
+    doc: str | None = None,
+    *,
+    vector_form: Callable[..., Any] | None = None,
+) -> Callable[..., Any]:
+    if vector_form is None:
+        vector_form = _make_unary_op(mnemonic, doc=doc)
 
     @dsl_user_op
     def _unary(operand: Any, *, mask: Any = None, loc: mlir_ir.Location | None = None) -> Any:
@@ -11136,6 +11825,80 @@ def _make_scalar_aware_unary_op(mnemonic: str, doc: str | None = None) -> Callab
     _unary.__name__ = mnemonic
     _unary.__doc__ = doc
     return _unary
+
+
+def _emit_vector_rounding(
+    op_name: str,
+    round_mode: RoundMode,
+    operand: VectorSSA,
+    *,
+    mask: MaskSSA | None = None,
+    loc: mlir_ir.Location | None = None,
+) -> VectorSSA:
+    """Emit a same-type float cast for a whole-vector rounding op (e.g. floor, trunc, roundeven or round)."""
+    _require_category(op_name, "operand", operand, "vector_ssa", 0)
+    if mask is not None:
+        _require_category(op_name, "mask", mask, "mask_ssa", 1)
+    _require_frontend_state(op_name)
+    _runtime._require_enclosing_region(op_name, "vec.func")
+    operand_value = _as_value(operand)
+    operand_desc = _vector_ssa_type_for_mlir_value(operand_value)
+    element_type = operand_desc.element_type
+    if is_bool_element_type(element_type):
+        _op_error(
+            op_name,
+            "Bool VectorSSA is move-only (load/store); arithmetic is not supported",
+        )
+    if element_type not in _ROUNDING_ELEMENT_TYPES:
+        _op_error(
+            op_name,
+            f"tla.{op_name} requires f16, f32, or bf16 element type, got {element_type}",
+        )
+    mask_value = _as_value(mask) if mask is not None else None
+    if mask_value is not None:
+        _require_mask_matches_vector(op_name, mask_value, operand_value)
+    return operand.to(
+        Numeric.from_dtype_token(element_type),
+        CastParams(round_mode=round_mode),
+        mask=mask,
+        loc=loc,
+    )
+
+
+def _emit_vector_trunc(
+    operand: VectorSSA,
+    *,
+    mask: MaskSSA | None = None,
+    loc: mlir_ir.Location | None = None,
+) -> VectorSSA:
+    return _emit_vector_rounding("trunc", RoundMode.CAST_TRUNC, operand, mask=mask, loc=loc)
+
+
+def _emit_vector_floor(
+    operand: VectorSSA,
+    *,
+    mask: MaskSSA | None = None,
+    loc: mlir_ir.Location | None = None,
+) -> VectorSSA:
+    return _emit_vector_rounding("floor", RoundMode.CAST_FLOOR, operand, mask=mask, loc=loc)
+
+
+def _emit_vector_roundeven(
+    operand: VectorSSA,
+    *,
+    mask: MaskSSA | None = None,
+    loc: mlir_ir.Location | None = None,
+) -> VectorSSA:
+    return _emit_vector_rounding("roundeven", RoundMode.CAST_ROUNDEVEN, operand, mask=mask, loc=loc)
+
+
+def _emit_vector_round(
+    operand: VectorSSA,
+    *,
+    mask: MaskSSA | None = None,
+    loc: mlir_ir.Location | None = None,
+) -> VectorSSA:
+    return _emit_vector_rounding("round", RoundMode.CAST_ROUND, operand, mask=mask, loc=loc)
 
 
 _SIMT_BINARY_OPS = {"max": "tla.simt_max", "min": "tla.simt_min"}
@@ -11170,6 +11933,48 @@ def _emit_simt_binary(mnemonic: str, lhs: Any, rhs: Any, *, loc: mlir_ir.Locatio
         loc=loc,
     ).results[0]
     return type(left)(result)
+
+
+@dsl_user_op
+def arch_mul_hi(
+    lhs: Int32 | UInt32 | Int64 | UInt64,
+    rhs: Int32 | UInt32 | Int64 | UInt64,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Int32 | UInt32 | Int64 | UInt64:
+    """Directory: SIMT Vector Compute / Basic Arithmetic
+
+    Description:
+    Return the high half of the full product of two per-thread integers in the input type. The result contains bits [63:32] for 32-bit inputs and bits [127:64] for 64-bit inputs.
+
+    Parameters:
+    - `lhs` (`Int32 | UInt32 | Int64 | UInt64`): Left operand. Required.
+    - `rhs` (`Int32 | UInt32 | Int64 | UInt64`): Right operand. Required.
+
+    Constraints:
+    - Call inside a SIMT vector function on Ascend 950PR or Ascend 950DT.
+    - Both operands must have the same supported integer type. That type determines whether the product is signed.
+    - Construct literals explicitly with the matching integer type.
+
+    Example:
+    ```python
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=128):
+            tid, _, _ = tla.arch.thread_idx()
+            dst[tid] = tla.arch.mul_hi(lhs[tid], rhs[tid])
+    ```
+    """
+    op_name = "arch.mul_hi"
+    _require_frontend_state(op_name)
+    if not _runtime._in_simt_vec_func():
+        _op_error(op_name, "requires a tla.vec.func with mode='simt'")
+    dtype = type(lhs)
+    if dtype is not type(rhs) or dtype not in (Int32, UInt32, Int64, UInt64):
+        _op_error(op_name, "requires two scalar operands of the same Int32, UInt32, Int64, or UInt64 type")
+    left = lhs.ir_value(loc=loc)
+    right = rhs.ir_value(loc=loc)
+    result = _tla_ops_gen.simt_mul_hi(left.type, left, right, is_unsigned=not dtype.signed, loc=loc)
+    return dtype(result)
 
 
 def _make_scalar_aware_binary_op(mnemonic: str, vector_form: Callable[..., Any]):
@@ -11320,6 +12125,92 @@ def arch_sub_exp(
 
 
 @dsl_user_op
+def log2(
+    operand: VectorSSA | Numeric,
+    *,
+    mask: MaskSSA | None = None,
+    mode: LogAlgo = LogAlgo.FLUSH_TO_ZERO,
+    loc: mlir_ir.Location | None = None,
+) -> VectorSSA | Numeric:
+    """Directory: SIMD Vector Compute / Basic Arithmetic
+
+    Description:
+        Compute the base-2 logarithm of a vector or per-thread scalar.
+
+        `tla.math.log2` is the preferred name. The compatibility alias `tla.log2` refers to the same function.
+
+    Parameters:
+        - `operand` (`VectorSSA | Numeric`): An f16/f32 SIMD vector or an f16/bf16/f32 SIMT scalar. Required.
+        - `mask` (`MaskSSA | None`): Optional vector execution mask. Masked lanes are zero.
+        - `mode` (`tla.params.LogAlgo`): SIMD subnormal handling. Use `FLUSH_TO_ZERO` (default) or `SUBNORMAL`.
+
+    Constraints:
+        - Use a vector in a SIMD region or a scalar in a SIMT region.
+        - Scalars accept neither an execution mask nor the `SUBNORMAL` mode.
+        - The result preserves the input type and, for vectors, the valid lane count.
+        - On Ascend 950 with CANN 9.3.0 weekly (20261014), SIMD `SUBNORMAL` still returns
+          `-inf` for the largest positive f32 subnormal (bit pattern `0x007fffff`).
+        - For SIMD f16, `FLUSH_TO_ZERO` uses the default overload with `--cce-ftz=true`.
+          Explicit `PRECISION_1ULP_FTZ_TRUE` fails to compile with CANN 9.2.1 and 9.3.0 weekly
+          (20261014 and 20261104). SDKs containing [fix ff208ccd](https://gitcode.com/cann/asc-devkit/commit/ff208ccd0168087c54bb88740b0e01f6d9b8f040) correct this error.
+
+    Example:
+        ```python
+        with tla.vec.func(mode="simd"):
+            y = tla.math.log2(x_reg, mask=mask)
+
+        with tla.vec.func(mode="simt", thread_block_dim=256):
+            tid, _, _ = tla.arch.thread_idx()
+            gm_out[tid] = tla.math.log2(gm_in[tid])
+        ```
+    """
+    return _emit_log("math.log2", _tla_ops_gen.log2, operand, mask, mode, loc)
+
+
+@dsl_user_op
+def log10(
+    operand: VectorSSA | Numeric,
+    *,
+    mask: MaskSSA | None = None,
+    mode: LogAlgo = LogAlgo.FLUSH_TO_ZERO,
+    loc: mlir_ir.Location | None = None,
+) -> VectorSSA | Numeric:
+    """Directory: SIMD Vector Compute / Basic Arithmetic
+
+    Description:
+        Compute the base-10 logarithm of a vector or per-thread scalar.
+
+        `tla.math.log10` is the preferred name. The compatibility alias `tla.log10` refers to the same function.
+
+    Parameters:
+        - `operand` (`VectorSSA | Numeric`): An f16/f32 SIMD vector or an f16/bf16/f32 SIMT scalar. Required.
+        - `mask` (`MaskSSA | None`): Optional vector execution mask. Masked lanes are zero.
+        - `mode` (`tla.params.LogAlgo`): SIMD subnormal handling. Use `FLUSH_TO_ZERO` (default) or `SUBNORMAL`.
+
+    Constraints:
+        - Use a vector in a SIMD region or a scalar in a SIMT region.
+        - Scalars accept neither an execution mask nor the `SUBNORMAL` mode.
+        - The result preserves the input type and, for vectors, the valid lane count.
+        - On Ascend 950 with CANN 9.3.0 weekly (20261014), SIMD `SUBNORMAL` still returns
+          `-inf` for the largest positive f32 subnormal (bit pattern `0x007fffff`).
+        - For SIMD f16, `FLUSH_TO_ZERO` uses the default overload with `--cce-ftz=true`.
+          Explicit `PRECISION_1ULP_FTZ_TRUE` fails to compile with CANN 9.2.1 and 9.3.0 weekly
+          (20261014 and 20261104). SDKs containing [fix ff208ccd](https://gitcode.com/cann/asc-devkit/commit/ff208ccd0168087c54bb88740b0e01f6d9b8f040) correct this error.
+
+    Example:
+        ```python
+        with tla.vec.func(mode="simd"):
+            y = tla.math.log10(x_reg, mask=mask)
+
+        with tla.vec.func(mode="simt", thread_block_dim=256):
+            tid, _, _ = tla.arch.thread_idx()
+            gm_out[tid] = tla.math.log10(gm_in[tid])
+        ```
+    """
+    return _emit_log("math.log10", _tla_ops_gen.log10, operand, mask, mode, loc)
+
+
+@dsl_user_op
 def log(
     operand: VectorSSA | Numeric,
     *,
@@ -11363,37 +12254,164 @@ def log(
             z = tla.log(x_reg, mode=tla.params.LogAlgo.SUBNORMAL)
         ```
     """
+    return _emit_log("log", _tla_ops_gen.log, operand, mask, mode, loc)
+
+
+def _emit_log(
+    op_name: str,
+    op_ctor: Callable[..., mlir_ir.Value],
+    operand: VectorSSA | Numeric,
+    mask: MaskSSA | None,
+    mode: LogAlgo,
+    loc: mlir_ir.Location | None,
+) -> VectorSSA | Numeric:
     if not isinstance(mode, LogAlgo):
         _op_error(
-            "log",
+            op_name,
             f"invalid argument 'mode': expected LogAlgo, got {_type_name(mode)}",
         )
     if not isinstance(operand, VectorSSA):
         if mask is not None:
-            _op_error("log", "mask is not supported for the per-thread scalar form")
+            _op_error(op_name, "mask is not supported for the per-thread scalar form")
         if mode is not LogAlgo.FLUSH_TO_ZERO:
             _op_error(
-                "log",
+                op_name,
                 "mode=LogAlgo.SUBNORMAL is only supported for the SIMD vector form",
             )
-        return _emit_simt_unary("log", operand, loc=loc)
+        return _emit_simt_unary(op_name, operand, loc=loc)
     if mode is LogAlgo.SUBNORMAL and _runtime._in_simt_vec_func():
         _op_error(
-            "log",
+            op_name,
             "mode=LogAlgo.SUBNORMAL is only supported in tla.vec.func(mode='simd')",
         )
+    if op_name in {"math.log2", "math.log10"} and _runtime._in_simt_vec_func():
+        _op_error(op_name, "vector form requires tla.vec.func(mode='simd')")
     extra_attrs = None
     if mode is LogAlgo.SUBNORMAL:
         ctx = loc.context if loc is not None else mlir_ir.Context.current
         extra_attrs = {"log_algo": mlir_ir.Attribute.parse("#tla.log_algo<subnormal>", context=ctx)}
     return _emit_vector_unary(
-        "log",
-        _tla_ops_gen.log,
+        op_name,
+        op_ctor,
         operand,
         mask=mask,
         extra_attrs=extra_attrs,
         loc=loc,
     )
+
+
+@dsl_user_op
+def log1p(x: Float32 | float, *, loc: mlir_ir.Location | None = None) -> Float32:
+    """Directory: SIMT Vector Compute / Basic Arithmetic
+
+    Description:
+        Compute the natural logarithm of one plus a per-thread scalar.
+
+        `tla.math.log1p` is the preferred name. The alias `tla.log1p` refers to the same function.
+
+    Parameters:
+        - `x` (`Float32 | float`): Input scalar. Required.
+
+    Constraints:
+        - Call inside a `@tla.kernel` and a `tla.vec.func(mode="simt")` region.
+        - The scalar operand and result are Float32. Python float literals are converted to Float32.
+        - VectorSSA operands and execution masks are not supported.
+
+    Example:
+        ```python
+        with tla.vec.func(mode="simt", thread_block_dim=256):
+            tid, _, _ = tla.arch.thread_idx()
+            gm_out[tid] = tla.math.log1p(gm_in[tid])
+        ```
+    """
+    return _emit_simt_unary("log1p", x, loc=loc)
+
+
+@dsl_user_op
+def rsqrt(
+    x: Float16 | BFloat16 | Float32 | float, *, loc: mlir_ir.Location | None = None
+) -> Float16 | BFloat16 | Float32:
+    """Directory: SIMT Vector Compute / Basic Arithmetic
+
+    Description:
+        Compute the reciprocal square root of a per-thread scalar.
+
+        `tla.math.rsqrt` is the preferred name. The alias `tla.rsqrt` refers to the same function.
+
+    Parameters:
+        - `x` (`Float16 | BFloat16 | Float32 | float`): Input scalar. Required.
+
+    Constraints:
+        - Call inside a `@tla.kernel` and a `tla.vec.func(mode="simt")` region.
+        - The result preserves the scalar input type. Python float literals are converted to Float32.
+
+    Example:
+        ```python
+        with tla.vec.func(mode="simt", thread_block_dim=256):
+            tid, _, _ = tla.arch.thread_idx()
+            gm_out[tid] = tla.math.rsqrt(gm_in[tid])
+        ```
+    """
+    return _emit_simt_unary("rsqrt", x, loc=loc)
+
+
+@dsl_user_op
+def ceil(
+    x: VectorSSA | Float16 | BFloat16 | Float32 | float,
+    *,
+    mask: MaskSSA | None = None,
+    loc: mlir_ir.Location | None = None,
+) -> VectorSSA | Float16 | BFloat16 | Float32:
+    """Directory: SIMD Vector Compute / Basic Arithmetic
+
+    Description:
+        Round each input element toward positive infinity and preserve its dtype.
+
+        `tla.math.ceil` is the preferred name. The compatibility alias `tla.ceil` refers to the same function.
+
+    Parameters:
+        - `x` (`VectorSSA | Float16 | BFloat16 | Float32 | float`): Input register vector
+          or per-thread scalar. Required.
+        - `mask` (`MaskSSA | None`): Optional SIMD execution mask. The default
+          `None` selects all lanes. Unselected result lanes are zero.
+
+    Constraints:
+        - In a SIMD vector function, pass a `VectorSSA` with f16, bf16, or f32 elements.
+          The mask must have 128 lanes for f16 or bf16 and 64 lanes for f32.
+        - In a SIMT vector function, pass a `Float16`, `BFloat16`, or `Float32` scalar.
+          A Python `float` is converted to `Float32`. Omit `mask` or pass `None`.
+
+    Example:
+        ```python
+        with tla.vec.func(mode="simd"):
+            y = tla.math.ceil(x_f32)
+            m = tla.create_mask(pattern=tla.mask.VL8, dtype=tla.Float32)
+            z = tla.math.ceil(x_f32, mask=m)
+        ```
+    """
+    _require_frontend_state("math.ceil")
+    if isinstance(x, VectorSSA):
+        _runtime._require_kernel_simd_region("math.ceil")
+        _require_category("math.ceil", "x", x, "vector_ssa", 0)
+        element_type = _vector_ssa_type_for_mlir_value(_as_value(x)).element_type
+        if element_type not in _CAST_SAME_TYPE_FLOAT_DTYPES:
+            _op_error("math.ceil", f"requires f16, bf16, or f32 vector elements, got {element_type}")
+        if mask is not None:
+            _require_category("math.ceil", "mask", mask, "mask_ssa", 1)
+            _require_mask_matches_element_type("math.ceil", _as_value(mask), element_type)
+        dtype = Numeric.from_dtype_token(element_type)
+        return x.to(dtype, CastParams(round_mode=RoundMode.CAST_CEIL), mask=mask, loc=loc)
+
+    if mask is not None:
+        _op_error("math.ceil", "mask is not supported for the per-thread scalar form")
+    if not _runtime._in_simt_vec_func():
+        _op_error("math.ceil", "a scalar requires a tla.vec.func with mode='simt'")
+    operand = Float32(x) if isinstance(x, float) else x
+    if not isinstance(operand, (Float16, BFloat16, Float32)):
+        _op_error("math.ceil", f"requires a Float16, BFloat16, or Float32 scalar, got {type(operand).__name__}")
+    value = operand.ir_value(loc=loc)
+    result = mlir_ir.Operation.create("tla.simt_ceil", operands=[value], results=[value.type], loc=loc).results[0]
+    return type(operand)(result)
 
 
 sqrt = _make_scalar_aware_unary_op(
@@ -11432,8 +12450,231 @@ Description:
     ```
     """,
 )
+floor = _make_scalar_aware_unary_op(
+    "floor",
+    vector_form=_emit_vector_floor,
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Round toward negative infinity of a vector or of a scalar, i.e. the largest
+    integer less than or equal to the input.
+
+    You can call it as `tla.math.floor` or `tla.floor`; both are the same
+    function object.
+
+    Given a `VectorSSA` this is the element-wise AVE op (requires f16/f32/bf16).
+    Given a float `Numeric` it is the per-thread scalar form and is only
+    supported inside `tla.vec.func(mode="simt")` (f16/f32/bf16). `x.floor()`
+    on a float `Numeric` is the same operation.
+
+    Parameters:
+    - `operand` (`VectorSSA | Numeric`): Source vector register, or a float scalar. Required.
+    - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Vector form only. Optional, default `None`.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - The vector form must be called inside `tla.vec.func()`; element type must be f16/f32/bf16.
+    - The scalar form is only supported inside `tla.vec.func(mode="simt")`.
+    - The scalar form is float-only and takes no `mask`.
+    - Follows the `floorf` value contract for finite inputs: `1.7` rounds to
+      `1`, `-1.3` to `-2`; `-0.0` returns `+0.0` because the instruction does
+      not preserve the zero sign.
+    - For f32, NaN, `+Inf`, and `-Inf` are returned unchanged. For f16/bf16,
+      NaN and `+/-Inf` follow the global floating saturation setting: in
+      non-saturating mode (the default) they are returned unchanged; in
+      saturating mode NaN returns `0`, `+Inf` returns the largest positive
+      finite value, and `-Inf` returns the smallest negative finite value.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simd"):
+        y = tla.math.floor(x_reg)
+
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        tid, _, _ = tla.arch.thread_idx()
+        gm_out[tid] = tla.math.floor(gm_in[tid])
+    ```
+    """,
+)
+trunc = _make_scalar_aware_unary_op(
+    "trunc",
+    vector_form=_emit_vector_trunc,
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Round toward zero of a vector or of a scalar, returning a floating-point
+    value of the same type.
+
+    You can call it as `tla.math.trunc` or `tla.trunc`; both are the same
+    function object.
+
+    Given a `VectorSSA` this is the element-wise AVE op (requires f16/f32/bf16).
+    Given a float `Numeric` it is the runtime scalar form and is available
+    only inside `tla.vec.func(mode="simt")` (f16/f32/bf16). `x.trunc()` on
+    a float `Numeric` is the same operation.
+
+    Parameters:
+    - `operand` (`VectorSSA | Numeric`): Source vector register, or a float scalar. Required.
+    - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Vector form only. Optional, default `None`.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - The vector form must be called inside `tla.vec.func()`; element type must be f16/f32/bf16.
+    - The scalar form is supported only inside `tla.vec.func(mode="simt")`.
+    - The scalar form is float-only (f16/f32/bf16) and takes no `mask`.
+    - For finite inputs, `1.7` rounds to `1`, `-1.3` to `-1`, `0.25` to `0`,
+      and `-0.25` to `0`.
+    - A result that rounds to zero is `+0.0`, so `-0.0` and `-0.5` return `+0.0`.
+    - f32 keeps NaN, `+Inf` and `-Inf` unchanged: NaN returns NaN, `+Inf`
+      returns `+Inf`, and `-Inf` returns `-Inf`. f16/bf16 follow the global
+      float saturation setting (`tla.arch.set_ctrl` with
+      `CTRLValue(float_saturation=True,
+      saturation_strategy=OverrideStrategy.USE_GLOBAL)`): with saturation
+      enabled, NaN returns `0`, `+Inf` returns the largest finite value, and
+      `-Inf` returns the most negative finite value; with saturation disabled
+      (the default), NaN returns NaN, `+Inf` returns `+Inf`, and `-Inf`
+      returns `-Inf`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simd"):
+        y = tla.math.trunc(x_reg)
+
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        tid, _, _ = tla.arch.thread_idx()
+        gm_out[tid] = tla.math.trunc(gm_in[tid])
+    ```
+    """,
+)
+roundeven = _make_scalar_aware_unary_op(
+    "roundeven",
+    vector_form=_emit_vector_roundeven,
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Round to the nearest integer, ties to even, of a vector or of a scalar.
+
+    You can call it as `tla.math.roundeven` or `tla.roundeven`; both are the
+    same function object.
+
+    Given a `VectorSSA` this is the element-wise AVE op (f16/f32/bf16).
+    Given a float `Numeric` it is the runtime scalar form and is available
+    only inside `tla.vec.func(mode="simt")` (f16/f32/bf16). `x.roundeven()` on
+    a float `Numeric` is the same operation.
+
+    Parameters:
+    - `operand` (`VectorSSA | Numeric`): Source vector register, or a float scalar. Required.
+    - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Vector form only. Optional, default `None`.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - The vector form must be called inside `tla.vec.func()`; element type must be f16/f32/bf16.
+    - The scalar form is supported only inside `tla.vec.func(mode="simt")`.
+    - The scalar form is float-only (f16/f32/bf16) and takes no `mask`.
+    - A result that rounds to zero is `+0.0`, so `-0.0` and `-0.5` return `+0.0`.
+    - f32 keeps NaN, `+Inf` and `-Inf` unchanged: NaN returns NaN, `+Inf`
+      returns `+Inf`, and `-Inf` returns `-Inf`. f16/bf16 follow the global
+      float saturation setting (`tla.arch.set_ctrl` with
+      `CTRLValue(float_saturation=True,
+      saturation_strategy=OverrideStrategy.USE_GLOBAL)`): with saturation
+      enabled, NaN returns `0`, `+Inf` returns the largest finite value, and
+      `-Inf` returns the most negative finite value; with saturation disabled
+      (the default), NaN returns NaN, `+Inf` returns `+Inf`, and `-Inf`
+      returns `-Inf`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simd"):
+        y = tla.math.roundeven(x_reg)
+
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        tid, _, _ = tla.arch.thread_idx()
+        gm_out[tid] = tla.math.roundeven(gm_in[tid])
+    ```
+    """,
+)
+round = _make_scalar_aware_unary_op(
+    "round",
+    vector_form=_emit_vector_round,
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Round to the nearest integer, with midpoints rounded away from zero, of a
+    vector or of a scalar.
+
+    You can call it as `tla.math.round` or `tla.round`; both are the same
+    function object.
+
+    Given a `VectorSSA` this is the element-wise AVE op (requires f16/f32/bf16).
+    Given a float `Numeric` it is the per-thread scalar form and is only
+    supported inside `tla.vec.func(mode="simt")` (f16/f32/bf16). `x.round()`
+    on a float `Numeric` is the same operation.
+
+    Parameters:
+    - `operand` (`VectorSSA | Numeric`): Source vector register, or a float scalar. Required.
+    - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Vector form only. Optional, default `None`.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - The vector form must be called inside `tla.vec.func()`; element type must be f16/f32/bf16.
+    - The scalar form is only supported inside `tla.vec.func(mode="simt")`.
+    - The scalar form is float-only (f16/f32/bf16) and takes no `mask`.
+    - Rounds to the nearest integer with midpoints away from zero: `0.5`
+      rounds to `1`, `-0.5` to `-1`, `2.5` to `3`, and `-2.5` to `-3`.
+    - A result that rounds to zero is `+0.0`, so `-0.0` and `-0.4` return `+0.0`.
+    - For f32, NaN returns NaN, `+Inf` returns `+Inf`, and `-Inf` returns `-Inf`.
+      For f16/bf16, NaN and `+/-Inf` follow the global floating saturation setting:
+      in non-saturating mode (the default) NaN returns NaN, `+Inf` returns
+      `+Inf`, and `-Inf` returns `-Inf`; in saturating mode
+      (`tla.arch.set_ctrl` with `CTRLValue(float_saturation=True,
+      saturation_strategy=OverrideStrategy.USE_GLOBAL)`), NaN returns `0`,
+      `+Inf` returns the largest positive finite value, and `-Inf` returns the
+      smallest negative finite value.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simd"):
+        y = tla.math.round(x_reg)
+
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        tid, _, _ = tla.arch.thread_idx()
+        gm_out[tid] = tla.math.round(gm_in[tid])
+    ```
+    """,
+)
+
+
+def _emit_vector_abs(
+    operand: VectorSSA, *, mask: MaskSSA | None = None, loc: mlir_ir.Location | None = None
+) -> VectorSSA:
+    source = _as_value(operand)
+    dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(source.type))
+    component = _COMPLEX_COMPONENT_TYPES.get(dtype)
+    if component is None:
+        return _emit_vector_unary("abs", _tla_ops_gen.abs, operand, mask=mask, loc=loc)
+
+    _require_frontend_state("abs")
+    _runtime._require_kernel_simd_region("abs")
+    wide = _category(operand) == "vector_ssa_x2"
+    if wide:
+        lanes = _mask_ssa_type_for_element_type(dtype, double_vl=True).physical_lanes
+        mask_value = _vector_x2_mask_value("abs", mask, source.type, position=1) if mask is not None else None
+    else:
+        lanes = _vector_ssa_type_for_mlir_value(source).valid_lanes
+        if lanes is None:
+            _op_error("abs", "complex magnitude requires a static valid lane count")
+        mask_value = None
+        if mask is not None:
+            _require_category("abs", "mask", mask, "mask_ssa", 1)
+            mask_value = _as_value(mask)
+            _require_mask_matches_vector("abs", mask_value, source)
+    result_type = TlaVectorSSATypeDescriptor(lanes, component.dtype).to_mlir_type(source.type.context)
+    return VectorSSA(_tla_ops_gen.abs(result_type, source, mask=mask_value, loc=loc))
+
+
 abs = _make_scalar_aware_unary_op(
     "abs",
+    vector_form=_emit_vector_abs,
     doc="""Directory: SIMD Vector Compute / Basic Arithmetic
 
 Description:
@@ -11447,7 +12688,13 @@ Description:
     - Must be called inside a `@tla.kernel`-decorated kernel function.
     - Must be called inside `tla.vec.func()`.
     - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
+    - A `ComplexFloat16` or `ComplexFloat32` input at 1 VL or 2 VL yields
+      one real magnitude per complex element, in the component precision.
+      An explicit mask has one lane per complex element.
+      The intermediate squares and their sum use the component precision and can overflow even when the magnitude is representable.
     - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+    - A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
+      supports an optional 64-lane execution mask.
     - The vector form zeros masked-off lanes.
     - Inside a `tla.vec.func(mode="simt")` region a scalar operand emits the
       per-thread `tla.simt_abs`; outside one `tla.abs` on a scalar is
@@ -11462,6 +12709,529 @@ Description:
     ```
     """,
 )
+
+
+# SIMT-only scalar math operations backed by AIV bitcode helpers.
+def _make_simt_helper_unary_op(
+    mnemonic: str,
+    *,
+    doc: str,
+    allowed_types: tuple[type[Numeric], ...],
+) -> Callable[..., Any]:
+    op_name = f"math.{mnemonic}"
+    op_symbol = f"simt_{mnemonic}"
+    type_error = (
+        "requires tla.Float32; got {}"
+        if allowed_types == (Float32,)
+        else "requires tla.Float16, tla.BFloat16, or tla.Float32; got {}"
+    )
+
+    @dsl_user_op
+    def _unary(operand: Any, *, loc: mlir_ir.Location | None = None) -> Any:
+        _require_frontend_state(op_name)
+        if not _runtime._in_simt_vec_func():
+            _op_error(
+                op_name,
+                "on a scalar is only available inside a tla.vec.func with mode='simt'",
+            )
+        num = operand if isinstance(operand, Numeric) else as_numeric(operand)
+        if type(num) not in allowed_types:
+            _op_error(op_name, type_error.format(type(num).__name__))
+        value = num.ir_value(loc=loc)
+        result = getattr(_tla_ops_gen, op_symbol)(value.type, value, loc=loc)
+        return type(num)(result)
+
+    _unary.__name__ = mnemonic
+    _unary.__doc__ = doc
+    return _unary
+
+
+def _simt_math_args(op_name: str, *args: Any, allowed_types: tuple[type[Numeric], ...]) -> list[Numeric]:
+    _require_frontend_state(op_name)
+    if not _runtime._in_simt_vec_func():
+        _op_error(op_name, "only available inside a tla.vec.func with mode='simt'")
+    operands = [as_numeric(arg) for arg in args]
+    for index, num in enumerate(operands, start=1):
+        if type(num) not in allowed_types:
+            expected = " or ".join(f"tla.{dtype.__name__}" for dtype in allowed_types)
+            _op_error(op_name, f"operand {index} requires {expected}; got {type(num).__name__}")
+        if type(num) is not type(operands[0]):
+            _op_error(op_name, "all operands must have the same type")
+    return operands
+
+
+@dsl_user_op
+def fma(
+    x: Float16 | BFloat16 | Float32 | float,
+    y: Float16 | BFloat16 | Float32 | float,
+    z: Float16 | BFloat16 | Float32 | float,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Float16 | BFloat16 | Float32:
+    """Directory: SIMD Vector Compute / Basic Arithmetic
+
+    Description:
+    Compute `x * y + z` for each thread with a single rounding to the operand type.
+    The operation uses `__hfma` for f16 and bf16 and `fmaf` for f32.
+    Rounding the product before addition can give a different result.
+
+    `tla.math.fma` (preferred name) and `tla.fma` (alias) refer to the same function.
+
+    Parameters:
+    - `x`: First factor. Required.
+    - `y`: Second factor. Required.
+    - `z`: Addend. Required.
+
+    Constraints:
+    - Must be called inside a `tla.vec.func(mode="simt")` region in a `@tla.kernel` function.
+    - All three operands must have the same type: `tla.Float16`, `tla.BFloat16` or `tla.Float32`.
+      The result has that type. Mixed types and integers are not supported.
+    - A Python `float` maps to `tla.Float32`. Use explicitly typed constants for f16 or bf16.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        tid, _, _ = tla.arch.thread_idx()
+        gm_out[tid] = tla.math.fma(gm_x[tid], gm_y[tid], gm_z[tid])
+    ```
+    """
+    operands = _simt_math_args("math.fma", x, y, z, allowed_types=(Float16, BFloat16, Float32))
+    a, b, c = (num.ir_value(loc=loc) for num in operands)
+    return type(operands[0])(_tla_ops_gen.simt_fma(a.type, a, b, c, loc=loc))
+
+
+@dsl_user_op
+def rem(x: Float32 | float, y: Float32 | float, *, loc: mlir_ir.Location | None = None) -> Float32:
+    """Directory: SIMD Vector Compute / Basic Arithmetic
+
+    Description:
+    Compute the `tla.Float32` remainder of `x` divided by `y` using `fmodf`.
+    The quotient is truncated toward zero. The remainder has the sign of `x`, including zero.
+    For example, `tla.math.rem(-5.5, 2.0)` returns `-1.5`, whereas Python `-5.5 % 2.0` returns `0.5`.
+    A zero divisor or an infinite dividend produces NaN.
+
+    `tla.math.rem` (preferred name) and `tla.rem` (alias) refer to the same function.
+
+    Parameters:
+    - `x` (`Float32 | float`): Dividend. Required.
+    - `y` (`Float32 | float`): Divisor. Required.
+
+    Constraints:
+    - Must be called inside a `tla.vec.func(mode="simt")` region in a `@tla.kernel` function.
+    - Each operand must be a `tla.Float32` scalar or a Python `float` converted to `tla.Float32`.
+      Integer, `tla.Float16` and `tla.BFloat16` operands are not supported.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        tid, _, _ = tla.arch.thread_idx()
+        gm_out[tid] = tla.math.rem(gm_in[tid], 2.0)
+    ```
+    """
+    operands = _simt_math_args("math.rem", x, y, allowed_types=(Float32,))
+    a, b = (num.ir_value(loc=loc) for num in operands)
+    return Float32(_tla_ops_gen.simt_rem(a.type, a, b, loc=loc))
+
+
+sin = _make_simt_helper_unary_op(
+    "sin",
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Sine of a per-thread scalar, in radians.
+
+    Two calling forms are available: `tla.math.sin` (preferred name) and
+    `tla.sin` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source float scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand must be `tla.Float16`, `tla.BFloat16`, or `tla.Float32`;
+      the result has the same type.
+    - Calls the underlying SIMT math function: `hsin` for
+      `tla.Float16`, `sinf` for `tla.Float32`, and `sinf` after promotion to
+      `tla.Float32` followed by rounding back for `tla.BFloat16`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.sin(x)
+    ```
+    """,
+    allowed_types=(Float16, BFloat16, Float32),
+)
+cos = _make_simt_helper_unary_op(
+    "cos",
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Cosine of a per-thread scalar, in radians.
+
+    Two calling forms are available: `tla.math.cos` (preferred name) and
+    `tla.cos` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source float scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand must be `tla.Float16`, `tla.BFloat16`, or `tla.Float32`;
+      the result has the same type.
+    - Calls the underlying SIMT math function: `hcos` for
+      `tla.Float16`, `cosf` for `tla.Float32`, and `cosf` after promotion to
+      `tla.Float32` followed by rounding back for `tla.BFloat16`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.cos(x)
+    ```
+    """,
+    allowed_types=(Float16, BFloat16, Float32),
+)
+tan = _make_simt_helper_unary_op(
+    "tan",
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Tangent of a per-thread f32 scalar, in radians.
+
+    Two calling forms are available: `tla.math.tan` (preferred name) and
+    `tla.tan` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand must be `tla.Float32`.
+    - Calls the underlying SIMT math function `tanf`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.tan(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+asin = _make_simt_helper_unary_op(
+    "asin",
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Arcsine of a per-thread f32 scalar, in radians. The result is the principal
+    value in [-pi/2, pi/2]; inputs outside [-1, 1] produce NaN.
+
+    Two calling forms are available: `tla.math.asin` (preferred name) and
+    `tla.asin` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand must be `tla.Float32`.
+    - Calls the underlying SIMT math function `asinf`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.asin(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+acos = _make_simt_helper_unary_op(
+    "acos",
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Arccosine of a per-thread f32 scalar, in radians. The result is the
+    principal value in [0, pi]; inputs outside [-1, 1] produce NaN.
+
+    Two calling forms are available: `tla.math.acos` (preferred name) and
+    `tla.acos` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand must be `tla.Float32`.
+    - Calls the underlying SIMT math function `acosf`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.acos(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+atan = _make_simt_helper_unary_op(
+    "atan",
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Arctangent of a per-thread f32 scalar, in radians. The result is the
+    principal value in [-pi/2, pi/2]; infinite inputs return +/-pi/2.
+
+    Two calling forms are available: `tla.math.atan` (preferred name) and
+    `tla.atan` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand must be `tla.Float32`.
+    - Calls the underlying SIMT math function `atanf`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.atan(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+
+sinh = _make_simt_helper_unary_op(
+    "sinh",
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Hyperbolic sine of a per-thread f32 scalar.
+
+    Two calling forms are available: `tla.math.sinh` (preferred name) and
+    `tla.sinh` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand must be `tla.Float32`.
+    - Calls the underlying SIMT math function `sinhf`.
+    - Supported finite input range: `[-89.4, 89.4]`.
+    - Special values: `sinh(+0.0)` returns `+0.0`, `sinh(-0.0)` returns
+      `-0.0`; `sinh(+Inf)` returns `+Inf`, `sinh(-Inf)` returns `-Inf`; NaN
+      returns NaN.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.sinh(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+
+cosh = _make_simt_helper_unary_op(
+    "cosh",
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Hyperbolic cosine of a per-thread f32 scalar.
+
+    Two calling forms are available: `tla.math.cosh` (preferred name) and
+    `tla.cosh` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand must be `tla.Float32`.
+    - Calls the underlying SIMT math function `coshf`.
+    - Supported finite input range: `[-89.4, 89.4]`.
+    - Special values: `cosh(+0.0)` and `cosh(-0.0)` return `1.0`;
+      `cosh(+Inf)` and `cosh(-Inf)` return `+Inf`; NaN returns NaN.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.cosh(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+
+tanh = _make_simt_helper_unary_op(
+    "tanh",
+    doc="""Directory: SIMD Vector Compute / Basic Arithmetic
+
+Description:
+    Hyperbolic tangent of a per-thread f32 scalar.
+
+    Two calling forms are available: `tla.math.tanh` (preferred name) and
+    `tla.tanh` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand must be `tla.Float32`.
+    - Calls the underlying SIMT math function `tanhf`.
+    - Special values: `tanh(+0.0)` returns `+0.0`, `tanh(-0.0)` returns
+      `-0.0`; `tanh(+Inf)` returns `+1.0`, `tanh(-Inf)` returns `-1.0`; NaN
+      returns NaN. Finite results lie in `[-1, 1]`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.tanh(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+
+
+erfc = _make_simt_helper_unary_op(
+    "erfc",
+    doc="""Directory: SIMT Vector Compute / Basic Arithmetic
+
+Description:
+    Complementary error function of a per-thread f32 scalar.
+
+    Two calling forms are available: `tla.math.erfc` (preferred name) and
+    `tla.erfc` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand and result have type `tla.Float32`.
+    - Calls the underlying SIMT math function `erfcf`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.erfc(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+erfinv = _make_simt_helper_unary_op(
+    "erfinv",
+    doc="""Directory: SIMT Vector Compute / Basic Arithmetic
+
+Description:
+    Inverse error function of a per-thread f32 scalar. Inputs of -1 and 1
+    yield negative and positive infinity, respectively. Inputs outside
+    [-1, 1] yield NaN.
+
+    Two calling forms are available: `tla.math.erfinv` (preferred name) and
+    `tla.erfinv` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand and result have type `tla.Float32`.
+    - Calls the underlying SIMT math function `erfinvf`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.erfinv(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+expm1 = _make_simt_helper_unary_op(
+    "expm1",
+    doc="""Directory: SIMT Vector Compute / Basic Arithmetic
+
+Description:
+    Computes `e**x - 1` for a per-thread f32 scalar `x`.
+
+    Two calling forms are available: `tla.math.expm1` (preferred name) and
+    `tla.expm1` (compatibility alias); both refer to the same function object.
+
+    Parameters:
+    - `operand` (`Numeric`): Source f32 scalar. Required.
+
+    Constraints:
+    - Must be called inside a `@tla.kernel`-decorated kernel function.
+    - Must be called inside a `tla.vec.func(mode="simt")` region.
+    - The operand and result have type `tla.Float32`.
+    - Calls the underlying SIMT math function `expm1f`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=256):
+        y = tla.math.expm1(x)
+    ```
+    """,
+    allowed_types=(Float32,),
+)
+
+
+@dsl_user_op
+def signbit(operand: Numeric, *, loc: mlir_ir.Location | None = None) -> Int32:
+    """Directory: SIMT Vector Compute / Basic Arithmetic
+
+    Description:
+        Test the sign bit of a per-thread f32 scalar.
+
+        Two calling forms are available: `tla.math.signbit` (preferred name) and
+        `tla.signbit` (compatibility alias); both refer to the same function object.
+
+        The result is `1` when the sign bit is set and `0` otherwise. This holds for
+        negative zero, negative infinity and negative NaN (`1`), and for positive
+        zero, positive infinity and positive NaN (`0`).
+
+        Parameters:
+        - `operand` (`Numeric`): Source f32 scalar. Required.
+
+        Returns:
+
+        - `Int32`: the sign bit, `0` or `1`.
+
+        Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function.
+        - Must be called inside a `tla.vec.func(mode="simt")` region.
+        - The operand must have type `tla.Float32`; the result has type `tla.Int32`.
+        - Calls the underlying SIMT math function `signbit(float)`.
+
+        Example:
+        ```python
+        with tla.vec.func(mode="simt", thread_block_dim=256):
+            y = tla.math.signbit(x)
+        ```
+    """
+    _require_frontend_state("math.signbit")
+    if not _runtime._in_simt_vec_func():
+        _op_error(
+            "math.signbit",
+            "on a scalar is only available inside a tla.vec.func with mode='simt'",
+        )
+    num = operand if isinstance(operand, Numeric) else as_numeric(operand)
+    if type(num) is not Float32:
+        _op_error("math.signbit", f"requires tla.Float32; got {type(num).__name__}")
+    value = num.ir_value(loc=loc)
+    result = _tla_ops_gen.simt_signbit(mlir_ir.IntegerType.get_signless(32), value, loc=loc)
+    return Int32(result)
+
+
 neg = _make_unary_op(
     "neg",
     doc="""Directory: SIMD Vector Compute / Basic Arithmetic
@@ -11471,13 +13241,14 @@ Description:
 
     Parameters:
     - `operand` (`VectorSSA`): Source vector register. Required.
-    - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
+    - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. Optional, default `None`.
 
     Constraints:
     - Must be called inside a `@tla.kernel`-decorated kernel function.
     - Must be called inside `tla.vec.func()`.
     - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
-    - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+    - A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
+      supports an optional 64-lane execution mask.
 
     Example:
     ```python
@@ -11488,8 +13259,118 @@ Description:
 )
 
 
+def _emit_simt_float_predicate(
+    name: str,
+    operand: Float16 | BFloat16 | Float32 | float,
+    mask: None,
+    *,
+    loc: mlir_ir.Location | None,
+) -> Bool:
+    _require_frontend_state(name)
+    if not _runtime._in_simt_vec_func():
+        _op_error(name, "is only available inside a tla.vec.func with mode='simt'")
+    if mask is not None:
+        _op_error(name, "mask must be None in SIMT mode")
+    value = _resolve_bound_value(operand)
+    # Only built-in float literals default to f32. Preserve explicit scalar types.
+    if type(value) is float:
+        value = Float32(value)
+    allowed = ("f32",) if name == "isfinite" else ("f16", "bf16", "f32")
+    if not isinstance(value, Numeric) or type(value).dtype not in allowed:
+        _op_error(name, f"expected a floating-point scalar ({', '.join(allowed)}), got {_type_name(value)}")
+    i1 = mlir_ir.IntegerType.get_signless(1)
+    emit = getattr(_tla_ops_gen, f"simt_{name}")
+    return Bool(emit(i1, value.ir_value(loc=loc), loc=loc))
+
+
+@dsl_user_op
+def isnan(
+    operand: Float16 | BFloat16 | Float32 | float, *, mask: None = None, loc: mlir_ir.Location | None = None
+) -> Bool:
+    """Directory: SIMT Vector Compute / Compare and Select
+
+    Description:
+        Return a per-thread `Bool` that is true for quiet and signaling NaNs of either sign.
+        `tla.math.isnan` and `tla.isnan` are the same function.
+
+    Parameters:
+    - `operand` (`Float16 | BFloat16 | Float32 | float`): Floating-point scalar. A Python `float` uses `Float32`.
+    - `mask` (`None`): Omit this keyword or pass `None`.
+
+    Constraints:
+    - Call inside `tla.vec.func(mode="simt")` in a `@tla.kernel` function.
+    - Supported scalar types are `Float16`, `BFloat16` and `Float32`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=128):
+        tid, _, _ = tla.arch.thread_idx()
+        flag = tla.math.isnan(src[tid])
+        dst[tid] = tla.where(flag, 1, 0)
+    ```
+    """
+    return _emit_simt_float_predicate("isnan", operand, mask, loc=loc)
+
+
+@dsl_user_op
+def isinf(
+    operand: Float16 | BFloat16 | Float32 | float, *, mask: None = None, loc: mlir_ir.Location | None = None
+) -> Bool:
+    """Directory: SIMT Vector Compute / Compare and Select
+
+    Description:
+        Return a per-thread `Bool` that is true for positive and negative infinity.
+        `tla.math.isinf` and `tla.isinf` are the same function.
+
+    Parameters:
+    - `operand` (`Float16 | BFloat16 | Float32 | float`): Floating-point scalar. A Python `float` uses `Float32`.
+    - `mask` (`None`): Omit this keyword or pass `None`.
+
+    Constraints:
+    - Call inside `tla.vec.func(mode="simt")` in a `@tla.kernel` function.
+    - Supported scalar types are `Float16`, `BFloat16` and `Float32`.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=128):
+        tid, _, _ = tla.arch.thread_idx()
+        flag = tla.math.isinf(src[tid])
+        dst[tid] = tla.where(flag, 1, 0)
+    ```
+    """
+    return _emit_simt_float_predicate("isinf", operand, mask, loc=loc)
+
+
+@dsl_user_op
+def isfinite(operand: Float32 | float, *, mask: None = None, loc: mlir_ir.Location | None = None) -> Bool:
+    """Directory: SIMT Vector Compute / Compare and Select
+
+    Description:
+        Return a per-thread `Bool` that is true for normal numbers, subnormals and both signed zeros.
+        `tla.math.isfinite` and `tla.isfinite` are the same function.
+
+    Parameters:
+    - `operand` (`Float32 | float`): Floating-point scalar. A Python `float` uses `Float32`.
+    - `mask` (`None`): Omit this keyword or pass `None`.
+
+    Constraints:
+    - Call inside `tla.vec.func(mode="simt")` in a `@tla.kernel` function.
+    - Only `Float32` scalars are supported.
+
+    Example:
+    ```python
+    with tla.vec.func(mode="simt", thread_block_dim=128):
+        tid, _, _ = tla.arch.thread_idx()
+        flag = tla.math.isfinite(src[tid])
+        dst[tid] = tla.where(flag, 1, 0)
+    ```
+    """
+    return _emit_simt_float_predicate("isfinite", operand, mask, loc=loc)
+
+
 _INTERLEAVE_ELEMENT_TYPES = frozenset(
     {
+        "i1",
         "i8",
         "i16",
         "i32",
@@ -11533,32 +13414,33 @@ def pack(
     """Directory: SIMD Vector Compute / Data Rearrange
 
     Description:
-        Pack a predicate value, or truncate integer vector elements to their
-        low 8, 16, or 32 bits and place them in the selected destination half.
-        The other destination half of a vector is unspecified. The
-        destination element type is derived from the source: the result is
-        always unsigned, with half the source bit width.
+        For a `MaskSSA` input, place the source mask in the selected half of a mask with twice as many lanes, except that a `mask<256>` source packs into a `mask<256>` result. For integer vectors, keep the low 8, 16, or 32 bits of each element. The result has unsigned elements with half the source bit width. A single-VL vector writes to the selected half of the destination register. A double-VL vector fills the destination register and preserves lane order.
 
         Parameters:
         - `src` (`VectorSSA | MaskSSA`): Source register value. Required.
-        - `part` (`tla.RegPart`): Destination register half: `LOW` (low) or `HIGH` (high). Required.
+        - `part` (`tla.RegPart`): `LOW` or `HIGH` selects the destination half for a mask or a single-VL vector. Use `LOW` for a double-VL vector. Required.
 
         Constraints:
-        - Must be called inside a `@tla.kernel`-decorated kernel function.
-        - Must be called inside `tla.vec.func(mode="simd")`.
-        - Mask inputs support `mask<64> -> mask<128>` and `mask<128> -> mask<256>`.
-        - Vector pairs (destination <- source): `UInt8 <- Int16/UInt16`, `UInt16 <- Int32/UInt32`, `UInt32 <- Int64/UInt64`.
-        - Vector inputs must fill one 256-byte register (RegTraitNumOne). The result has twice as many lanes. For 64-bit sources, AscendC Pack composes zero fill and deinterleave.
-        - Vector form supports Ascend 950 (`--npu-arch 3510`) only. `LOW/HIGH` map to CANN `HighLowPart::LOWEST/HIGHEST`.
+        - Must be called inside a `@tla.kernel`-decorated kernel function and `tla.vec.func(mode="simd")`.
+        - Mask inputs support `mask<32> -> mask<64>`, `mask<64> -> mask<128>`, `mask<128> -> mask<256>`,
+          and `mask<256> -> mask<256>`.
+        - A `mask<256>` source keeps its lane count: lane `i` (`LOW`) or lane `128 + i` (`HIGH`) takes
+          source lane `2 * i`, the other half is zero, and the odd source lanes are dropped.
+        - Single-VL vector pairs (destination <- source): `UInt8 <- Int16/UInt16`, `UInt16 <- Int32/UInt32`, `UInt32 <- Int64/UInt64`. The input must fill a 256-byte register. The unused half of the result is zero for 64-bit inputs and unspecified for 16-bit and 32-bit inputs.
+        - A double-VL `VectorSSA[tla.Int64, 2]` or `VectorSSA[tla.UInt64, 2]` contains 64 elements. With `part=tla.RegPart.LOW`, the result contains the low 32 bits of each input as a single-VL `UInt32` vector with 64 lanes.
+        - In the double-VL example, `src64_ub` and `dst32_ub` are contiguous UB tiles with 64 elements each. The source tile holds `Int64` or `UInt64` elements and the destination tile holds `UInt32` elements.
 
         Example:
         ```python
         with tla.vec.func(mode="simd"):
             packed = tla.pack(src, part=tla.RegPart.LOW)
             narrow = tla.pack(src_reg, part=tla.RegPart.HIGH)
+            load_x2 = tla.params.NormalLoadParams(length=tla.arch.VLx2)
+            low_words = tla.pack(src64_ub.load(load_x2), part=tla.RegPart.LOW)
+            dst32_ub.store(low_words)
         ```
     """
-    _require_categories("pack", "src", src, ("vector_ssa", "mask_ssa"), 0)
+    _require_categories("pack", "src", src, ("vector_ssa", "vector_ssa_x2", "mask_ssa"), 0)
     if not isinstance(part, RegPart):
         _op_error(
             "pack",
@@ -11572,6 +13454,12 @@ def pack(
     src_value = _as_value(src)
     context = src_value.type.context
     part_attr = mlir_ir.Attribute.parse(f"#tla.reg_part<{part.value}>", context=context)
+    if _category(src) == "vector_ssa_x2":
+        if part is not RegPart.LOW:
+            _op_error("pack", "double-VL pack requires part=RegPart.LOW")
+        result = _full_vector_ssa_descriptor("u32").to_mlir_type(context)
+        return VectorSSA(_tla_ops_gen.pack(result, src_value, part_attr, loc=loc))
+
     if _category(src) == "vector_ssa":
         src_desc = _vector_ssa_type_for_mlir_value(src_value)
         dst_token = _VECTOR_PACK_DST_FOR_SRC.get(src_desc.element_type)
@@ -11587,12 +13475,8 @@ def pack(
         return VectorSSA(result)
 
     src_desc = _mask_ssa_type_for_mlir_value(src_value)
-    if src_desc.physical_lanes not in (64, 128):
-        _op_error(
-            "pack",
-            f"unsupported mask width {src_desc.physical_lanes}; supported source widths are 64 and 128",
-        )
-    result_desc = TlaMaskSSATypeDescriptor(src_desc.physical_lanes * 2)
+    lanes = src_desc.physical_lanes
+    result_desc = TlaMaskSSATypeDescriptor(lanes if lanes == 256 else 2 * lanes)
     result = _tla_ops_gen.pack(result_desc.to_mlir_type(context), src_value, part_attr, loc=loc)
     return MaskSSA(result)
 
@@ -11602,28 +13486,29 @@ def unpack(
     src: VectorSSA | MaskSSA,
     *,
     part: RegPart,
+    length: _Sentinel | None = None,
     loc: mlir_ir.Location | None = None,
 ) -> VectorSSA | MaskSSA:
     """Directory: SIMD Vector Compute / Data Rearrange
 
     Description:
-        Unpack predicates or extend integer elements from the selected source
-        register half. For masks, expand the selected half into a predicate
-        with half as many logical lanes.
-        Signed types sign-extend; unsigned types zero-extend. The
-        destination element type is derived from the source: the result
-        keeps the source signedness, with twice the source bit width.
+        For a `MaskSSA` input, return the selected half as a mask with half as many lanes. For integer vectors, a single-VL result uses the selected half of the source register and a double-VL result uses the entire source register. Signed elements are sign-extended and unsigned elements are zero-extended. The result element bit width is twice that of the source.
 
         Parameters:
         - `src` (`VectorSSA | MaskSSA`): Source register value. Required.
-        - `part` (`tla.RegPart`): Source half to read: `LOW` or `HIGH`. Required.
+        - `part` (`tla.RegPart`): `LOW` or `HIGH` selects the source half for a mask or a single-VL vector result. Required.
+          Use `LOW` with `length=tla.arch.VLx2` to extend every source lane.
+        - `length` (`_Sentinel | None`): `None` produces a single-VL result. Use `tla.arch.VLx2` for a double-VL result.
+          Optional, default `None`.
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function and `tla.vec.func(mode="simd")`.
-        - Mask inputs support `mask<256> -> mask<128>` and `mask<128> -> mask<64>`.
+        - Mask inputs support `mask<256> -> mask<128>`, `mask<128> -> mask<64>`, and `mask<64> -> mask<32>`.
         - Vector pairs (destination <- source): `Int16 <- Int8`, `UInt16 <- UInt8`, `Int32 <- Int16`, `UInt32 <- UInt16`, `Int64 <- Int32`, `UInt64 <- UInt32`.
-        - Vector inputs must fill one 256-byte register (RegTraitNumOne). The result has half as many lanes and keeps the source signedness. For 64-bit results, AscendC UnPack composes sign or zero fill and interleave.
-        - Supports Ascend 950 (`--npu-arch 3510`) only. `LOW/HIGH` map to CANN `HighLowPart::LOWEST/HIGHEST`.
+        - Vector inputs must fill one 256-byte register. A single-VL result has half as many lanes as the source.
+        - With `length=tla.arch.VLx2`, pass a full 64-lane `tla.Int32` or `tla.UInt32` vector and `part=tla.RegPart.LOW`.
+          The result preserves lane order and signedness and has 64 `tla.Int64` or `tla.UInt64` elements, respectively.
+        - In the double-VL example, `valid` is the number of elements to write to `dst64_ub`, a contiguous 64-element `tla.Int64` UB tile.
 
         Example:
         ```python
@@ -11631,6 +13516,9 @@ def unpack(
             mask_wide = tla.unpack(src_mask, part=tla.RegPart.LOW)
             wide = tla.unpack(src_reg, part=tla.RegPart.HIGH)
             wide64 = tla.unpack(src32_reg, part=tla.RegPart.LOW)  # Int32 -> Int64, sign extension
+            wide64_x2 = tla.unpack(src32_reg, part=tla.RegPart.LOW, length=tla.arch.VLx2)
+            active, _ = tla.update_mask(valid, dtype=tla.Int64, length=tla.arch.VLx2)
+            dst64_ub.store(wide64_x2, mask=active)
         ```
     """
     _require_categories("unpack", "src", src, ("vector_ssa", "mask_ssa"), 0)
@@ -11644,12 +13532,20 @@ def unpack(
     src_value = _as_value(src)
     context = src_value.type.context
     part_attr = mlir_ir.Attribute.parse(f"#tla.reg_part<{part.value}>", context=context)
+    if _is_double_vl(length, op_name="unpack"):
+        _require_category("unpack", "src", src, "vector_ssa", 0)
+        desc = _vector_ssa_type_for_mlir_value(src_value)
+        if part is not RegPart.LOW or desc.element_type not in ("i32", "u32") or desc.valid_lanes != 64:
+            _op_error("unpack", "double-VL unpack requires a full Int32 or UInt32 register and part=RegPart.LOW")
+        dest = TlaVectorSSAx2TypeDescriptor(_VECTOR_UNPACK_DST_FOR_SRC[desc.element_type])
+        return VectorSSA(_tla_ops_gen.unpack(dest.to_mlir_type(context), src_value, part_attr, loc=loc))
+
     if _category(src) == "mask_ssa":
         src_desc = _mask_ssa_type_for_mlir_value(src_value)
-        if src_desc.physical_lanes not in (128, 256):
+        if src_desc.physical_lanes not in (64, 128, 256):
             _op_error(
                 "unpack",
-                f"unsupported mask width {src_desc.physical_lanes}; supported source widths are 128 and 256",
+                f"unsupported mask width {src_desc.physical_lanes}; supported source widths are 64, 128, and 256",
             )
         result_desc = TlaMaskSSATypeDescriptor(src_desc.physical_lanes // 2)
         result = _tla_ops_gen.unpack(result_desc.to_mlir_type(context), src_value, part_attr, loc=loc)
@@ -11846,17 +13742,27 @@ def interleave(
 ) -> tuple[VectorSSA, VectorSSA] | tuple[MaskSSA, MaskSSA]:
     """Directory: SIMD Vector Compute / Data Rearrange
     Description:
-        Interleave two vector registers or predicate masks lane-wise.
+        Alternate lanes from `src0` and `src1`, starting with lane zero of `src0`. Return the first half of the interleaved sequence as the first result and the second half as the second result.
+
+        For `Int64` or `UInt64`, a double-VL vector is one `VectorSSA` value occupying two vector registers with 32 lanes each, for 64 lanes total. Load a 64-element UB tile in this form with `tla.params.NormalLoadParams(length=tla.arch.VLx2)`.
+
+        Given two double-VL inputs `a = [a0, ..., a63]` and `b = [b0, ..., b63]`, the two results have the following lane order.
+
+        ```text
+        lo = [a0, b0, ..., a31, b31]
+        hi = [a32, b32, ..., a63, b63]
+        ```
 
         Parameters:
         - `src0` (`VectorSSA` or `MaskSSA`): Even-lane input. Required.
         - `src1` (`VectorSSA` or `MaskSSA`): Odd-lane input of the same category and type. Required.
 
         Constraints:
+        - The double-VL form requires `tla.vec.func(mode="simd")` and two double-VL inputs of the same element type (`Int64` or `UInt64`). Both results are double-VL vectors of that type.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`; inputs must match type. MaskSSA supports only mask<64>, mask<128>, and mask<256>. mask<32>/b64 is unsupported.
-        - VectorSSA supports i8/i16/i32, u8/u16/u32, and f16/bf16/f32.
-        - Use MaskSSA for predicate rearrangement. The b64 RegTraitNumTwo form is unsupported.
+        - Single-VL `VectorSSA` supports bool, i8/i16/i32, u8/u16/u32, and f16/bf16/f32. Bool occupies one byte per lane (b8, 256 lanes) and uses the same rearrangement as i8.
+        - Use `MaskSSA` to rearrange masks.
 
         Example:
         ```python
@@ -11867,18 +13773,27 @@ def interleave(
     """
     src0_category = _category(src0)
     src1_category = _category(src1)
-    expected = ("mask_ssa", "vector_ssa")
+    expected = ("mask_ssa", "vector_ssa", "vector_ssa_x2")
     if src0_category not in expected:
         _require_categories("interleave", "src0", src0, expected, 0)
     if src1_category not in expected:
         _require_categories("interleave", "src1", src1, expected, 1)
     if src0_category != src1_category:
+        if "mask_ssa" not in (src0_category, src1_category):
+            _op_error(
+                "interleave",
+                "src0 and src1 must have the same vector length (both single-VL or both double-VL)",
+            )
         _op_error(
             "interleave",
             "src0 and src1 must both be MaskSSA values or both be VectorSSA values",
         )
     _require_frontend_state("interleave")
-    _runtime._require_enclosing_region("interleave", "vec.func")
+    double_vl = src0_category == "vector_ssa_x2"
+    if double_vl:
+        _runtime._require_kernel_simd_region("interleave")
+    else:
+        _runtime._require_enclosing_region("interleave", "vec.func")
 
     src0_value = _as_value(src0)
     src1_value = _as_value(src1)
@@ -11895,16 +13810,20 @@ def interleave(
         dst0, dst1 = _tla_ops_gen.interleave(src0_value.type, src0_value.type, src0_value, src1_value, loc=loc)
         return MaskSSA(dst0), MaskSSA(dst1)
 
-    src_desc = _vector_ssa_type_for_mlir_value(src0_value)
-    element_type = str(src_desc.element_type).lower()
-    if element_type not in _INTERLEAVE_ELEMENT_TYPES:
-        _op_error(
-            "interleave",
-            f"unsupported element type {src_desc.element_type}; supported types are "
-            f"{', '.join(sorted(_INTERLEAVE_ELEMENT_TYPES))}",
-        )
+    if double_vl:
+        if src0_value.type != src1_value.type:
+            _op_error("interleave", "double-VL operands must have the same type")
+    else:
+        src_desc = _vector_ssa_type_for_mlir_value(src0_value)
+        element_type = str(src_desc.element_type).lower()
+        if element_type not in _INTERLEAVE_ELEMENT_TYPES:
+            _op_error(
+                "interleave",
+                f"unsupported element type {src_desc.element_type}; supported types are "
+                f"{', '.join(sorted(_INTERLEAVE_ELEMENT_TYPES))}",
+            )
 
-    dst0_value, dst1_value = _tla_ops_gen.interleave(
+    lo, hi = _tla_ops_gen.interleave(
         src0_value.type,
         src0_value.type,
         src0_value,
@@ -11912,7 +13831,7 @@ def interleave(
         loc=loc,
     )
 
-    return VectorSSA(dst0_value), VectorSSA(dst1_value)
+    return VectorSSA(lo), VectorSSA(hi)
 
 
 @dsl_user_op
@@ -11925,18 +13844,27 @@ def deinterleave(
     """Directory: SIMD Vector Compute / Data Rearrange
 
     Description:
-        Concatenate two vector registers or predicate masks, then return
-        the even-position and odd-position lanes as two registers.
+        Take `src0` followed by `src1` as one sequence. Return the lanes at even positions in the first result and the lanes at odd positions in the second result, counting from zero.
+
+        For `Int64` or `UInt64`, a double-VL vector is one `VectorSSA` value occupying two vector registers with 32 lanes each, for 64 lanes total. Load a 64-element UB tile in this form with `tla.params.NormalLoadParams(length=tla.arch.VLx2)`.
+
+        Given two double-VL inputs `a = [a0, ..., a63]` and `b = [b0, ..., b63]`, the two results have the following lane order.
+
+        ```text
+        even = [a0, a2, ..., a62, b0, b2, ..., b62]
+        odd  = [a1, a3, ..., a63, b1, b3, ..., b63]
+        ```
 
         Parameters:
         - `src0` (`VectorSSA` or `MaskSSA`): First half of the concatenated input. Required.
         - `src1` (`VectorSSA` or `MaskSSA`): Second half, of the same category and type. Required.
 
         Constraints:
+        - The double-VL form requires `tla.vec.func(mode="simd")` and two double-VL inputs of the same element type (`Int64` or `UInt64`). Both results are double-VL vectors of that type.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`; both vectors must match element type and lane count.
-        - VectorSSA supports i8/i16/i32, u8/u16/u32, and f16/bf16/f32.
-        - Use MaskSSA for predicate rearrangement. The b64 RegTraitNumTwo form is unsupported.
+        - Single-VL `VectorSSA` supports bool, i8/i16/i32, u8/u16/u32, and f16/bf16/f32. Bool occupies one byte per lane (b8, 256 lanes) and uses the same rearrangement as i8.
+        - Use `MaskSSA` to rearrange masks.
         - MaskSSA operands and results have the same type; only mask<64>, mask<128>, and mask<256> are supported. mask<32>/b64 is unsupported.
 
         Example:
@@ -11948,18 +13876,27 @@ def deinterleave(
     """
     src0_category = _category(src0)
     src1_category = _category(src1)
-    expected = ("mask_ssa", "vector_ssa")
+    expected = ("mask_ssa", "vector_ssa", "vector_ssa_x2")
     if src0_category not in expected:
         _require_categories("deinterleave", "src0", src0, expected, 0)
     if src1_category not in expected:
         _require_categories("deinterleave", "src1", src1, expected, 1)
     if src0_category != src1_category:
+        if "mask_ssa" not in (src0_category, src1_category):
+            _op_error(
+                "deinterleave",
+                "src0 and src1 must have the same vector length (both single-VL or both double-VL)",
+            )
         _op_error(
             "deinterleave",
             "src0 and src1 must both be MaskSSA values or both be VectorSSA values",
         )
     _require_frontend_state("deinterleave")
-    _runtime._require_enclosing_region("deinterleave", "vec.func")
+    double_vl = src0_category == "vector_ssa_x2"
+    if double_vl:
+        _runtime._require_kernel_simd_region("deinterleave")
+    else:
+        _runtime._require_enclosing_region("deinterleave", "vec.func")
 
     src0_value = _as_value(src0)
     src1_value = _as_value(src1)
@@ -11976,16 +13913,20 @@ def deinterleave(
         dst0, dst1 = _tla_ops_gen.deinterleave(src0_value.type, src0_value.type, src0_value, src1_value, loc=loc)
         return MaskSSA(dst0), MaskSSA(dst1)
 
-    src_desc = _vector_ssa_type_for_mlir_value(src0_value)
-    element_type = str(src_desc.element_type).lower()
-    if element_type not in _INTERLEAVE_ELEMENT_TYPES:
-        _op_error(
-            "deinterleave",
-            f"unsupported element type {src_desc.element_type}; supported types are "
-            f"{', '.join(sorted(_INTERLEAVE_ELEMENT_TYPES))}",
-        )
+    if double_vl:
+        if src0_value.type != src1_value.type:
+            _op_error("deinterleave", "double-VL operands must have the same type")
+    else:
+        src_desc = _vector_ssa_type_for_mlir_value(src0_value)
+        element_type = str(src_desc.element_type).lower()
+        if element_type not in _INTERLEAVE_ELEMENT_TYPES:
+            _op_error(
+                "deinterleave",
+                f"unsupported element type {src_desc.element_type}; supported types are "
+                f"{', '.join(sorted(_INTERLEAVE_ELEMENT_TYPES))}",
+            )
 
-    dst0_value, dst1_value = _tla_ops_gen.deinterleave(
+    even, odd = _tla_ops_gen.deinterleave(
         src0_value.type,
         src0_value.type,
         src0_value,
@@ -11993,7 +13934,7 @@ def deinterleave(
         loc=loc,
     )
 
-    return VectorSSA(dst0_value), VectorSSA(dst1_value)
+    return VectorSSA(even), VectorSSA(odd)
 
 
 @dsl_user_op
@@ -12010,9 +13951,9 @@ def shift_left(
 
         Parameters:
         - `source` (`VectorSSA`): Source vector to shift. Required.
-        - `shift` (`VectorSSA | Numeric | int`): Shift amount per lane. A signed
-          `VectorSSA` with the same element width as `source`, or an integer
-          scalar convertible to i16. Required.
+        - `shift` (`VectorSSA | Numeric | int`): Required. A signed vector of
+          shift amounts or an integer scalar convertible to `Int16`. For a
+          single-VL source, use a shift vector of the same element width.
         - `mask` (`MaskSSA | None`): Execution mask. Optional, default `None`
           (all lanes enabled); masked-out lanes are zeroed.
 
@@ -12020,7 +13961,10 @@ def shift_left(
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
         - Source elements may be signed or unsigned 8/16/32/64-bit integers.
-          Each 64-bit vector operand must fill one 256-byte register (32 lanes).
+          Single-VL 64-bit operands must fill one register (32 lanes).
+        - Double-VL `Int64` and `UInt64` accept a full single-VL `Int32` shift vector,
+          a double-VL `Int64` shift vector (low 32 bits per lane), or an `Int16` scalar.
+          An explicit execution mask must have 64 lanes.
         - Shift amounts must be non-negative.
 
         Example:
@@ -12049,9 +13993,9 @@ def shift_right(
 
         Parameters:
         - `source` (`VectorSSA`): Source vector to shift. Required.
-        - `shift` (`VectorSSA | Numeric | int`): Shift amount per lane. A signed
-          `VectorSSA` with the same element width as `source`, or an integer
-          scalar convertible to i16. Required.
+        - `shift` (`VectorSSA | Numeric | int`): Required. A signed vector of
+          shift amounts or an integer scalar convertible to `Int16`. For a
+          single-VL source, use a shift vector of the same element width.
         - `mask` (`MaskSSA | None`): Execution mask. Optional, default `None`
           (all lanes enabled); masked-out lanes are zeroed.
 
@@ -12059,7 +14003,10 @@ def shift_right(
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
         - Source elements may be signed or unsigned 8/16/32/64-bit integers.
-          Each 64-bit vector operand must fill one 256-byte register (32 lanes).
+          Single-VL 64-bit operands must fill one register (32 lanes).
+        - Double-VL `Int64` and `UInt64` accept a full single-VL `Int32` shift vector,
+          a double-VL `Int64` shift vector (low 32 bits per lane), or an `Int16` scalar.
+          An explicit execution mask must have 64 lanes.
         - Shift amounts must be non-negative.
 
         Example:
@@ -12092,7 +14039,8 @@ def bitwise_not(
         - Vector operands accept signed or unsigned 8/16/32/64-bit integers,
           `f16/f32`, and packed FP4 pairs.
         - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
         Example:
         ```python
@@ -12109,11 +14057,43 @@ def bitwise_not(
     )
 
 
-def _vector_x2_mask_value(op_name: str, mask_operand: Any) -> mlir_ir.Value:
-    _require_category(op_name, "mask", mask_operand, "mask_ssa", 2)
-    value = _as_value(mask_operand)
-    if _mask_ssa_type_for_mlir_value(value).physical_lanes != 64:
+def _require_vector_x2_mask_width(op_name: str, mask_value: mlir_ir.Value) -> None:
+    if _mask_ssa_type_for_mlir_value(mask_value).physical_lanes != 64:
         _op_error(op_name, "VectorSSA[dtype, 2] requires a 64-lane MaskSSA")
+
+
+def _require_integer_vector_x2(op_name: str, vector_type: mlir_ir.Type) -> None:
+    element = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(vector_type))
+    if element not in ("i64", "u64"):
+        _op_error(op_name, "double-VL operation requires Int64 or UInt64 vectors")
+
+
+def _vector_x2_mask_value(
+    op_name: str, mask_operand: Any, vector_type: mlir_ir.Type, *, position: int = 2
+) -> mlir_ir.Value:
+    _require_category(op_name, "mask", mask_operand, "mask_ssa", position)
+    value = _as_value(mask_operand)
+    element = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(vector_type))
+    lanes = _mask_ssa_type_for_element_type(element, double_vl=True).physical_lanes
+    if _mask_ssa_type_for_mlir_value(value).physical_lanes != lanes:
+        _op_error(op_name, f"VectorSSA[dtype, 2] requires a {lanes}-lane MaskSSA")
+    return value
+
+
+def _broadcast_complex_scalar(
+    op_name: str, vector: Any, scalar: _ComplexScalar, *, loc: mlir_ir.Location | None
+) -> VectorSSA:
+    value = _complex_scalar_vector(op_name, vector, scalar)
+    return _emit_complex_full(scalar, value.type, loc=loc)
+
+
+def _complex_scalar_vector(op_name: str, vector: Any, scalar: _ComplexScalar) -> mlir_ir.Value:
+    _require_categories(op_name, "vector", vector, ("vector_ssa", "vector_ssa_x2"), 0)
+    _runtime._require_kernel_simd_region(op_name)
+    value = _as_value(vector)
+    dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(value.type))
+    if scalar.dtype != dtype:
+        _op_error(op_name, f"complex scalar type {scalar.dtype} must match the vector element type {dtype}")
     return value
 
 
@@ -12136,14 +14116,24 @@ def add(
         - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
 
         Two matching `VectorSSA[dtype, 2]` operands produce a result of the same type.
-        Their optional mask has 64 lanes.
-        Double-VL SIMD is not recommended with CANN toolkit 9.2.0.
+        An optional mask has 128 lanes for `ComplexFloat16` and 64 lanes for `ComplexFloat32`, `Int64`, and `UInt64`.
+
+        Integer double-VL SIMD is not recommended with CANN toolkit 9.2.0. See [Vector Length](language/system.md#vector-length).
 
         Constraints:
+        - In SIMD mode, a double-VL `Int64` or `UInt64` vector and a matching scalar or an in-range integer literal produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`; supports vector–vector and vector–scalar.
         - Both forms accept `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - In SIMD mode two `ComplexFloat16` or two `ComplexFloat32` vectors with the
+          same static valid lane count add real and imaginary components independently.
+          A mask for complex arithmetic has one lane per complex element.
+          [Complex register layout](../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
+        - A complex vector may also be added to a matching scalar from
+          `tla.ComplexFloat16(real, imag)` or `tla.ComplexFloat32(real, imag)` at either VL.
+          Each component is a real literal or a typed scalar of the component
+          precision. The scalar is added to every valid complex lane.
+        - A single-VL 64-bit vector has at most 32 valid lanes.
         - In the vector–scalar form, a typed scalar must match the vector element type.
           Python literals are materialized in the vector element type.
 
@@ -12159,17 +14149,6 @@ def add(
             # After: valid elements hold the sum; other elements stay inactive.
         ```
     """
-    if _category(lhs) == "vector_ssa_x2" or _category(rhs) == "vector_ssa_x2":
-        _require_frontend_state("add")
-        _runtime._require_kernel_simd_region("add")
-        _require_category("add", "lhs", lhs, "vector_ssa_x2", 0)
-        _require_category("add", "rhs", rhs, "vector_ssa_x2", 1)
-        lhs_value, rhs_value = _as_value(lhs), _as_value(rhs)
-        if lhs_value.type != rhs_value.type:
-            _op_error("add", "VectorSSA[dtype, 2] operands must have identical types")
-        mask_value = _vector_x2_mask_value("add", mask) if mask is not None else None
-        result = _tla_ops_gen.add_x2(lhs_value.type, lhs_value, rhs_value, mask=mask_value, loc=loc)
-        return VectorSSA(result)
     return _emit_vector_binary_or_scalar(
         "add",
         _tla_ops_gen.add,
@@ -12179,6 +14158,8 @@ def add(
         mask=mask,
         loc=loc,
         commutative=True,
+        vector_x2_emitter=_tla_ops_gen.add_x2,
+        double_vl_scalar=True,
     )
 
 
@@ -12202,10 +14183,13 @@ def sub(
         - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
 
         Constraints:
+        - SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+          A complex scalar can be on either side of the register. Masks count complex elements.
+        - In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Results wrap at 64 bits.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
         - Both forms accept `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector has at most 32 valid lanes.
         - In the vector–scalar form, a typed scalar must match the vector element type.
           Python literals are materialized in the vector element type.
 
@@ -12218,7 +14202,9 @@ def sub(
             # After: z holds the difference.
         ```
     """
-    return _emit_vector_binary_or_scalar("sub", _tla_ops_gen.sub, "subs", lhs, rhs, mask=mask, loc=loc)
+    return _emit_vector_binary_or_scalar(
+        "sub", _tla_ops_gen.sub, "subs", lhs, rhs, mask=mask, loc=loc, vector_x2_emitter=_tla_ops_gen.sub
+    )
 
 
 @dsl_user_op
@@ -12307,12 +14293,16 @@ def mul(
         - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
 
         Constraints:
+        - SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+          A complex scalar can be on either side of the register. Masks count complex elements.
+        - In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Results wrap at 64 bits.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
         - Both forms accept `f16/bf16/f32` and signed or unsigned 16/32/64-bit integers.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector has at most 32 valid lanes.
         - In the vector–scalar form, a typed scalar must match the vector element type.
           Python literals are materialized in the vector element type.
+        - In SIMD mode, a double-VL `Int64` or `UInt64` vector and a matching scalar or an in-range integer literal produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes.
 
         Example:
         ```python
@@ -12324,6 +14314,27 @@ def mul(
             # After: z holds the products.
         ```
     """
+    if isinstance(lhs, _ComplexScalar) or isinstance(rhs, _ComplexScalar):
+        vector, scalar = (lhs, rhs) if isinstance(rhs, _ComplexScalar) else (rhs, lhs)
+        value = _complex_scalar_vector("mul", vector, scalar)
+        wide = _category(vector) == "vector_ssa_x2"
+        if not wide and _vector_ssa_type_for_mlir_value(value).valid_lanes is None:
+            _op_error("mul", "complex arithmetic requires static valid lanes")
+        mask_value = None
+        if mask is not None:
+            if wide:
+                mask_value = _vector_x2_mask_value("mul", mask, value.type)
+            else:
+                _require_category("mul", "mask", mask, "mask_ssa", 2)
+                mask_value = _as_value(mask)
+                _require_mask_matches_vector("mul", mask_value, value)
+        real, imag = scalar.value
+        return VectorSSA(
+            _tla_ops_gen.complex_muls(
+                value.type, value, real.ir_value(loc=loc), imag.ir_value(loc=loc), mask=mask_value, loc=loc
+            )
+        )
+
     return _emit_vector_binary_or_scalar(
         "mul",
         _tla_ops_gen.mul,
@@ -12333,6 +14344,8 @@ def mul(
         mask=mask,
         loc=loc,
         commutative=True,
+        vector_x2_emitter=_tla_ops_gen.mul,
+        double_vl_scalar=True,
     )
 
 
@@ -12364,8 +14377,8 @@ def arch_axpy(
 
         Constraints:
         - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
-        - Supports matching FP16, FP32, Int64, and UInt64 inputs, with 128, 64,
-          32, and 32 mask lanes, respectively.
+        - Single-VL FP16, FP32, Int64, and UInt64 inputs use 128, 64, 32, and 32 mask
+          lanes respectively. Double-VL Int64 and UInt64 inputs use 64 mask lanes.
 
         Example:
         ```python
@@ -12375,6 +14388,21 @@ def arch_axpy(
     """
     op_name = "arch.axpy"
     _runtime._require_kernel_simd_region(op_name)
+    if "vector_ssa_x2" in (_category(x), _category(y)):
+        _require_category(op_name, "x", x, "vector_ssa_x2", 0)
+        _require_category(op_name, "y", y, "vector_ssa_x2", 1)
+        vector_type = _as_value(x).type
+        _require_integer_vector_x2(op_name, vector_type)
+        if vector_type != _as_value(y).type:
+            _op_error(op_name, "double-VL inputs must have identical types")
+        dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(vector_type))
+        resolved = _resolve_bound_value(alpha)
+        numeric = _as_vector_scalar_numeric(resolved)
+        if numeric is None or isinstance(resolved, bool) or (not isinstance(resolved, int) and numeric.dtype != dtype):
+            _op_error(op_name, f"scalar must match the input element type {dtype}")
+        if mask is not None:
+            _vector_x2_mask_value(op_name, mask, vector_type, position=3)
+        return add(mul(x, alpha, mask=mask, loc=loc), y, mask=mask, loc=loc)
     _require_category(op_name, "x", x, "vector_ssa", 0)
     _require_category(op_name, "y", y, "vector_ssa", 1)
     x_value, y_value = _as_value(x), _as_value(y)
@@ -12427,8 +14455,8 @@ def arch_sub_abs(
 
         Constraints:
         - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
-        - Supports matching FP16, FP32, and Int64 inputs, with 128, 64, and 32
-          mask lanes, respectively.
+        - Single-VL FP16, FP32, and Int64 inputs use 128, 64, and 32 mask lanes
+          respectively. Double-VL Int64 inputs use 64 mask lanes.
 
         Example:
         ```python
@@ -12438,6 +14466,20 @@ def arch_sub_abs(
     """
     op_name = "arch.sub_abs"
     _runtime._require_kernel_simd_region(op_name)
+    if "vector_ssa_x2" in (_category(lhs), _category(rhs)):
+        _require_category(op_name, "lhs", lhs, "vector_ssa_x2", 0)
+        _require_category(op_name, "rhs", rhs, "vector_ssa_x2", 1)
+        vector_type = _as_value(lhs).type
+        if vector_type != _as_value(rhs).type or vector_type != TlaVectorSSAx2TypeDescriptor("i64").to_mlir_type(
+            vector_type.context
+        ):
+            _op_error(op_name, "double-VL inputs must both have Int64 elements")
+        if mask is not None:
+            _vector_x2_mask_value(op_name, mask, vector_type)
+        diff = sub(lhs, rhs, mask=mask, loc=loc)
+        zero = full(0, dtype=Int64, length=arch.VLx2, loc=loc)
+        negative = cmp(diff, 0, "lt", mask=mask, loc=loc)
+        return where(negative, sub(zero, diff, mask=mask, loc=loc), diff, loc=loc)
     _require_category(op_name, "lhs", lhs, "vector_ssa", 0)
     _require_category(op_name, "rhs", rhs, "vector_ssa", 1)
     lhs_value, rhs_value = _as_value(lhs), _as_value(rhs)
@@ -12546,6 +14588,7 @@ def arch_mul_inplace_add(
           (ZEROING). `None` enables all lanes. Optional, default `None`.
 
         Constraints:
+        - The three inputs can be matching double-VL `Int64` or `UInt64` vectors. The result is a double-VL vector of the same type. An explicit execution mask has 64 lanes.
         - Must be called inside `@tla.kernel` and `tla.vec.func(mode="simd")`.
         - All three inputs must have the same element type and valid lane count.
         - Supports `Float16`, `BFloat16`, `Float32`, `Int16`, `UInt16`, `Int32`,
@@ -12567,6 +14610,15 @@ def arch_mul_inplace_add(
     """
     op_name = "arch.mul_inplace_add"
     _runtime._require_kernel_simd_region(op_name)
+    if _category(accumulator) == "vector_ssa_x2":
+        _require_category(op_name, "lhs", lhs, "vector_ssa_x2", 1)
+        _require_category(op_name, "rhs", rhs, "vector_ssa_x2", 2)
+        acc, left, right = _as_value(accumulator), _as_value(lhs), _as_value(rhs)
+        if left.type != acc.type or right.type != acc.type:
+            _op_error(op_name, "double-VL operands must have the same type")
+        _require_integer_vector_x2(op_name, acc.type)
+        mask_value = _vector_x2_mask_value(op_name, mask, acc.type, position=3) if mask is not None else None
+        return VectorSSA(_tla_ops_gen.mul_inplace_add(acc.type, acc, left, right, mask=mask_value, loc=loc))
     for position, (name, value) in enumerate((("accumulator", accumulator), ("lhs", lhs), ("rhs", rhs))):
         _require_category(op_name, name, value, "vector_ssa", position)
     if mask is not None:
@@ -12620,8 +14672,9 @@ def relu(
         Constraints:
         - Call inside a `@tla.kernel` and `tla.vec.func(mode="simd")`.
         - Use a 128-lane mask for FP16, a 64-lane mask for FP32 or Int32,
-          or a 32-lane mask for Int64. Int64 requires a full 32-lane
-          source register. Use a mask to limit execution on partial inputs.
+          or a 32-lane mask for single-VL Int64. Single-VL Int64 requires a full 32-lane
+          source register. Double-VL Int64 uses a 64-lane mask. Use a mask
+          to limit execution on partial inputs.
 
         Example:
         ```python
@@ -12731,6 +14784,42 @@ def leaky_relu(
     return _emit_vector_scalar_binary("leaky_relu", _tla_ops_gen.leaky_relu, src, slope_num, mask=mask, loc=loc)
 
 
+def _emit_x2_extremum(
+    op_name: str,
+    lhs: Any,
+    rhs: Any,
+    *,
+    lhs_category: str,
+    rhs_category: str,
+    mask: MaskSSA | None,
+    loc: mlir_ir.Location | None,
+) -> VectorSSA:
+    _require_frontend_state(op_name)
+    _runtime._require_kernel_simd_region(op_name)
+    if lhs_category != "vector_ssa_x2":
+        lhs, rhs = rhs, lhs
+        lhs_category, rhs_category = rhs_category, lhs_category
+    vector_type = _as_value(lhs).type
+    _require_integer_vector_x2(op_name, vector_type)
+    dtype_token = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(vector_type))
+    dtype = Int64 if dtype_token == "i64" else UInt64
+    if rhs_category == "vector_ssa_x2":
+        if _as_value(rhs).type != vector_type:
+            _op_error(op_name, "double-VL operands must have identical types")
+    else:
+        scalar = _as_vector_scalar_numeric(rhs)
+        if scalar is None or (scalar.dtype != dtype_token and not isinstance(_resolve_bound_value(rhs), int)):
+            _op_error(op_name, "double-VL operation requires a scalar matching the vector element type")
+        rhs = full(_resolve_bound_value(rhs), dtype=dtype, length=arch.VLx2, loc=loc)
+    if mask is not None:
+        _vector_x2_mask_value(op_name, mask, vector_type)
+    take_lhs = cmp(lhs, rhs, "gt" if op_name == "max" else "lt", mask=mask, loc=loc)
+    result = where(take_lhs, lhs, rhs, loc=loc)
+    if mask is None:
+        return result
+    return where(mask, result, full(0, dtype=dtype, length=arch.VLx2, loc=loc), loc=loc)
+
+
 @dsl_user_op
 def _vector_max(
     lhs: VectorSSA | Numeric | bool | int | float,
@@ -12747,7 +14836,7 @@ def _vector_max(
         Parameters:
         - `lhs` (`VectorSSA | Numeric | bool | int | float`): Left-hand operand. Required.
         - `rhs` (`VectorSSA | Numeric | bool | int | float`): Right-hand operand. Required.
-        - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. SIMD only. Optional, default `None`.
+        - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. SIMD only. Optional, default `None`.
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
@@ -12756,13 +14845,16 @@ def _vector_max(
           (vector–vector or vector–scalar); two bare scalars are rejected.
           Accepts `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
           In vector–scalar, a typed scalar must match the vector element type;
-          Python literals are materialized in the vector element type.
-          A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+          Python literals are materialized in the vector element type. Double-VL
+          integer vectors accept a matching integer scalar or an in-range Python
+          integer literal. Floating-point literals are not accepted for this path.
+          A single-VL 64-bit vector has at most 32 valid lanes. Double-VL `Int64` and
+          `UInt64` accept a matching register pair or scalar and use a 64-lane mask.
         - SIMT (`mode="simt"`): two scalar operands emit `tla.simt_max`
           (same typed signed integers or floats; unsigned / `Bool` rejected).
-        - For runtime scalar bounds in the kernel body, use Python ``max`` /
-          ``min`` (operands must share one `Numeric` type after conversion);
-          do not use ``tla.max``.
+        - For runtime scalar bounds in the kernel body, use Python `max` /
+          `min` (operands must share one `Numeric` type after conversion);
+          do not use `tla.max`.
 
         Example:
         ```python
@@ -12770,6 +14862,18 @@ def _vector_max(
             z = tla.max(x_reg, y_reg)
         ```
     """
+    lhs_category = _category(lhs)
+    rhs_category = _category(rhs)
+    if "vector_ssa_x2" in (lhs_category, rhs_category):
+        return _emit_x2_extremum(
+            "max",
+            lhs,
+            rhs,
+            lhs_category=lhs_category,
+            rhs_category=rhs_category,
+            mask=mask,
+            loc=loc,
+        )
     return _emit_vector_binary_or_scalar(
         "max",
         _tla_ops_gen.max,
@@ -12779,6 +14883,8 @@ def _vector_max(
         mask=mask,
         loc=loc,
         commutative=True,
+        lhs_category=lhs_category,
+        rhs_category=rhs_category,
     )
 
 
@@ -12798,7 +14904,7 @@ def _vector_min(
         Parameters:
         - `lhs` (`VectorSSA | Numeric | bool | int | float`): Left-hand operand. Required.
         - `rhs` (`VectorSSA | Numeric | bool | int | float`): Right-hand operand. Required.
-        - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. SIMD only. Optional, default `None`.
+        - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Masked-off lanes are zeroed. SIMD only. Optional, default `None`.
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
@@ -12807,13 +14913,16 @@ def _vector_min(
           (vector–vector or vector–scalar); two bare scalars are rejected.
           Accepts `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
           In vector–scalar, a typed scalar must match the vector element type;
-          Python literals are materialized in the vector element type.
-          A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+          Python literals are materialized in the vector element type. Double-VL
+          integer vectors accept a matching integer scalar or an in-range Python
+          integer literal. Floating-point literals are not accepted for this path.
+          A single-VL 64-bit vector has at most 32 valid lanes. Double-VL `Int64` and
+          `UInt64` accept a matching register pair or scalar and use a 64-lane mask.
         - SIMT (`mode="simt"`): two scalar operands emit `tla.simt_min`
           (same typed signed integers or floats; unsigned / `Bool` rejected).
-        - For runtime scalar bounds in the kernel body, use Python ``min`` /
-          ``max`` (operands must share one `Numeric` type after conversion);
-          do not use ``tla.min``.
+        - For runtime scalar bounds in the kernel body, use Python `min` /
+          `max` (operands must share one `Numeric` type after conversion);
+          do not use `tla.min`.
 
         Example:
         ```python
@@ -12821,6 +14930,18 @@ def _vector_min(
             z = tla.min(x_reg, y_reg)
         ```
     """
+    lhs_category = _category(lhs)
+    rhs_category = _category(rhs)
+    if "vector_ssa_x2" in (lhs_category, rhs_category):
+        return _emit_x2_extremum(
+            "min",
+            lhs,
+            rhs,
+            lhs_category=lhs_category,
+            rhs_category=rhs_category,
+            mask=mask,
+            loc=loc,
+        )
     return _emit_vector_binary_or_scalar(
         "min",
         _tla_ops_gen.min,
@@ -12830,6 +14951,8 @@ def _vector_min(
         mask=mask,
         loc=loc,
         commutative=True,
+        lhs_category=lhs_category,
+        rhs_category=rhs_category,
     )
 
 
@@ -12857,10 +14980,14 @@ def div(
         - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
 
         Constraints:
+        - SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+          A complex scalar can be on either side of the register. Masks count complex elements.
+          Complex division uses the default Ascend C algorithm.
+        - In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Signed quotients truncate toward zero. Unsigned quotients round down.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
         - Both forms accept `f16/f32` and signed or unsigned 16/32/64-bit integers.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector has at most 32 valid lanes.
         - In the vector–scalar form, a typed scalar must match the vector element type.
           Python literals are materialized in the vector element type.
 
@@ -12873,7 +15000,9 @@ def div(
             # After: z holds the quotients.
         ```
     """
-    return _emit_vector_binary_or_scalar("div", _tla_ops_gen.div, "divs", lhs, rhs, mask=mask, loc=loc)
+    return _emit_vector_binary_or_scalar(
+        "div", _tla_ops_gen.div, "divs", lhs, rhs, mask=mask, loc=loc, vector_x2_emitter=_tla_ops_gen.div
+    )
 
 
 def _reduction_result_descriptor(
@@ -12894,7 +15023,7 @@ def _emit_vector_reduce(
     loc: mlir_ir.Location | None = None,
 ) -> VectorSSA:
     op_name = "VectorSSA.reduce"
-    _require_category(op_name, "operand", operand, "vector_ssa", 0)
+    _require_categories(op_name, "operand", operand, ("vector_ssa", "vector_ssa_x2"), 0)
     _require_category(op_name, "mask", mask, "mask_ssa", 1)
     if not isinstance(mode, ReduceMode):
         _op_error(
@@ -12913,6 +15042,13 @@ def _emit_vector_reduce(
     _require_frontend_state(op_name)
     _runtime._require_enclosing_region(op_name, "vec.func")
     operand_value = _as_value(operand)
+    if _category(operand) == "vector_ssa_x2":
+        _runtime._require_kernel_simd_region(op_name)
+        if mode is not ReduceMode.INTER_BLOCK:
+            _op_error(op_name, "double-VL reduction requires INTER_BLOCK mode")
+        _require_integer_vector_x2(op_name, operand_value.type)
+        mask_value = _vector_x2_mask_value(op_name, mask, operand_value.type)
+        return VectorSSA(_tla_ops_gen.reduce(operand_value.type, operand_value, kind.value, mask=mask_value, loc=loc))
     operand_desc = _vector_ssa_type_for_mlir_value(operand_value)
     mask_value = _as_value(mask)
     _require_mask_matches_vector(op_name, mask_value, operand_value)
@@ -13106,6 +15242,7 @@ def where(mask: Any, x: Any, y: Any, *, loc: mlir_ir.Location | None = None) -> 
         - `y` (`VectorSSA | MaskSSA | Numeric`): Value when the mask is false. Required.
 
         Constraints:
+        - In SIMD mode, two matching 64-lane double-VL `Int64` or `UInt64` vectors can be selected with a 64-lane `MaskSSA`. True lanes take values from `x` and false lanes from `y`.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`; SIMD arms must belong to the same category.
         - MaskSSA arms and their selector must have exactly the same type.
@@ -13125,6 +15262,18 @@ def where(mask: Any, x: Any, y: Any, *, loc: mlir_ir.Location | None = None) -> 
     """
     if not isinstance(mask, MaskSSA) and _runtime._in_simt_vec_func():
         return _emit_simt_where(mask, x, y, loc=loc)
+    if _category(x) == "vector_ssa_x2" or _category(y) == "vector_ssa_x2":
+        _require_frontend_state("where")
+        _runtime._require_kernel_simd_region("where")
+        _require_category("where", "x", x, "vector_ssa_x2", 1)
+        _require_category("where", "y", y, "vector_ssa_x2", 2)
+        first, second = _as_value(x), _as_value(y)
+        expected = first.type
+        if second.type != expected:
+            _op_error("where", "double-VL select requires matching input types")
+        _require_integer_vector_x2("where", expected)
+        mask_value = _vector_x2_mask_value("where", mask, expected, position=0)
+        return VectorSSA(_tla_ops_gen.where(expected, mask_value, first, second, loc=loc))
     return _vector_where(mask, x, y, loc=loc)
 
 
@@ -13314,10 +15463,10 @@ def histograms(
         Register-resident FREQUENCY or ACCUMULATE histogram.
 
         Parameters:
-        - `src` (`VectorSSA`): ``i8``/``ui8`` source register (256 lanes). Required.
-        - `dst` (`VectorSSA`): ``i16``/``ui16`` accumulator (128 lanes). Required.
-          Accumulates onto the prior ``dst`` value. For a fresh histogram, pass
-          ``tla.full(0, dtype=...)`` first.
+        - `src` (`VectorSSA`): `i8`/`ui8` source register (256 lanes). Required.
+        - `dst` (`VectorSSA`): `i16`/`ui16` accumulator (128 lanes). Required.
+          Accumulates onto the prior `dst` value. For a fresh histogram, pass
+          `tla.full(0, dtype=...)` first.
         - `params` (`HistogramsParams`): Required. Fields:
             - `mode` (`HistogramsBinType`): value-range slice / half-range (`BIN0` / `BIN1`; see tables below).
             - `type` (`HistogramsType`): `FREQUENCY` or `ACCUMULATE` (see tables below).
@@ -13327,7 +15476,7 @@ def histograms(
 
         | Value | Meaning |
         |---|---|
-        | `BIN0` | Low half / CDF slice for ``n ∈ [0, 127]`` |
+        | `BIN0` | Low half / CDF slice for `n ∈ [0, 127]` |
         | `BIN1` | High half / CDF slice (see mode × type table) |
 
         `HistogramsParams.type` values:
@@ -13337,19 +15486,19 @@ def histograms(
         | `FREQUENCY` | Per-value counts in one half-range |
         | `ACCUMULATE` | CDF over full u8, then split into halves |
 
-        Mode × type (masked ``src`` lanes only; result added onto prior
-        ``dst``). Comparisons treat each source element as an **unsigned
-        byte** (`u8`); an ``i8`` source is allowed but uses its underlying
-        byte (for example ``i8(-1)`` → 255):
+        Mode × type (masked `src` lanes only; result added onto prior
+        `dst`). Comparisons treat each source element as an **unsigned
+        byte** (`u8`); an `i8` source is allowed but uses its underlying
+        byte (for example `i8(-1)` → 255):
 
         | `type` \\ `mode` | `BIN0` | `BIN1` |
         |---|---|---|
-        | `FREQUENCY` | ``dst[v] += #{src == v}`` for ``v ∈ [0, 127]`` | ``dst[v - 128] += #{src == v}`` for ``v ∈ [128, 255]`` |
-        | `ACCUMULATE` | ``dst[n] += #{src <= n}`` for ``n ∈ [0, 127]`` | ``dst[n] += #{src <= 128 + n}`` for ``n ∈ [0, 127]`` (includes low-half inputs; **not** ``[128, 255]``-only) |
+        | `FREQUENCY` | `dst[v] += #{src == v}` for `v ∈ [0, 127]` | `dst[v - 128] += #{src == v}` for `v ∈ [128, 255]` |
+        | `ACCUMULATE` | `dst[n] += #{src <= n}` for `n ∈ [0, 127]` | `dst[n] += #{src <= 128 + n}` for `n ∈ [0, 127]` (includes low-half inputs; **not** `[128, 255]`-only) |
 
         Constraints:
         - Must be called inside `@tla.kernel` and `tla.vec.func()`.
-        - Under ``ACCUMULATE``, ``BIN1`` is a CDF prefix through ``128 + n``,
+        - Under `ACCUMULATE`, `BIN1` is a CDF prefix through `128 + n`,
           not a high-half-only bucket (see the mode × type table).
 
         Example:
@@ -13435,6 +15584,13 @@ def _emit_bitwise_unary(
     loc: mlir_ir.Location | None = None,
 ) -> MaskSSA | VectorSSA:
     operand_category = _category(operand)
+    if operand_category == "vector_ssa_x2":
+        _require_frontend_state(op_name)
+        _runtime._require_kernel_simd_region(op_name)
+        value = _as_value(operand)
+        _require_integer_vector_x2(op_name, value.type)
+        predicate = _vector_x2_mask_value(op_name, mask, value.type, position=1) if mask is not None else None
+        return VectorSSA(emitter(value.type, value, mask=predicate, loc=loc))
     expected = ("mask_ssa", "vector_ssa")
     if operand_category not in expected:
         _require_categories(op_name, "operand", operand, expected, 0)
@@ -13486,6 +15642,17 @@ def _emit_bitwise_binary(
 ) -> MaskSSA | VectorSSA:
     src0_category = _category(src0_reg)
     src1_category = _category(src1_reg)
+    if "vector_ssa_x2" in (src0_category, src1_category):
+        _require_frontend_state(op_name)
+        _runtime._require_kernel_simd_region(op_name)
+        _require_category(op_name, "src0_reg", src0_reg, "vector_ssa_x2", 0)
+        _require_category(op_name, "src1_reg", src1_reg, "vector_ssa_x2", 1)
+        lhs, rhs = _as_value(src0_reg), _as_value(src1_reg)
+        _require_integer_vector_x2(op_name, lhs.type)
+        if lhs.type != rhs.type:
+            _op_error(op_name, "double-VL operands must have identical types")
+        predicate = _vector_x2_mask_value(op_name, mask, lhs.type) if mask is not None else None
+        return VectorSSA(emitter(lhs.type, lhs, rhs, mask=predicate, loc=loc))
     expected = ("mask_ssa", "vector_ssa")
     if src0_category not in expected:
         _require_categories(op_name, "src0_reg", src0_reg, expected, 0)
@@ -13547,7 +15714,7 @@ def cmp(
 ) -> MaskSSA:
     """Directory: SIMD Vector Compute / Compare and Select
     Description:
-        Element-wise compare; returns a MaskSSA.
+        Compare operands element by element and return a `MaskSSA`.
 
         Parameters:
         - `lhs` (`VectorSSA`): Left-hand compare operand. Required.
@@ -13563,18 +15730,23 @@ def cmp(
           | `eq` | Equal |
           | `ne` | Not equal |
 
-        - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
+        - `mask` (`MaskSSA | None`): Execution mask. Enabled lanes are compared and disabled lanes return false.
+          Optional, default `None`, which enables all lanes.
 
         Constraints:
-        - Must be called inside a `@tla.kernel`-decorated kernel function.
-        - Must be called inside `tla.vec.func()`; `mode` must be a supported compare mnemonic.
-        - Element type must be one of f16/bf16/f32, i8/i16/i32/i64, or u8/u16/u32/u64.
-          Vector-vector and vector-scalar compares use the same element-type set.
+        - Call inside a SIMD vector region of a `@tla.kernel`-decorated function.
+        - Single-VL vector-vector and vector-scalar comparisons support f16/bf16/f32,
+          i8/i16/i32/i64, and u8/u16/u32/u64.
+        - For double-VL comparison, the left operand is a `VectorSSA[dtype, 2]` with
+          element type `tla.Int64` or `tla.UInt64`. The right operand can be a matching
+          double-VL vector, a scalar of the same element type, or an integer literal
+          within that type's range. The result and any explicit execution mask have 64 lanes.
 
         Example:
         ```python
-        with tla.vec.func(mode="simd"):
+        with tla.vec.func():
             m = tla.cmp(x_reg, y_reg, mode="lt")
+            matches = tla.cmp(lhs_vlx2, rhs_vlx2, mode="lt", mask=active)
         ```
     """
     mode = str(mode).lower()
@@ -13583,6 +15755,39 @@ def cmp(
             "cmp",
             f"mode must be one of {_MASK_CMP_MODES}; got {mode!r}",
         )
+    if _category(lhs) == "vector_ssa_x2" and _category(rhs) != "vector_ssa_x2":
+        _require_frontend_state("cmp")
+        _runtime._require_kernel_simd_region("cmp")
+        lhs_value = _as_value(lhs)
+        context = lhs_value.type.context
+        unsigned = lhs_value.type == TlaVectorSSAx2TypeDescriptor("u64").to_mlir_type(context)
+        scalar = _as_vector_scalar_numeric(rhs)
+        if scalar is None or (
+            scalar.dtype != ("u64" if unsigned else "i64") and not isinstance(_resolve_bound_value(rhs), int)
+        ):
+            _op_error("cmp", "double-VL operation requires a scalar matching the vector element type")
+        element_type = (
+            mlir_ir.IntegerType.get_unsigned(64, context=context)
+            if unsigned
+            else mlir_ir.IntegerType.get_signless(64, context=context)
+        )
+        rhs_value = _numeric_ir_value_for_element_type("cmp", scalar, element_type, normalize_unsigned=True, loc=loc)
+        result = TlaMaskSSATypeDescriptor(64).to_mlir_type(lhs_value.type.context)
+        mask_value = _vector_x2_mask_value("cmp", mask, lhs_value.type, position=3) if mask is not None else None
+        return MaskSSA(_tla_ops_gen.cmp(result, lhs_value, rhs_value, mode, mask=mask_value, loc=loc))
+
+    if _category(lhs) == "vector_ssa_x2" or _category(rhs) == "vector_ssa_x2":
+        _require_frontend_state("cmp")
+        _runtime._require_kernel_simd_region("cmp")
+        _require_category("cmp", "lhs", lhs, "vector_ssa_x2", 0)
+        _require_category("cmp", "rhs", rhs, "vector_ssa_x2", 1)
+        lhs_value, rhs_value = _as_value(lhs), _as_value(rhs)
+        if rhs_value.type != lhs_value.type:
+            _op_error("cmp", "VectorSSA[dtype, 2] operands must have identical types")
+        result = TlaMaskSSATypeDescriptor(64).to_mlir_type(lhs_value.type.context)
+        mask_value = _vector_x2_mask_value("cmp", mask, lhs_value.type, position=3) if mask is not None else None
+        return MaskSSA(_tla_ops_gen.cmp(result, lhs_value, rhs_value, mode, mask=mask_value, loc=loc))
+
     _require_category("cmp", "lhs", lhs, "vector_ssa", 0)
     rhs_category = _category(rhs)
     rhs_num = _as_vector_scalar_numeric(rhs)
@@ -13592,7 +15797,7 @@ def cmp(
             f"invalid argument 'rhs' (position 1): expected vector or scalar, got {_type_name(rhs)}",
         )
     if mask is not None:
-        _require_category("cmp", "mask", mask, "mask_ssa", 2)
+        _require_category("cmp", "mask", mask, "mask_ssa", 3)
     _require_frontend_state("cmp")
     _runtime._require_enclosing_region("cmp", "vec.func")
     lhs_value = _as_value(lhs)
@@ -13651,7 +15856,8 @@ def bitwise_and(
         - Vector operands accept `Bool`, signed or unsigned 8/16/32/64-bit integers,
           `f16/bf16/f32`, and packed FP4 pairs.
         - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
         Example:
         ```python
@@ -13693,7 +15899,8 @@ def bitwise_or(
         - Vector operands accept `Bool`, signed or unsigned 8/16/32/64-bit integers,
           `f16/bf16/f32`, and packed FP4 pairs.
         - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
         Example:
         ```python
@@ -13735,7 +15942,8 @@ def bitwise_xor(
         - Vector operands accept `Bool`, signed or unsigned 8/16/32/64-bit integers,
           `f16/bf16/f32`, and packed FP4 pairs.
         - `f4e2m1x2` / `f4e1m2x2` vectors carry one FP4 pair per lane; a `mask` selects whole pairs.
-        - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - A single-VL 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
+        - Double-VL `Int64` and `UInt64` use 64 lanes. An explicit execution mask has 64 lanes.
 
         Example:
         ```python
@@ -13818,58 +16026,88 @@ def gather(
     x: Tensor | VectorSSA,
     y: VectorSSA,
     *,
+    mode: GatherMode = GatherMode.ELEMENT,
     mask: MaskSSA | None = None,
+    length: _Sentinel | None = None,
     loc: mlir_ir.Location | None = None,
 ) -> VectorSSA:
     """Directory: SIMD Vector Compute / Discrete and Aggregate
     Description:
-        Gather vector values by indices from a UB tile or a register.
+        Gather elements or 32-byte blocks into a register.
 
-        Two forms:
+        `GatherMode.BLOCK` reads eight blocks from a UB tensor. The first
+        eight `UInt32` entries of `y` are byte offsets from the start of
+        the source view. Offsets may repeat or appear in any order. The
+        result is a full 256-byte register of the source dtype. Disabled
+        blocks are zero and retain their positions.
 
-        - **UB→Reg**: ``x`` is a UB ``Tensor``; ``y`` contains Int32 or UInt16 indices.
-          Optional ``mask``. With Int32 indices, the result's **logical valid lane count** is the
-          product of ``x``'s ``origin_shape`` (source tile view), **not** the
+        `GatherMode.ELEMENT` supports two single-VL forms by default:
+
+        - **UB→Reg**: `x` is a UB `Tensor`; `y` contains Int32 or UInt16 indices.
+          Optional `mask`. With Int32 indices, the result's **logical valid lane count** is the
+          product of `x`'s `origin_shape` (source tile view), **not** the
           index vector length. That count is not a Python-accessible
-          ``VectorSSA`` attribute. A dynamic ``origin_shape`` keeps a dynamic
-          valid width. Pass a logical ``tla.tile_view`` when only a prefix of
+          `VectorSSA` attribute. A dynamic `origin_shape` keeps a dynamic
+          valid width. Pass a logical `tla.tile_view` when only a prefix of
           a larger allocation should define that logical window.
           A UInt8 or UInt16 source with UInt16 indices returns 128 UInt16 lanes.
           UInt8 elements are zero-extended.
-        - **Reg→Reg**: ``x`` is ``VectorSSA``; ``y`` is an integer index
-          vector with the same element bit-width as ``x`` (``i8``/``u8``,
-          ``i16``/``u16``, or ``i32``/``u32``); ``result[i] = x[y[i] % VL]``.
-          ``y`` may have more valid lanes than ``x``; extra index lanes are
-          ignored and the result keeps ``x``'s logical valid lane count. No
-          ``mask``. Source element types include integer and
-          ``f16``/``bf16``/``f32`` (see Constraints).
+        - **Reg→Reg**: `x` is `VectorSSA`; `y` is an integer index
+          vector with the same element bit-width as `x` (`i8`/`u8`,
+          `i16`/`u16`, or `i32`/`u32`); `result[i] = x[y[i] % VL]`.
+          `y` may have more valid lanes than `x`; extra index lanes are
+          ignored and the result keeps `x`'s logical valid lane count. No
+          `mask`. Source element types include integer and
+          `f16`/`bf16`/`f32` (see Constraints).
 
         Parameters:
         - `x` (`Tensor | VectorSSA`): Source tile (UB) or source register. Required.
-        - `y` (`VectorSSA`): Index vector register. Required.
-        - `mask` (`MaskSSA | None`): Optional execution mask for UB→Reg only;
-          `None` means all lanes enabled. Optional, default `None`. An
-          explicit mask is checked against the **physical** mask lane count
-          for the result element type (for example ``f32`` → 64 lanes), not
-          against ``origin_shape`` product. Use
-          ``tla.create_mask(pattern=tla.mask.VL16, dtype=tla.Float32)`` to
+        - `y` (`VectorSSA`): Element indices or byte offsets. Required.
+        - `mode` (`GatherMode`): Gather granularity. Optional, default `GatherMode.ELEMENT`.
+        - `mask` (`MaskSSA | None`): UB reads only. Optional, default `None`
+          enables all elements or blocks. In block mode the first eight
+          predicates of `mask<64>` control one block each. For single-VL
+          element gathers, the mask is checked against the **physical** mask lane count
+          for the result element type (for example `f32` → 64 lanes), not
+          against `origin_shape` product. Use
+          `tla.create_mask(pattern=tla.mask.VL16, dtype=tla.Float32)` to
           enable the first 16 of those 64 lanes when
-          ``origin_shape=(16,)``.
+          `origin_shape=(16,)`.
+        - `length` (`None | tla.arch.VLx2`): Optional, default `None`.
+          Use `tla.arch.VLx2` in `GatherMode.ELEMENT` for double-VL gather.
 
         Constraints:
+        - Double-VL gather requires SIMD mode and a one-dimensional `Int64`
+          or `UInt64` UB tensor with stride 1. Indices must be a full
+          64-lane `VectorSSA[UInt32]` or a `VectorSSA[UInt64, 2]`. Only the
+          low 32 bits of each `UInt64` index are used. Each active index
+          must address an existing element relative to the start of the
+          source tile. The result always has 64 lanes of the source dtype,
+          and the source tile may contain more than 64 elements. An explicit
+          execution mask must have 64 lanes.
+        - A single-VL `Int64` or `UInt64` result from UB accepts a double-VL `UInt64` index pair.
+          It uses the low 32 bits of the first 32 index lanes and a 32-lane mask when supplied.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
         - Tensor source must reside in UB.
-        - UB→Reg: the logical valid lane count comes from ``x.origin_shape``.
-          When that product is static it must lie in
-          ``1 .. 256 / sizeof(element)`` (register capacity for the result
-          dtype); use ``tla.tile_view`` on a larger UB buffer to stay within
-          the limit. An omitted mask does not clip the gather to that logical
-          width (lowering uses an all-true mask). ``tla.tile_view`` alone sets
-          the logical window and does not replace an explicit prefix mask when
-          you need fewer active mask lanes.
+        - Block mode requires SIMD and a UB source of type i8/u8, i16/u16,
+          i32/u32, i64/u64, f16, bf16 or f32. The number of valid UInt32
+          offsets must be known at compile time and be at least 8. Offset
+          values may be computed at runtime. The view base and each active
+          offset must be 32-byte aligned. Each active block must fit in the
+          source buffer.
+        - Block mode requires a 1D or 2D source view. A 3D view is invalid
+          even when the batch size is 1. Supported layouts are `RowMajor`,
+          `ColumnMajor`, `VectorLayout`, `zN` and `zNUnAlign`.
+          `nZ` and `L0Clayout` are unsupported.
+        - For single-VL UB→Reg element gather with `Int32` or `UInt16` indices,
+          the static product of `x.origin_shape` must be in
+          `1 .. 256 / sizeof(source element)`. Use `tla.tile_view` to limit
+          the source view of a larger UB buffer. With `Int32` indices, this
+          product gives the logical result width. Omitting the mask enables
+          all physical lanes. Use an explicit prefix mask to activate fewer lanes.
         - For Reg→Reg, the index vector must have at least as many valid lanes
-          as ``x``; a wider index is allowed and its extra lanes are ignored.
+          as `x`; a wider index is allowed and its extra lanes are ignored.
 
         Example:
         ```python
@@ -13879,20 +16117,59 @@ def gather(
             m16 = tla.create_mask(pattern=tla.mask.VL16, dtype=tla.Float32)
             vals = tla.gather(x16, idx_i32, mask=m16)
             w_brc = tla.gather(w, idx_u16)  # Reg→Reg
+            m4 = tla.create_mask(pattern=tla.mask.VL4, dtype=tla.UInt32)
+            blocks = tla.gather(ub_f32, offsets_u32, mode=tla.GatherMode.BLOCK, mask=m4)
         ```
     """
-    _require_categories("gather", "x", x, ("tensor", "vector_ssa"), 0)
-    _require_category("gather", "y", y, "vector_ssa", 1)
-    _require_frontend_state("gather")
-    _runtime._require_enclosing_region("gather", "vec.func")
+    if not isinstance(mode, GatherMode):
+        _op_error("gather", f"invalid argument 'mode': expected GatherMode, got {_type_name(mode)}")
+    block = mode is GatherMode.BLOCK
+    if _is_double_vl(length, op_name="gather"):
+        if block:
+            _op_error("gather", "length=tla.arch.VLx2 requires GatherMode.ELEMENT")
+        _require_category("gather", "x", x, "tensor", 0)
+        _require_categories("gather", "y", y, ("vector_ssa", "vector_ssa_x2"), 1)
+        _require_frontend_state("gather")
+        _runtime._require_kernel_simd_region("gather")
+        source, indices = _as_value(x), _as_value(y)
+        desc = _tla_tensor_descriptor_from_type_or_value(source)
+        if desc.addrspace.lower() != "ub" or desc.element_type not in ("i64", "u64"):
+            _op_error("gather", "length=tla.arch.VLx2 requires an Int64 or UInt64 UB tensor")
+        if _category(y) == "vector_ssa_x2":
+            if indices.type != TlaVectorSSAx2TypeDescriptor("u64").to_mlir_type(indices.type.context):
+                _op_error("gather", "double-VL indices must have dtype UInt64")
+        else:
+            index_desc = _vector_ssa_type_for_mlir_value(indices)
+            if index_desc.element_type != "u32" or index_desc.valid_lanes != 64:
+                _op_error("gather", "single-VL indices must be a full UInt32 register")
+        result_type = TlaVectorSSAx2TypeDescriptor(desc.element_type).to_mlir_type(source.type.context)
+        mask_value = _vector_x2_mask_value("gather", mask, result_type) if mask is not None else None
+        return VectorSSA(_tla_ops_gen.gather(result_type, source, indices, mask=mask_value, loc=loc))
+
+    if block:
+        _require_category("gather", "x", x, "tensor", 0)
+        _runtime._require_kernel_simd_region("gather")
+    else:
+        _require_categories("gather", "x", x, ("tensor", "vector_ssa"), 0)
+        _require_frontend_state("gather")
+        _runtime._require_enclosing_region("gather", "vec.func")
     x_value = _as_value(x)
+    if not block and _category(x) == "tensor" and _category(y) == "vector_ssa_x2":
+        source = _tla_tensor_descriptor_from_type_or_value(x_value)
+        wide_indices = TlaVectorSSAx2TypeDescriptor("u64").to_mlir_type(x_value.type.context)
+        if source.addrspace.lower() != "ub" or source.element_type not in ("i64", "u64"):
+            _op_error("gather", "double-VL indices require a 64-bit integer UB source")
+        if _as_value(y).type != wide_indices:
+            _op_error("gather", "double-VL indices must have dtype UInt64")
+        y = pack(y, part=RegPart.LOW, loc=loc).bitcast(Int32, loc=loc)
+    _require_category("gather", "y", y, "vector_ssa", 1)
     y_value = _as_value(y)
     y_desc = _vector_ssa_type_for_mlir_value(y_value)
     if y_desc is None:
         _op_error("gather", "invalid argument 'y' (position 1)")
 
     # Reg→Reg: x is VectorSSA → bc vselr.
-    if _category(x) == "vector_ssa":
+    if not block and _category(x) == "vector_ssa":
         if mask is not None:
             _op_error("gather", "Reg→Reg gather does not support mask")
         x_desc = _vector_ssa_type_for_mlir_value(x_value)
@@ -13954,7 +16231,7 @@ def gather(
         )
         return VectorSSA(result)
 
-    # UB→Reg: x is a UB tensor → HIVMAVE vgather.
+    # Both UB modes accept the same source element types.
     x_desc = _tla_tensor_descriptor_from_type_or_value(x_value)
     if x_desc is None:
         _op_error("gather", "invalid argument 'x' (position 0)")
@@ -13997,106 +16274,71 @@ def gather(
         )
 
     index_type = y_desc.element_type.lower()
-    gather_u16 = index_type == "u16" and x_desc.element_type.lower() in {"u8", "u16"}
-    if index_type != "i32" and not gather_u16:
-        _op_error(
-            "gather",
-            f"invalid argument 'y' (position 1): gather indices must be i32, got {y_desc.element_type}",
-        )
+    if block:
+        if len(x_desc.origin_shape) == 3:
+            _op_error("gather", "block gather does not support batched source views")
+        if x_desc.layout_tag not in _LINEAR_LAYOUT_TOKENS and x_desc.layout_tag not in {"zN", "zNUnAlign"}:
+            _op_error("gather", f"block gather does not support source layout {x_desc.layout_tag}")
+        if y_desc.valid_lanes is None:
+            _op_error("gather", "block gather requires a statically known number of valid u32 byte offsets")
+        if index_type != "u32" or y_desc.valid_lanes < 8:
+            _op_error("gather", "block gather requires at least 8 valid u32 byte offsets")
+        result_desc = _full_vector_ssa_descriptor(x_desc.element_type)
+    else:
+        gather_u16 = index_type == "u16" and x_desc.element_type.lower() in {"u8", "u16"}
+        if index_type != "i32" and not gather_u16:
+            _op_error(
+                "gather",
+                f"invalid argument 'y' (position 1): gather indices must be i32, got {y_desc.element_type}",
+            )
+        # Validate the source window before selecting the fixed-width UInt16 result.
+        result_desc = _vector_ssa_type_from_tensor_descriptor(x_desc)
+        if gather_u16:
+            lanes = _vector_lane_count(2)
+            if y_desc.valid_lanes != lanes:
+                _op_error(
+                    "gather",
+                    f"invalid argument 'y' (position 1): u16-offset gather needs exactly "
+                    f"{lanes} valid index lanes, got {y_desc.valid_lanes}",
+                )
+            result_desc = TlaVectorSSATypeDescriptor(lanes, "u16")
     if mask is not None:
         _require_category("gather", "mask", mask, "mask_ssa", 2)
     mask_value = _as_value(mask) if mask is not None else None
-    result_desc = _vector_ssa_type_from_tensor_descriptor(x_desc)
-    if gather_u16:
-        lanes = _vector_lane_count(2)
-        if y_desc.valid_lanes != lanes:
-            _op_error(
-                "gather",
-                f"invalid argument 'y' (position 1): u16-offset gather needs exactly "
-                f"{lanes} valid index lanes, got {y_desc.valid_lanes}",
-            )
-        result_desc = TlaVectorSSATypeDescriptor(lanes, "u16")
     if mask_value is not None:
-        expected_mask = _mask_ssa_type_for_element_type(result_desc.element_type)
+        mask_dtype = "u32" if block else result_desc.element_type
+        expected_mask = _mask_ssa_type_for_element_type(mask_dtype)
         actual_mask = _mask_ssa_type_for_mlir_value(mask_value)
         if actual_mask.physical_lanes != expected_mask.physical_lanes:
             _op_error(
                 "gather",
                 f"mask has {actual_mask.physical_lanes} predicate lanes, expected "
-                f"{expected_mask.physical_lanes} for {result_desc.element_type} VectorSSA",
+                f"{expected_mask.physical_lanes} for {mask_dtype} VectorSSA",
             )
     result = _tla_ops_gen.gather(
         result_desc.to_mlir_type(x_value.type.context),
         x_value,
         y_value,
         mask=mask_value,
+        block=block,
         loc=loc,
     )
     return VectorSSA(result)
 
 
-@dsl_user_op
-def _arch_atomic_add_simt(
+def _simt_atomic_prepare(
+    op_name: str,
     ptr: Pointer,
-    value: Any,
+    supported: tuple[str, ...],
     *,
-    loc: mlir_ir.Location | None = None,
-) -> Numeric | None:
-    """Directory: System Variable Access / Architecture Helpers
-    Description:
-        Atomically add a scalar to the element `ptr` addresses
-        (`tla.arch.atomic_add(ptr, value)`).
-
-        The pointer carries the element type and address space, so the caller
-        computes the element address. `t.ptr` is the storage base, so
-        `t.ptr + i` addresses element `i` from the base; for a view, use
-        `t.ptr_with_coord + i` (the view's first element plus `i`) or
-        `t.ptr + element_offset`. Any pointer built with `tla.make_ptr` /
-        `tla.arch.get_dyn_ub` / `tla.allocate` is accepted too.
-
-        The read-modify-write is atomic, so any number of threads may target
-        the same element without losing an update. Typical uses are counters,
-        histogram bins and reduction accumulators.
-
-        Parameters:
-        - `ptr` (`Pointer`): Pointer to the element that is updated. Required.
-        - `value` (`Numeric | int | float | mlir.ir.Value`): Addend. A Python
-          literal is converted to the pointer's pointee type; a `Numeric` value
-          must match it exactly. Required.
-
-        Returns:
-        - The element's value before the update, as a `Numeric`, for every
-          supported type except `f16`/`bf16`: for those the hardware return
-          value is not the original element, so nothing is returned.
-        - When the return value is unused the compiler can emit the better
-          instruction for the 32-bit integer and floating-point types; the
-          64-bit forms have no such choice. Ignore it when only the accumulate
-          matters.
-
-        Constraints:
-        - Must be called inside a `@tla.kernel`-decorated kernel function.
-        - Only available inside `tla.vec.func(mode="simt")`.
-        - The pointer must be in `gm` or `ub`, and must be built inside the
-          region: from `tensor.ptr` / `tensor.ptr_with_coord` or
-          `tla.make_ptr`. A pointer value cannot be captured from outside the
-          region.
-        - Pointee type must be `i32`, `u32`, `i64`, `u64`, `f32`, `f16` or
-          `bf16`; the 64-bit types are only available in `gm`.
-
-        Example:
-        ```python
-        with tla.vec.func(mode="simt", thread_block_dim=256):
-            tid, _, _ = tla.arch.thread_idx()
-            tla.arch.atomic_add(gm_histogram.ptr + tid, 1.0)
-        ```
-    """
-    from .base_dsl.typing import as_numeric
-
-    _require_category("atomic_add", "ptr", ptr, "pointer", 0)
-    _require_frontend_state("atomic_add")
+    loc: mlir_ir.Location | None,
+) -> tuple[Any, mlir_ir.Type, str]:
+    """Validate the pointer operand shared by the SIMT atomic read-modify-writes."""
+    _require_category(op_name, "ptr", ptr, "pointer", 0)
+    _require_frontend_state(op_name)
     if not _runtime._in_simt_vec_func():
         _op_error(
-            "atomic_add",
+            op_name,
             "is only available inside a tla.vec.func with mode='simt'",
         )
 
@@ -14105,7 +16347,7 @@ def _arch_atomic_add_simt(
     addrspace = ptr_ty.addrspace.lower()
     if addrspace not in ("gm", "ub"):
         _op_error(
-            "atomic_add",
+            op_name,
             f"invalid argument 'ptr' (position 0): expected a gm or ub pointer, got {addrspace}",
         )
 
@@ -14115,110 +16357,170 @@ def _arch_atomic_add_simt(
         element_token = ("u" if integer_type.is_unsigned else "i") + str(integer_type.width)
     else:
         element_token = str(elem_type)
-    supported = ("i32", "u32", "i64", "u64", "f32", "f16", "bf16")
     if element_token not in supported:
         _op_error(
-            "atomic_add",
+            op_name,
             f"unsupported pointee type {element_token}; supported types are {', '.join(supported)}",
         )
     # The atom unit's 64-bit forms exist only for GM.
     if element_token in ("i64", "u64") and addrspace != "gm":
+        op_label = op_name.removeprefix("atomic_")
         _op_error(
-            "atomic_add",
-            f"invalid argument 'ptr' (position 0): 64-bit atomic add is only supported on gm pointers, got {addrspace}",
+            op_name,
+            f"invalid argument 'ptr' (position 0): 64-bit atomic {op_label} is only supported on gm pointers, got {addrspace}",
         )
+    return p, elem_type, element_token
 
-    def _atomic_addend(literal):
-        """``arith.constant`` of the pointee type for a host scalar literal.
 
-        arith only carries signless integers, so an unsigned pointee gets a
-        signless constant of the same width and the cast below lifts it back.
-        The literal is range-checked against the unsigned bounds here.
-        """
-        if mlir_ir.IntegerType.isinstance(elem_type):
-            integer_type = mlir_ir.IntegerType(elem_type)
-            if integer_type.is_unsigned:
-                if isinstance(literal, float) and not literal.is_integer():
-                    _op_error(
-                        "atomic_add",
-                        f"invalid argument 'value' (position 1): expected integer "
-                        f"scalar for {elem_type}, got {literal!r}",
-                    )
-                width = int(integer_type.width)
-                number = int(literal)
-                if not 0 <= number <= 2**width - 1:
-                    _op_error(
-                        "atomic_add",
-                        f"invalid argument 'value' (position 1): integer scalar "
-                        f"{number} out of range for {elem_type} (valid range "
-                        f"[0, {2**width - 1}])",
-                    )
-                signless = mlir_ir.IntegerType.get_signless(width)
-                # arith constants are signless: the same bits read as two's
-                # complement. A uint64 literal past 2**63 therefore arrives as
-                # its negative bit pattern, not as an out-of-range attribute.
-                bits = number - (1 << width) if number >= 1 << (width - 1) else number
-                return mlir_ir.Operation.create(
-                    "arith.constant",
-                    results=[signless],
-                    attributes={"value": mlir_ir.IntegerAttr.get(signless, bits)},
-                    loc=loc,
-                ).results[0]
-        return _scalar_constant_for_element_type("atomic_add", literal, elem_type, loc=loc)
+def _simt_atomic_literal(
+    op_name: str,
+    elem_type: mlir_ir.Type,
+    literal: int | float,
+    argument: str,
+    position: int,
+    *,
+    loc: mlir_ir.Location | None,
+) -> mlir_ir.Value:
+    """``arith.constant`` of the pointee type for a host scalar literal.
 
-    resolved = _resolve_bound_value(value)
-    if isinstance(resolved, (int, float)) and not isinstance(resolved, bool):
-        add_value = _atomic_addend(resolved)
-    else:
-        try:
-            if isinstance(resolved, Numeric):
-                num = resolved
-            elif isinstance(resolved, mlir_ir.Value):
-                num = as_numeric(resolved)
-            elif isinstance(value, Numeric):
-                num = value
-            elif isinstance(value, mlir_ir.Value):
-                num = as_numeric(value)
-            else:
-                raise TypeError(type(value).__name__)
-        except (TypeError, ValueError, KeyError):
+    The literal is range-checked against the pointee bounds here, then emitted
+    through the shared integer/float literal helpers. Unsigned pointees carry a
+    signless constant of the same width and the bridge below lifts it back.
+    """
+    if isinstance(literal, bool):
+        _op_error(
+            op_name,
+            f"invalid argument '{argument}' (position {position}): expected scalar, got {_type_name(literal)}",
+        )
+    if mlir_ir.IntegerType.isinstance(elem_type):
+        if isinstance(literal, float) and not literal.is_integer():
             _op_error(
-                "atomic_add",
-                f"invalid argument 'value' (position 1): expected Numeric or scalar literal, got {_type_name(value)}",
+                op_name,
+                f"invalid argument '{argument}' (position {position}): expected integer "
+                f"scalar for {elem_type}, got {literal!r}",
             )
-        dest_cls = Numeric.from_mlir_type(elem_type)
-        if not isinstance(num, dest_cls):
-            _op_error(
-                "atomic_add",
-                f"type mismatch, atomic_add {type(num).dtype} to a pointer whose "
-                f"pointee is {dest_cls.dtype}; cast explicitly with "
-                f".to({dest_cls.__name__}) before atomic_add",
-            )
-        if isinstance(num.value, (bool, int, float)):
-            add_value = _atomic_addend(num.value)
+        integer_type = mlir_ir.IntegerType(elem_type)
+        int_value = int(literal)
+        width = int(integer_type.width)
+        if integer_type.is_unsigned or width == 1:
+            lo, hi = 0, 2**width - 1
         else:
-            add_value = num.ir_value(loc=loc)
-    # A ui32/ui64 pointer's op operand is the unsigned type; the conversion
-    # helpers produce the signless one.
+            lo, hi = -(2 ** (width - 1)), 2 ** (width - 1) - 1
+        if not lo <= int_value <= hi:
+            _op_error(
+                op_name,
+                f"invalid argument '{argument}' (position {position}): integer scalar "
+                f"{int_value} out of range for {elem_type} (valid range [{lo}, {hi}])",
+            )
+        return _emit_integer_literal(elem_type, int_value, normalize_unsigned=True, loc=loc)
+    if (
+        mlir_ir.F16Type.isinstance(elem_type)
+        or mlir_ir.F32Type.isinstance(elem_type)
+        or mlir_ir.F64Type.isinstance(elem_type)
+        or mlir_ir.BF16Type.isinstance(elem_type)
+        or isinstance(elem_type, mlir_ir.Float8E4M3FNType)
+        or isinstance(elem_type, mlir_ir.Float8E5M2Type)
+    ):
+        return mlir_ir.Operation.create(
+            "arith.constant",
+            results=[elem_type],
+            attributes={"value": _float_literal_attr(elem_type, float(literal))},
+            loc=loc,
+        ).results[0]
+    _op_error(
+        op_name,
+        f"invalid argument '{argument}' (position {position}): unsupported scalar literal for {elem_type}",
+    )
+
+
+def _simt_atomic_operand(
+    op_name: str,
+    elem_type: mlir_ir.Type,
+    operand: Any,
+    argument: str,
+    position: int,
+    *,
+    loc: mlir_ir.Location | None,
+) -> mlir_ir.Value:
+    """Coerce a scalar literal or ``Numeric`` operand to the pointer's pointee type."""
+    resolved = _resolve_bound_value(operand)
+    if isinstance(resolved, (int, float)) and not isinstance(resolved, bool):
+        return _simt_atomic_literal(op_name, elem_type, resolved, argument, position, loc=loc)
+    try:
+        if isinstance(resolved, Numeric):
+            num = resolved
+        elif isinstance(resolved, mlir_ir.Value):
+            num = as_numeric(resolved)
+        elif isinstance(operand, Numeric):
+            num = operand
+        elif isinstance(operand, mlir_ir.Value):
+            num = as_numeric(operand)
+        else:
+            raise TypeError(type(operand).__name__)
+    except (TypeError, ValueError, KeyError):
+        _op_error(
+            op_name,
+            f"invalid argument '{argument}' (position {position}): expected Numeric or scalar literal, got {_type_name(operand)}",
+        )
+    dest_cls = Numeric.from_mlir_type(elem_type)
+    if not isinstance(num, dest_cls):
+        _op_error(
+            op_name,
+            f"type mismatch, {op_name} {argument} has type {type(num).dtype} but the pointer whose "
+            f"pointee is {dest_cls.dtype}; cast explicitly with "
+            f".to({dest_cls.__name__}) before {op_name}",
+        )
+    if isinstance(num.value, (bool, int, float)):
+        return _simt_atomic_literal(op_name, elem_type, num.value, argument, position, loc=loc)
+    return num.ir_value(loc=loc)
+
+
+def _simt_atomic_bridge_operand(
+    elem_type: mlir_ir.Type,
+    operand: mlir_ir.Value,
+    *,
+    loc: mlir_ir.Location | None,
+) -> mlir_ir.Value:
+    """Lift a signless constant to the ui32/ui64 op operand type."""
     if (
         mlir_ir.IntegerType.isinstance(elem_type)
         and mlir_ir.IntegerType(elem_type).is_unsigned
-        and add_value.type == mlir_ir.IntegerType.get_signless(mlir_ir.IntegerType(elem_type).width)
+        and operand.type == mlir_ir.IntegerType.get_signless(mlir_ir.IntegerType(elem_type).width)
     ):
-        add_value = mlir_ir.Operation.create(
+        return mlir_ir.Operation.create(
             "builtin.unrealized_conversion_cast",
-            operands=[add_value],
+            operands=[operand],
             results=[elem_type],
             loc=loc,
         ).results[0]
-    if str(add_value.type) != str(elem_type):
-        raise TlaLoweringError(f"tla.atomic_add value type mismatch: expected {elem_type}, got {add_value.type}")
-    old_value = _tla_ops_gen.simt_atomic_add(elem_type, p.value, add_value, loc=loc)
+    return operand
+
+
+def _simt_atomic_check_operand_type(
+    op_name: str,
+    elem_type: mlir_ir.Type,
+    operand: mlir_ir.Value,
+    argument: str,
+) -> None:
+    if str(operand.type) != str(elem_type):
+        raise TlaLoweringError(f"tla.{op_name} {argument} type mismatch: expected {elem_type}, got {operand.type}")
+
+
+def _simt_atomic_finish(
+    op_name: str,
+    elem_type: mlir_ir.Type,
+    old_value: Any,
+    element_token: str,
+    *,
+    return_none_types: tuple[str, ...] = (),
+    loc: mlir_ir.Location | None,
+) -> Numeric | None:
+    """Check the atom result and bridge an unsigned result back to ``Numeric``."""
     if str(old_value.type) != str(elem_type):
-        raise TlaLoweringError(f"tla.atomic_add result type mismatch: expected {elem_type}, got {old_value.type}")
+        raise TlaLoweringError(f"tla.{op_name} result type mismatch: expected {elem_type}, got {old_value.type}")
     # f16/bf16: the hardware return value is not the original element, so the
     # API returns nothing rather than hand out an unusable value.
-    if element_token in ("f16", "bf16"):
+    if element_token in return_none_types:
         return None
     dtype = Numeric.from_mlir_type(elem_type)
     if dtype.is_integer and not dtype.signed:
@@ -14229,6 +16531,153 @@ def _arch_atomic_add_simt(
             loc=loc,
         ).results[0]
     return dtype(old_value)
+
+
+_RMW_ATOMIC_TOKENS = ("i32", "u32", "i64", "u64", "f32", "f16", "bf16")
+_CAS_ATOMIC_TOKENS = ("i32", "u32", "i64", "u64", "f32")
+_OR_ATOMIC_TOKENS = ("i32", "u32", "i64", "u64")
+
+
+def _arch_atomic_add_simt(
+    ptr: Pointer,
+    value: Any,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Numeric | None:
+    """Per-thread atomic add from the SIMT entry of `tla.arch.atomic_add`."""
+    p, elem_type, element_token = _simt_atomic_prepare("atomic_add", ptr, _RMW_ATOMIC_TOKENS, loc=loc)
+    add_value = _simt_atomic_bridge_operand(
+        elem_type,
+        _simt_atomic_operand("atomic_add", elem_type, value, "value", 1, loc=loc),
+        loc=loc,
+    )
+    _simt_atomic_check_operand_type("atomic_add", elem_type, add_value, "value")
+    old_value = _tla_ops_gen.simt_atomic_add(elem_type, p.value, add_value, loc=loc)
+    return _simt_atomic_finish(
+        "atomic_add",
+        elem_type,
+        old_value,
+        element_token,
+        return_none_types=("f16", "bf16"),
+        loc=loc,
+    )
+
+
+def _arch_atomic_sub_simt(
+    ptr: Pointer,
+    value: Any,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Numeric | None:
+    """Per-thread atomic subtract from the SIMT entry of `tla.arch.atomic_sub`."""
+    p, elem_type, element_token = _simt_atomic_prepare("atomic_sub", ptr, _RMW_ATOMIC_TOKENS, loc=loc)
+    sub_value = _simt_atomic_bridge_operand(
+        elem_type,
+        _simt_atomic_operand("atomic_sub", elem_type, value, "value", 1, loc=loc),
+        loc=loc,
+    )
+    _simt_atomic_check_operand_type("atomic_sub", elem_type, sub_value, "value")
+    old_value = _tla_ops_gen.simt_atomic_sub(elem_type, p.value, sub_value, loc=loc)
+    return _simt_atomic_finish(
+        "atomic_sub",
+        elem_type,
+        old_value,
+        element_token,
+        return_none_types=("f16", "bf16"),
+        loc=loc,
+    )
+
+
+def _arch_atomic_max_simt(
+    ptr: Pointer,
+    value: Any,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Numeric | None:
+    """Per-thread atomic maximum from the SIMT entry of `tla.arch.atomic_max`."""
+    p, elem_type, element_token = _simt_atomic_prepare("atomic_max", ptr, _RMW_ATOMIC_TOKENS, loc=loc)
+    max_value = _simt_atomic_bridge_operand(
+        elem_type,
+        _simt_atomic_operand("atomic_max", elem_type, value, "value", 1, loc=loc),
+        loc=loc,
+    )
+    _simt_atomic_check_operand_type("atomic_max", elem_type, max_value, "value")
+    old_value = _tla_ops_gen.simt_atomic_max(elem_type, p.value, max_value, loc=loc)
+    return _simt_atomic_finish(
+        "atomic_max",
+        elem_type,
+        old_value,
+        element_token,
+        return_none_types=("f16", "bf16"),
+        loc=loc,
+    )
+
+
+def _arch_atomic_cas_simt(
+    ptr: Pointer,
+    compare: Any,
+    value: Any,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Numeric:
+    """Per-thread atomic compare-and-swap from the SIMT entry of `tla.arch.atomic_cas`."""
+    p, elem_type, element_token = _simt_atomic_prepare("atomic_cas", ptr, _CAS_ATOMIC_TOKENS, loc=loc)
+    compare_value = _simt_atomic_bridge_operand(
+        elem_type,
+        _simt_atomic_operand("atomic_cas", elem_type, compare, "compare", 1, loc=loc),
+        loc=loc,
+    )
+    value_value = _simt_atomic_bridge_operand(
+        elem_type,
+        _simt_atomic_operand("atomic_cas", elem_type, value, "value", 2, loc=loc),
+        loc=loc,
+    )
+    _simt_atomic_check_operand_type("atomic_cas", elem_type, compare_value, "compare")
+    _simt_atomic_check_operand_type("atomic_cas", elem_type, value_value, "value")
+    old_value = _tla_ops_gen.simt_atomic_cas(elem_type, p.value, compare_value, value_value, loc=loc)
+    return _simt_atomic_finish(
+        "atomic_cas",
+        elem_type,
+        old_value,
+        element_token,
+        loc=loc,
+    )
+
+
+def _arch_atomic_or_simt(
+    ptr: Pointer,
+    value: Any,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Numeric:
+    """Per-thread atomic bitwise OR from the SIMT entry of `tla.arch.atomic_or`."""
+    p, elem_type, element_token = _simt_atomic_prepare("atomic_or", ptr, _OR_ATOMIC_TOKENS, loc=loc)
+    or_value = _simt_atomic_bridge_operand(
+        elem_type,
+        _simt_atomic_operand("atomic_or", elem_type, value, "value", 1, loc=loc),
+        loc=loc,
+    )
+    _simt_atomic_check_operand_type("atomic_or", elem_type, or_value, "value")
+    old_value = _tla_ops_gen.simt_atomic_or(elem_type, p.value, or_value, loc=loc)
+    return _simt_atomic_finish("atomic_or", elem_type, old_value, element_token, loc=loc)
+
+
+def _arch_atomic_exch_simt(
+    ptr: Pointer,
+    value: Any,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Numeric:
+    """Per-thread atomic exchange from the SIMT entry of `tla.arch.atomic_exch`."""
+    p, elem_type, element_token = _simt_atomic_prepare("atomic_exch", ptr, _CAS_ATOMIC_TOKENS, loc=loc)
+    exch_value = _simt_atomic_bridge_operand(
+        elem_type,
+        _simt_atomic_operand("atomic_exch", elem_type, value, "value", 1, loc=loc),
+        loc=loc,
+    )
+    _simt_atomic_check_operand_type("atomic_exch", elem_type, exch_value, "value")
+    old_value = _tla_ops_gen.simt_atomic_exch(elem_type, p.value, exch_value, loc=loc)
+    return _simt_atomic_finish("atomic_exch", elem_type, old_value, element_token, loc=loc)
 
 
 @dsl_user_op
@@ -14248,28 +16697,39 @@ def scatter(
         it writes `src[2*j]` instead. Offsets are not scaled by the layout.
 
         Parameters:
-        - `dst` (`Tensor`): UB destination with the same dtype as `src`.
-        - `src` (`VectorSSA`): One register of i8/u8/i16/u16/i32/u32/
-          i64/u64/f16/bf16/f32 values.
-        - `indices` (`VectorSSA`): Unsigned element offsets: u16 for 8/16-bit
-          data, u32 for 32-bit data, and u32 or u64 for 64-bit data.
-        - `mask` (`MaskSSA | None`): Predicate with 128 lanes for 8/16-bit
-          data, 64 for 32-bit, or 32 for 64-bit. `None` enables all lanes;
-          masked-off destination elements retain their values.
+        - `dst` (`Tensor`): UB destination with the same dtype as `src`. A double-VL
+          source requires a rank-1 destination with unit stride.
+        - `src` (`VectorSSA`): Single-VL register of i8/u8/i16/u16/i32/u32/
+          i64/u64/f16/bf16/f32 values, or double-VL register pair of 64 `Int64`
+          or `UInt64` values.
+        - `indices` (`VectorSSA`): Unsigned element offsets. For a single-VL
+          source, use `UInt16` for 8- or 16-bit data, `UInt32` for 32-bit data,
+          and `UInt32` or `UInt64` for 64-bit data. Single-VL 64-bit data
+          also accepts a double-VL `UInt64` index register pair.
+          For a double-VL source, use a full single-VL `UInt32` register or a
+          double-VL `UInt64` register pair. `UInt64` indices use only their low 32 bits.
+        - `mask` (`MaskSSA | None`): For a single-VL source, use 128 lanes for
+          8- or 16-bit data, 64 for 32-bit data, and 32 for 64-bit data. For a
+          double-VL source, use 64 lanes. `None` enables all lanes. Masked-off
+          destination elements retain their values.
 
         Constraints:
         - Call inside `@tla.kernel` and `tla.vec.func(mode="simd")`.
-        - The caller must ensure a 32-byte-aligned destination base and unique
-          enabled indices within the destination allocation.
-        - Source and indices each occupy one 256-byte register. Indices must
-          cover all valid source lanes, or ceil(valid_lanes / 2) for 8-bit data.
-        - For 64-bit data, only the first 32 u32 indices are used; u64 indices
-          use only their low 32 bits.
-        - `i64`/`u64` data can be staged between UB and registers with aligned,
-          full-width `DIST_NORM` loads and aligned `DIST_NORM` stores without
-          an explicit mask. GM/UB `RowMajor` copies are supported in both
-          directions, as are GM-to-UB `VectorLayout` copies. See the
-          `tla.copy` route table for copy constraints.
+        - The caller must ensure that the destination base is 32-byte aligned
+          and that enabled indices address distinct elements within the destination
+          allocation. For a double-VL source, enabled indices must be within the
+          destination tile and are relative to its start.
+        - For a single-VL source, indices must cover all valid source lanes, or
+          `ceil(valid_lanes / 2)` for 8-bit data. Single-VL 64-bit data uses
+          at most the first 32 indices, including with a double-VL `UInt64`
+          index register pair.
+        - For `i64`/`u64` data, use aligned, full-width `DIST_NORM` loads.
+          An aligned `DIST_NORM` store can omit the mask for single-VL data.
+          Double-VL `Tensor.store` requires an explicit 64-lane `MaskSSA`.
+          `tla.scatter` accepts an omitted mask for either width.
+        - GM/UB `RowMajor` copies are supported in both directions, as are
+          GM-to-UB `VectorLayout` copies. See the `tla.copy` route table for
+          copy constraints.
 
         Example:
         ```python
@@ -14280,14 +16740,32 @@ def scatter(
     """
     _runtime._require_kernel_simd_region("scatter")
     _require_category("scatter", "dst", dst, "tensor", 0)
+    if _category(src) == "vector_ssa_x2":
+        _require_categories("scatter", "indices", indices, ("vector_ssa", "vector_ssa_x2"), 2)
+        dst_value, src_value, index_value = _as_value(dst), _as_value(src), _as_value(indices)
+        dest = _tla_tensor_descriptor_from_type_or_value(dst_value)
+        if dest.addrspace.lower() != "ub" or dest.element_type not in ("i64", "u64"):
+            _op_error("scatter", "double-VL scatter requires an Int64 or UInt64 UB destination")
+        if src_value.type != TlaVectorSSAx2TypeDescriptor(dest.element_type).to_mlir_type(src_value.type.context):
+            _op_error("scatter", "src and dst element types must match")
+        if _category(indices) == "vector_ssa_x2":
+            if index_value.type != TlaVectorSSAx2TypeDescriptor("u64").to_mlir_type(index_value.type.context):
+                _op_error("scatter", "double-VL indices must have dtype UInt64")
+        else:
+            index_desc = _vector_ssa_type_for_mlir_value(index_value)
+            if index_desc.element_type != "u32" or index_desc.valid_lanes != 64:
+                _op_error("scatter", "single-VL indices must be a full UInt32 register")
+        mask_value = _vector_x2_mask_value("scatter", mask, src_value.type, position=3) if mask is not None else None
+        _tla_ops_gen.scatter(dst_value, src_value, index_value, mask=mask_value, loc=loc)
+        return
+
     _require_category("scatter", "src", src, "vector_ssa", 1)
-    _require_category("scatter", "indices", indices, "vector_ssa", 2)
+    _require_categories("scatter", "indices", indices, ("vector_ssa", "vector_ssa_x2"), 2)
     dst_value = _as_value(dst)
     src_value = _as_value(src)
     indices_value = _as_value(indices)
     dst_desc = _tla_tensor_descriptor_from_type_or_value(dst_value)
     src_desc = _vector_ssa_type_for_mlir_value(src_value)
-    indices_desc = _vector_ssa_type_for_mlir_value(indices_value)
     if dst_desc is None:
         _op_error("scatter", "invalid argument 'dst' (position 0)")
     if dst_desc.addrspace.lower() != "ub":
@@ -14314,22 +16792,31 @@ def scatter(
             f"src and dst element types must match, got {src_desc.element_type} and {dst_desc.element_type}",
         )
     element_bytes = dtype_size_bytes(src_token)
-    index_types = {1: ("u16",), 2: ("u16",), 4: ("u32",), 8: ("u32", "u64")}
-    if indices_desc.element_type.lower() not in index_types[element_bytes]:
-        _op_error(
-            "scatter",
-            f"indices must have native unsigned element type "
-            f"{' or '.join(index_types[element_bytes])} for {src_token} data, "
-            f"got {indices_desc.element_type}",
-        )
-    if src_desc.valid_lanes is not None and indices_desc.valid_lanes is not None:
-        scatter_lanes = (src_desc.valid_lanes + 1) // 2 if element_bytes == 1 else src_desc.valid_lanes
-        if indices_desc.valid_lanes < scatter_lanes:
+    if _category(indices) == "vector_ssa_x2":
+        expected = TlaVectorSSAx2TypeDescriptor("u64").to_mlir_type(indices_value.type.context)
+        if element_bytes != 8 or indices_value.type != expected:
             _op_error(
                 "scatter",
-                f"indices has {indices_desc.valid_lanes} valid lanes, but src "
-                f"requires at least {scatter_lanes} scatter indices",
+                "double-VL indices must have dtype UInt64 and require Int64 or UInt64 data",
             )
+    else:
+        indices_desc = _vector_ssa_type_for_mlir_value(indices_value)
+        index_types = {1: ("u16",), 2: ("u16",), 4: ("u32",), 8: ("u32", "u64")}
+        if indices_desc.element_type.lower() not in index_types[element_bytes]:
+            _op_error(
+                "scatter",
+                f"indices must have native unsigned element type "
+                f"{' or '.join(index_types[element_bytes])} for {src_token} data, "
+                f"got {indices_desc.element_type}",
+            )
+        if src_desc.valid_lanes is not None and indices_desc.valid_lanes is not None:
+            scatter_lanes = (src_desc.valid_lanes + 1) // 2 if element_bytes == 1 else src_desc.valid_lanes
+            if indices_desc.valid_lanes < scatter_lanes:
+                _op_error(
+                    "scatter",
+                    f"indices has {indices_desc.valid_lanes} valid lanes, but src "
+                    f"requires at least {scatter_lanes} scatter indices",
+                )
     mask_value = None
     if mask is not None:
         _require_category("scatter", "mask", mask, "mask_ssa", 3)
@@ -14553,12 +17040,12 @@ def arch_dcache_prefetch(address: Pointer, byte_offset: int | Int16 | Int64 = 0,
 
 # --- scalar dcache maintenance --------------------------------------------
 #
-# These three run on the issuing core's own scalar unit, so each is available on
-# AIC and AIV alike. What they share is a placement rule: the core that issues
-# the maintenance is the core whose cache it affects, so the op has to sit in a
-# region that names one. A kernel body outside both regions does not: in a mixed
-# kernel it is duplicated into the AIC and the AIV function, which would mean
-# two cache operations where the source asked for one.
+# Non-UB cache maintenance runs on the issuing core's own scalar unit on AIC and
+# AIV; UB-addressed cache maintenance is AIV-only. What they share is a placement
+# rule: the core that issues the maintenance is the core whose cache it affects, so the op has to sit
+# in a region that names one. A kernel body outside both regions does not: in a
+# mixed kernel it is duplicated into the AIC and the AIV function, which would
+# mean two cache operations where the source asked for one.
 def _require_core_region(op_name: str) -> None:
     if _runtime._has_enclosing_region("vec.func"):
         _op_error(
@@ -14580,10 +17067,11 @@ def arch_dcci_cacheline(address: Pointer, *, loc: mlir_ir.Location | None = None
     Description:
         Clean and invalidate the one dcache line that holds `address`.
 
-        The line is written back to global memory and then marked invalid, so a
-        later scalar read of it reloads from memory. Exactly one line is
-        affected -- the line that holds `address` -- and `address` need not be
-        line-aligned. How much of a range a single operation covers is not
+        For a GM pointer, the line is written back to global memory; for a UB
+        pointer, it is written back to UB. The line is then marked invalid, so a
+        later scalar read of it reloads from the corresponding memory. Exactly one
+        line is affected -- the line that holds `address` -- and `address` need not
+        be line-aligned. How much of a range a single operation covers is not
         specified here: to maintain more than one line, issue one call per
         address or use `tla.arch.dcci_cachelines`.
 
@@ -14593,7 +17081,7 @@ def arch_dcci_cacheline(address: Pointer, *, loc: mlir_ir.Location | None = None
         operation use `tla.arch.dcci_cachelines`.
 
         Parameters:
-        - `address` (`Pointer`): GM pointer to the data whose line is
+        - `address` (`Pointer`): GM or UB pointer to the data whose line is
           maintained. Required. The line maintained is the one holding this
           address, whatever produced the pointer.
 
@@ -14607,8 +17095,14 @@ def arch_dcci_cacheline(address: Pointer, *, loc: mlir_ir.Location | None = None
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be inside `tla.cube()` or `tla.vector()`, and outside
           `tla.vec.func`.
-        - `address` must be a `Pointer` in the `gm` address space. A UB-addressed
-          line is a different native operation and is not available here.
+        - GM-addressed cache maintenance is available on AIC and AIV.
+          UB-addressed cache maintenance is AIV-only and must be inside
+          `tla.vector()`.
+        - Before UB-addressed cache maintenance, enable UB dcache explicitly with
+          `tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))`.
+        - After UB-addressed cache maintenance, call
+          `tla.data_sync_barrier(tla.params.DsbTarget.UB)` before a dependent
+          scalar read, so the read waits for cache maintenance to complete.
         - Ascend 950 (arch 3510).
 
         Example:
@@ -14619,6 +17113,10 @@ def arch_dcci_cacheline(address: Pointer, *, loc: mlir_ir.Location | None = None
             # A view's first element, addressed explicitly.
             tile = tla.tile_view(out, tla.make_shape(8), tla.make_coord(3))
             tla.arch.dcci_cacheline(tile.ptr + 3 * 8)
+            tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))
+            tla.arch.dcci_cacheline(ub.ptr)
+            tla.data_sync_barrier(tla.params.DsbTarget.UB)
+            value = ub[0]
         ```
     """
     name = "arch.dcci_cacheline"
@@ -14626,10 +17124,15 @@ def arch_dcci_cacheline(address: Pointer, *, loc: mlir_ir.Location | None = None
     _require_core_region(name)
     _require_category(name, "address", address, "pointer", 0)
     ptr = _coerce_pointer_arg(address)
-    if ptr.addrspace is not AddressSpace.gm:
-        _op_error(name, f"expected a gm pointer, got {ptr.addrspace}")
+    if ptr.addrspace not in (AddressSpace.gm, AddressSpace.ub):
+        _op_error(name, f"expected a gm or ub pointer, got {ptr.addrspace}")
+    if ptr.addrspace is AddressSpace.ub and not _runtime._has_enclosing_region("vector"):
+        _op_error(name, "UB DCCI is AIV-only and must be inside tla.vector()")
     byte_address = _tla_ops_gen.ptrtoint(mlir_ir.IntegerType.get_signless(64), ptr.value, loc=loc)
-    _tla_ops_gen.arch_dcci_cacheline(byte_address, loc=loc)
+    if ptr.addrspace is AddressSpace.gm:
+        _tla_ops_gen.arch_dcci_cacheline(byte_address, loc=loc)
+    else:
+        _tla_ops_gen.arch_dcci_ub_cacheline(byte_address, loc=loc)
 
 
 @dsl_user_op
@@ -14645,7 +17148,8 @@ def arch_dcci_cachelines(target: Any = None, *, loc: mlir_ir.Location | None = N
         `tla.params.DcciTarget` selects it. `ALL` is this core's whole dcache,
         `GM_L2` the lines holding GM addresses (native OUT), and `ST_ATOMIC` the
         lines used by scalar atomic stores, which is the domain the documented
-        atomic saturation transition asks for.
+        atomic saturation transition asks for. `UB` cleans and invalidates every
+        valid cache line holding a UB address on the current AIV.
 
         Like `tla.arch.dcci_cacheline` this is cache maintenance only: it is not
         a pipe barrier and not cross-core synchronization, and `GM_L2` does not
@@ -14660,8 +17164,12 @@ def arch_dcci_cachelines(target: Any = None, *, loc: mlir_ir.Location | None = N
         - Must be inside `tla.cube()` or `tla.vector()`, and outside
           `tla.vec.func`.
         - `target` is compile-time; no address or line count is accepted.
-        - `DcciTarget.UB` is rejected: the native whole-UB form is AIV-only and
-          depends on UB dcache being enabled through CTRL[49].
+        - `DcciTarget.UB` is AIV-only and must be inside `tla.vector()`. Before
+          this operation, enable UB dcache explicitly with
+          `tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))`.
+        - After UB-addressed cache maintenance, call
+          `tla.data_sync_barrier(tla.params.DsbTarget.UB)` before a dependent
+          scalar read, so the read waits for cache maintenance to complete.
         - Ascend 950 (arch 3510).
 
         Example:
@@ -14669,6 +17177,10 @@ def arch_dcci_cachelines(target: Any = None, *, loc: mlir_ir.Location | None = N
         with tla.vector():
             out[0] = tla.Int32(7)
             tla.arch.dcci_cachelines(tla.params.DcciTarget.GM_L2)
+            tla.arch.set_ctrl(tla.params.CTRLValue(ub_dcache=True))
+            tla.arch.dcci_cachelines(tla.params.DcciTarget.UB)
+            tla.data_sync_barrier(tla.params.DsbTarget.UB)
+            value = ub[0]
         ```
     """
     _require_frontend_state("arch.dcci_cachelines")
@@ -14679,12 +17191,8 @@ def arch_dcci_cachelines(target: Any = None, *, loc: mlir_ir.Location | None = N
             "arch.dcci_cachelines",
             f"invalid argument 'target' (position 0): expected tla.params.DcciTarget, got {_type_name(target)}",
         )
-    if selected is DcciTarget.UB:
-        _op_error(
-            "arch.dcci_cachelines",
-            "target DcciTarget.UB is not available: the native whole-UB form is "
-            "AIV-only and requires UB dcache enabled through CTRL[49]",
-        )
+    if selected is DcciTarget.UB and not _runtime._has_enclosing_region("vector"):
+        _op_error("arch.dcci_cachelines", "DcciTarget.UB is AIV-only and must be inside tla.vector()")
     ctx = loc.context if loc is not None else mlir_ir.Context()
     attr = mlir_ir.Attribute.parse(f"#tla.dcci_target<{selected.mlir_token}>", context=ctx)
     _tla_ops_gen.arch_dcci_cachelines(attr, loc=loc)
@@ -14729,29 +17237,117 @@ def arch_dci(*, loc: mlir_ir.Location | None = None) -> None:
     _tla_ops_gen.arch_dci(loc=loc)
 
 
-def _bypass_dcache_alignment(pointer: _Pointer) -> int:
-    """Conservatively check the alignment of a pointer used by a DCache bypass access."""
+def _static_view_byte_offset(tensor: mlir_ir.Value) -> int | None:
+    """Use the accumulated view coordinate and the original storage stride."""
+    desc = _tla_tensor_type_for_mlir_value(tensor)
+    coords = _flatten_tla_tuple(desc.coord)
+    strides = _flatten_tla_tuple(desc.stride)
+    if desc.layout_tag not in _LINEAR_LAYOUT_TOKENS or len(coords) != len(strides):
+        return None
+    elements = 0
+    for coord, stride in zip(coords, strides, strict=True):
+        if coord == 0 or stride == 0:
+            continue
+        if coord is None or stride is None:
+            return None
+        elements += coord * stride
+    return elements * dtype_size_bits(desc.element_type) // 8
+
+
+def _offset_multiple(offset: mlir_ir.Value) -> int:
+    """Preserve constant factors in a dynamic element offset, in either operand order."""
+    multiple = 1
+    while not isinstance(offset.owner, mlir_ir.Block):
+        op = offset.owner
+        if op.name in ("arith.index_cast", "arith.extsi", "arith.extui", "arith.trunci"):
+            offset = _as_value(op.operands[0])
+            continue
+        if op.name != "arith.muli":
+            break
+        lhs, rhs = op.operands
+        factor = _const_int_value(lhs)
+        if factor is None:
+            lhs, rhs = rhs, lhs
+            factor = _const_int_value(lhs)
+        if factor is None:
+            break
+        multiple *= factor
+        offset = _as_value(rhs)
+    return multiple
+
+
+def _register_pointer_alignment_source(result: mlir_ir.Value, source: mlir_ir.Value) -> None:
+    """Record the input of a pointer translation that preserves base alignment and byte offset."""
+    state = _runtime._current_frontend_state()
+    if state is not None:
+        state.pointer_alignment_sources[result] = source
+
+
+def _lookup_pointer_alignment_source(value: mlir_ir.Value) -> mlir_ir.Value | None:
+    state = _runtime._current_frontend_state()
+    return state.pointer_alignment_sources.get(value) if state is not None else None
+
+
+def _scalar_pointer_alignment(pointer: _Pointer) -> int:
+    """Track byte offsets back to the storage base for scalar GM accesses."""
     alignment = pointer.alignment
     constant_byte_offset = 0
     value = pointer.value
     while not isinstance(value.owner, mlir_ir.Block):
         producer = value.owner
-        if producer.name == "tla.recast_ptr":
+        if producer.name == "tla.tensor_ptr_with_coord":
+            value = _as_value(producer.operands[0])
+            # Dynamic view offsets are the caller's responsibility.
+            constant_byte_offset += _static_view_byte_offset(value) or 0
+            continue
+        # A plain tensor pointer addresses storage. Walk through views without
+        # adding their coordinates again, then follow the backing pointer.
+        if producer.name in (
+            "tla.tensor_ptr",
+            "tla.tile_view",
+            "tla.tensor_desc",
+            "tla.make_tensor",
+            "tla.make_tensor_like",
+            "tla.recast_ptr",
+        ):
             value = _as_value(producer.operands[0])
             continue
-        if producer.name != "tla.ptr_add":
+        if producer.name == "tla.inttoptr":
+            # assumed_align lives on the pointer type. A constant base still has
+            # to satisfy it: gcd drops the alignment to the address remainder.
+            base = _as_value(producer.operands[0])
+            while not isinstance(base.owner, mlir_ir.Block) and base.owner.name in (
+                "arith.index_cast",
+                "arith.extsi",
+                "arith.extui",
+                "arith.trunci",
+            ):
+                base = _as_value(base.owner.operands[0])
+            if not isinstance(base.owner, mlir_ir.Block) and base.owner.name == "arith.constant":
+                constant_byte_offset += mlir_ir.IntegerAttr(base.owner.attributes["value"]).value
             break
+        if producer.name != "tla.ptr_add":
+            # A later offset can restore alignment, so keep accumulating across translations.
+            source = _lookup_pointer_alignment_source(value)
+            if source is None:
+                break
+            value = source
+            continue
         value = _as_value(producer.operands[0])
-        offset = producer.operands[1]
+        offset = _as_value(producer.operands[1])
         pointee = PtrType(value.type).pointee
-        element_bytes = _builtins.max(1, Numeric.from_mlir_type(pointee).width // 8)
+        element_bits = dtype_size_bits(Numeric.from_mlir_type(pointee).dtype)
+        if not element_bits:
+            return 1
         if not isinstance(offset.owner, mlir_ir.Block) and offset.owner.name == "arith.index_cast":
-            offset = offset.owner.operands[0]
-        offset_producer = offset.owner
-        if not isinstance(offset_producer, mlir_ir.Block) and offset_producer.name == "arith.constant":
-            constant_byte_offset += element_bytes * mlir_ir.IntegerAttr(offset_producer.attributes["value"]).value
+            offset = _as_value(offset.owner.operands[0])
+        constant = _const_int_value(offset)
+        if constant is not None:
+            constant_byte_offset += constant * element_bits // 8
         else:
-            alignment = math.gcd(alignment, element_bytes)
+            # Scale before converting to bytes so two packed FP4 elements count as one byte.
+            step_bits = _offset_multiple(offset) * element_bits
+            alignment = math.gcd(alignment, step_bits // 8) if step_bits % 8 == 0 else 1
     return math.gcd(alignment, constant_byte_offset)
 
 
@@ -14802,7 +17398,7 @@ def arch_load_bypass_dcache(ptr: Pointer, *, loc: mlir_ir.Location | None = None
         64,
     ):
         _op_error(name, "ptr must point to an 8-, 16-, 32-, or 64-bit integer")
-    if _bypass_dcache_alignment(pointer) < pointee.width // 8:
+    if _scalar_pointer_alignment(pointer) < pointee.width // 8:
         _op_error(name, "ptr must be naturally aligned for its pointee type")
     byte_address = _tla_ops_gen.ptrtoint(mlir_ir.IntegerType.get_signless(64), pointer.value, loc=loc)
     result = _tla_ops_gen.arch_load_bypass_dcache(pointee, byte_address, loc=loc)
@@ -14859,7 +17455,7 @@ def arch_store_bypass_dcache(ptr: Pointer, value: IndexLike, *, loc: mlir_ir.Loc
         64,
     ):
         _op_error(name, "ptr must point to an 8-, 16-, 32-, or 64-bit integer")
-    if _bypass_dcache_alignment(pointer) < pointee.width // 8:
+    if _scalar_pointer_alignment(pointer) < pointee.width // 8:
         _op_error(name, "ptr must be naturally aligned for its pointee type")
 
     try:
@@ -14879,20 +17475,14 @@ def arch_store_bypass_dcache(ptr: Pointer, value: IndexLike, *, loc: mlir_ir.Loc
     _tla_ops_gen.arch_store_bypass_dcache(byte_address, stored_value, loc=loc)
 
 
-# --- SIMD scalar atomics ---------------------------------------------------
+# --- Scalar PIPE_S atomics -------------------------------------------------
 #
-# `tla.arch.atomic_add(ptr, value)` / `tla.arch.atomic_exch(ptr, value)` are the
-# two read-modify-write primitives available to a scalar region of `tla.vector()`
-# or `tla.cube()`. They are pure pointer APIs: the caller names the element
-# address, the pointer's pointee type carries the element type, and the DSL
-# guarantees the RMW is atomic with respect to every other core touching that
-# address. Only global memory has the atom unit, so both are gm-only.
-#
-# The old value comes back in the pointer's own type. For the unsigned forms
-# (u32/u64) that means the caller can write it straight back into a u32/u64
-# tensor element.
+# Scalar atomics update one GM element and return its previous value in
+# the pointee type. The caller provides the element address.
 _ATOMIC_ADD_ELEMENT_TOKENS = ("i32", "u32", "f32", "i64", "u64")
 _ATOMIC_EXCH_ELEMENT_TOKENS = ("u32", "u64")
+_ATOMIC_CAS_ELEMENT_TOKENS = ("u32", "u64")
+_ATOMIC_EXTREME_ELEMENT_TOKENS = ("i32", "u32", "f32", "i64", "u64")
 
 
 def _scalar_element_token(element_type: mlir_ir.Type) -> str:
@@ -14908,19 +17498,23 @@ def _atomic_scalar_operand(
     value: Any,
     *,
     loc: mlir_ir.Location | None,
+    argument_name: str = "value",
+    position: int = 1,
 ) -> mlir_ir.Value:
-    """Coerce the addend/exchange value to exactly the pointer's pointee type."""
+    """Coerce one atomic operand to exactly the pointer's pointee type."""
     resolved = _resolve_bound_value(value)
     if isinstance(resolved, bool):
         _op_error(
             op_name,
-            f"invalid argument 'value' (position 1): expected scalar, got {_type_name(value)}",
+            f"invalid argument '{argument_name}' (position {position}): expected scalar, got {_type_name(value)}",
         )
     if isinstance(resolved, (int, float)):
         # A host literal is range-checked and emitted as the pointee type; for an
         # unsigned pointee the literal is a signless constant bridged by the cast
         # the op's operand type requires.
-        return _scalar_constant_for_element_type(op_name, resolved, element_type, loc=loc)
+        return _scalar_constant_for_element_type(
+            op_name, resolved, element_type, loc=loc, argument_name=argument_name, position=position
+        )
     if isinstance(resolved, Numeric):
         num = resolved
     elif isinstance(resolved, mlir_ir.Value):
@@ -14928,7 +17522,7 @@ def _atomic_scalar_operand(
     else:
         _op_error(
             op_name,
-            f"invalid argument 'value' (position 1): expected Numeric or scalar literal, got {_type_name(value)}",
+            f"invalid argument '{argument_name}' (position {position}): expected Numeric or scalar literal, got {_type_name(value)}",
         )
     try:
         dest_cls = Numeric.from_mlir_type(element_type)
@@ -14937,7 +17531,7 @@ def _atomic_scalar_operand(
     if not isinstance(num, dest_cls):
         _op_error(
             op_name,
-            f"type mismatch, the pointer's pointee is {dest_cls.dtype} but the value "
+            f"type mismatch, the pointer's pointee is {dest_cls.dtype} but '{argument_name}' "
             f"is {type(num).dtype}; cast explicitly with .to({dest_cls.__name__})",
         )
     ir_value = num.ir_value(loc=loc)
@@ -14946,7 +17540,70 @@ def _atomic_scalar_operand(
     return ir_value
 
 
-def _emit_simd_atomic(
+def _require_scalar_atomic_region(op_name: str) -> None:
+    if _runtime._current_frontend_state() is None:
+        _op_error(op_name, "must be called inside a @tla.kernel-decorated kernel")
+    _require_frontend_state(op_name)
+    if _runtime._has_enclosing_region("vec.func"):
+        mode = "simt" if _runtime._in_simt_vec_func() else "simd"
+        _op_error(op_name, f'is a scalar PIPE_S operation and cannot run inside tla.vec.func(mode="{mode}")')
+    if _runtime._has_enclosing_region("cube") and _runtime._has_enclosing_region("vector"):
+        _op_error(op_name, "mixed cube/vector placement is unsupported")
+
+
+def _prepare_scalar_atomic_pointer(
+    op_name: str, ptr: Pointer, element_tokens: tuple[str, ...], *, check_alignment: bool = True
+) -> tuple[_Pointer, mlir_ir.Type]:
+    _require_category(op_name, "ptr", ptr, "pointer", 0)
+    pointer = _coerce_pointer_arg(ptr)
+    if pointer.addrspace is not AddressSpace.gm:
+        _op_error(
+            op_name,
+            f"invalid argument 'ptr' (position 0): expected a gm pointer, got {pointer.addrspace}",
+        )
+    element_type = pointer.pointee
+    token = _scalar_element_token(element_type)
+    if token not in element_tokens:
+        _op_error(
+            op_name,
+            f"unsupported pointee type {token}; supported types are {', '.join(element_tokens)}",
+        )
+    need = 8 if token in ("i64", "u64") else 4
+    if check_alignment and _scalar_pointer_alignment(pointer) < need:
+        _op_error(op_name, f"ptr must be {need}-byte aligned for {token}")
+    return pointer, element_type
+
+
+def _emit_arch_atomic_cas(ptr: Pointer, compare: Any, value: Any, *, loc: mlir_ir.Location | None) -> Numeric:
+    op_name = "atomic_cas"
+    _require_scalar_atomic_region(op_name)
+    pointer, element_type = _prepare_scalar_atomic_pointer(op_name, ptr, _ATOMIC_CAS_ELEMENT_TOKENS)
+    compare_value = _atomic_scalar_operand(op_name, element_type, compare, loc=loc, argument_name="compare", position=1)
+    stored_value = _atomic_scalar_operand(op_name, element_type, value, loc=loc, argument_name="value", position=2)
+    old_value = _tla_ops_gen.arch_atomic_cas(element_type, pointer.value, compare_value, stored_value, loc=loc)
+    if str(old_value.type) != str(element_type):
+        raise TlaLoweringError(f"tla.{op_name} result type mismatch: expected {element_type}, got {old_value.type}")
+    return Numeric.from_mlir_type(element_type)(old_value)
+
+
+def _emit_arch_atomic_extreme(
+    op_name: str,
+    emitter: Any,
+    ptr: Pointer,
+    value: Any,
+    *,
+    loc: mlir_ir.Location | None,
+) -> Numeric:
+    _require_scalar_atomic_region(op_name)
+    pointer, element_type = _prepare_scalar_atomic_pointer(op_name, ptr, _ATOMIC_EXTREME_ELEMENT_TOKENS)
+    stored_value = _atomic_scalar_operand(op_name, element_type, value, loc=loc)
+    old_value = emitter(element_type, pointer.value, stored_value, loc=loc)
+    if str(old_value.type) != str(element_type):
+        raise TlaLoweringError(f"tla.{op_name} result type mismatch: expected {element_type}, got {old_value.type}")
+    return Numeric.from_mlir_type(element_type)(old_value)
+
+
+def _emit_scalar_atomic(
     op_name: str,
     emitter: Any,
     element_tokens: tuple[str, ...],
@@ -14957,20 +17614,7 @@ def _emit_simd_atomic(
 ) -> Numeric:
     _require_frontend_state(op_name)
     _require_core_region(op_name)
-    _require_category(op_name, "ptr", ptr, "pointer", 0)
-    p = _coerce_pointer_arg(ptr)
-    if p.addrspace is not AddressSpace.gm:
-        _op_error(
-            op_name,
-            f"invalid argument 'ptr' (position 0): expected a gm pointer, got {p.addrspace}",
-        )
-    element_type = p.pointee
-    token = _scalar_element_token(element_type)
-    if token not in element_tokens:
-        _op_error(
-            op_name,
-            f"unsupported pointee type {token}; supported types are {', '.join(element_tokens)}",
-        )
+    p, element_type = _prepare_scalar_atomic_pointer(op_name, ptr, element_tokens, check_alignment=False)
     operand = _atomic_scalar_operand(op_name, element_type, value, loc=loc)
     old_value = emitter(element_type, p.value, operand, loc=loc)
     if str(old_value.type) != str(element_type):
@@ -15033,20 +17677,374 @@ def arch_atomic_add(ptr: Pointer, value: Any, *, loc: mlir_ir.Location | None = 
             old = tla.arch.atomic_add(out.ptr_with_coord, 1)
             out[0] = old  # same type: u32 -> u32, i32 -> i32
 
-        with tla.vec.func(mode="simt", thread_block_dim=32):
-            tid, _, _ = tla.arch.thread_idx()
-            tla.arch.atomic_add(hist.ptr + tid, 1)
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                tid, _, _ = tla.arch.thread_idx()
+                tla.arch.atomic_add(hist.ptr + tid, 1)
         ```
     """
     if _runtime._in_simt_vec_func():
         return _arch_atomic_add_simt(ptr, value, loc=loc)
-    return _emit_simd_atomic(
+    return _emit_scalar_atomic(
         "atomic_add",
-        _tla_ops_gen.simd_atomic_add,
+        _tla_ops_gen.arch_atomic_add,
         _ATOMIC_ADD_ELEMENT_TOKENS,
         ptr,
         value,
         loc=loc,
+    )
+
+
+@dsl_user_op
+def arch_atomic_cas(
+    ptr: Pointer,
+    compare: Any,
+    value: Any,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> Numeric:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Atomically compare the element `ptr` addresses with `compare` and, when
+        equal, replace it with `value` (`tla.arch.atomic_cas(ptr, compare, value)`),
+        returning the element's old value.
+
+        The pointer carries both the element type and the address space. The
+        caller passes the element address -- `t.ptr` is the storage base, so
+        `t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord` names
+        its first element. The compare-and-swap is atomic. When several threads
+        or cores contend on the same element with the same `compare` value, at
+        most one succeeds, provided a successful write changes the element to a
+        value different from `compare` and it stays different until the
+        contention ends (for example, write `tid + 1` as an owner token rather
+        than `tid`). If `value` equals `compare`, every contender can observe
+        the old value and appear to succeed. For integer pointers, compare the
+        returned old value with `compare` (of the pointee type) to tell whether
+        the swap happened; for `f32`, compare the raw 32-bit patterns instead,
+        because special values do not follow IEEE equality here (see below).
+
+        Inside `tla.vec.func(mode="simt")`, each thread performs its own
+        compare-and-swap. In scalar code, PIPE_S updates one GM element
+        per call on AIC or AIV.
+
+        On the current SIMT lowering, `f32` operands are compared by their raw
+        32-bit pattern rather than IEEE numeric equality: identical `NaN` bit
+        patterns compare equal and swap, while `+0.0` and `-0.0` do not compare
+        equal. The returned old value and any stored `NaN` preserve the exact
+        input bit pattern.
+
+        Parameters:
+        - `ptr` (`Pointer`): pointer to the element that is compared and
+          updated. Required.
+        - `compare` (`Numeric | int | float`): value expected in the element. A
+          host literal is converted to the pointer's pointee type; a `Numeric`
+          must already be that type. Required.
+        - `value` (`Numeric | int | float`): replacement value written when the
+          old element equals `compare`. Same type rules as `compare`. Required.
+
+        Returns:
+
+        - `Numeric`: the element's value before the operation, typed like the
+          pointee: a `u32` pointer returns `UInt32`, a `u64` pointer returns
+          `UInt64`. For integer pointers, compare it with a `compare` value of
+          the pointee type to tell whether the store happened (see the
+          example). A Python literal is inferred as `Int32` or `Int64` (for
+          example `0` is `Int32` and `2**40` is `Int64`); `==` requires both
+          sides to have the same type, so comparing with a literal whose
+          inferred type differs from the pointee type fails. For example,
+          `u32`/`u64` return `UInt32`/`UInt64`, and `i64` compared with `0`
+          fails while `2**40` works. For `f32`, compare the raw 32-bit
+          patterns instead.
+
+        Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function.
+        - Scalar form: call inside `tla.vector()` or `tla.cube()`. Only
+          non-MIX kernels allow top-level calls. A MIX kernel would execute
+          a top-level update on both AIC and AIV after splitting.
+        - Scalar `ptr` must address a `gm` element of type `u32` (4-byte
+          alignment) or `u64` (8-byte alignment). Keep dynamic offsets
+          aligned. For bitwise scalar CAS on `f32`, recast to `UInt32`.
+        - Do not pass PCIe host memory to scalar CAS. It bypasses DCache,
+          so clean dirty lines before the update. Use `pipe_barrier` or
+          `set_flag` / `wait_flag` for dependencies across pipelines.
+        - Calls inside `tla.vec.func(mode="simd")` are unsupported.
+        - SIMT form: `ptr` must point into `gm` or `ub`. Build it inside the
+          region from `tensor.ptr` / `tensor.ptr_with_coord` or `tla.make_ptr` /
+          `inttoptr`. A pointer built outside the region is rejected, except an
+          `inttoptr`-backed pointer (for example from `tla.make_ptr`), whose
+          integer address is captured and rebuilt inside the region. Pointee
+          type must be `i32`, `u32`, `i64`, `u64` or `f32`; the 64-bit types
+          are only available in `gm`. Scalar `f16` / `bf16` and packed x2 types
+          are not supported.
+        - Ascend 950 (arch 3510).
+
+        Example:
+        ```python
+        with tla.vector():
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                tid, _, _ = tla.arch.thread_idx()
+                compare = tla.Int32(0)
+                old = tla.arch.atomic_cas(lock.ptr, compare, tla.Int32(1))
+                won = old == compare
+
+        with tla.vector():
+            old = tla.arch.atomic_cas(owner.ptr, tla.UInt32(0), tla.UInt32(1))
+        ```
+    """
+    if _runtime._in_simt_vec_func():
+        return _arch_atomic_cas_simt(ptr, compare, value, loc=loc)
+    return _emit_arch_atomic_cas(ptr, compare, value, loc=loc)
+
+
+@dsl_user_op
+def arch_atomic_sub(ptr: Pointer, value: Any, *, loc: mlir_ir.Location | None = None) -> Numeric | None:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Atomically subtract `value` from the element `ptr` addresses
+        (`tla.arch.atomic_sub(ptr, value)`), returning the old element: the
+        element becomes `old - value`, and its previous contents are returned.
+
+        The pointer carries both the element type and the address space. The
+        caller passes the element address -- `t.ptr` is the storage base, so
+        `t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord`
+        names its first element -- and the read-modify-write is atomic, so any
+        number of cores or threads may target the same element without losing
+        an update.
+
+        The public entry is shared across execution regions. Currently only the
+        SIMT form inside `tla.vec.func(mode="simt")` is supported: `i32`,
+        `u32`, `i64`, `u64`, `f32`, `f16` and `bf16` in `gm` or `ub` (64-bit
+        types in `gm` only), with `f16`/`bf16` returning `None`. Scalar PIPE_S
+        `atomic_sub` is not implemented yet. `tla.vec.func(mode="simd")` and
+        kernel top-level calls are not supported and raise an explicit error.
+
+        SIMT form:
+
+        - Supported pointee types: `i32`, `u32`, `i64`, `u64`, `f32`, `f16`,
+          `bf16`. The 64-bit types are only available in `gm`; the 32-bit and
+          floating-point types work in both `gm` and `ub`.
+        - Packed x2 types (such as `i4x2`, `f4e2m1x2`, `f4e1m2x2`) are not
+          supported.
+        - Unsigned subtraction uses the signed atom instruction (subtraction is
+          bit-identical), and wraps modulo `2**32`/`2**64` on underflow
+          (measured on Ascend 950, arch 3510: `5 - 10` yields `4294967291` as
+          `u32` and `18446744073709551611` as `u64`). The returned value is typed
+          like the pointee: a `u32` pointer returns `UInt32`, a `u64` pointer
+          returns `UInt64`.
+        - The `f32` form follows IEEE 754 arithmetic for special values
+          (measured on Ascend 950, arch 3510: `NaN - 1 = NaN`,
+          `+Inf - 1 = +Inf`, `-Inf - 1 = -Inf`, `5 - (-Inf) = +Inf`).
+        - The element's contents before the update are returned for the 32/64-bit
+          integer and `f32` forms. For `f16`/`bf16` the hardware return value is
+          not the original element, so the API returns `None`.
+
+        Parameters:
+        - `ptr` (`Pointer`): pointer to the element that is updated. Required.
+        - `value` (`Numeric | int | float`): subtrahend. A host literal is
+          converted to the pointer's pointee type; a `Numeric` must already be
+          that type. Required.
+
+        Returns:
+
+        - `Numeric | None`: the element's value before the update, typed like
+          the pointee. `None` for the SIMT `f16`/`bf16` forms.
+
+        Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function.
+        - Currently only the SIMT form inside `tla.vec.func(mode="simt")` is
+          supported; scalar PIPE_S forms are not implemented and
+          `tla.vec.func(mode="simd")` / kernel top-level calls raise an explicit
+          error.
+        - SIMT form: `ptr` must point into `gm` or `ub`. Build it inside the
+          region from `tensor.ptr` / `tensor.ptr_with_coord` or `tla.make_ptr` /
+          `inttoptr`. A pointer built outside the region is rejected, except an
+          `inttoptr`-backed pointer (for example from `tla.make_ptr`), whose
+          integer address is captured and rebuilt inside the region. Pointee
+          type must be `i32`, `u32`, `i64`, `u64`, `f32`, `f16` or `bf16`, with
+          the 64-bit types only in `gm`. Packed x2 types are rejected.
+        - Ascend 950 (arch 3510).
+
+        Example:
+        ```python
+        with tla.vector():
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                tid, _, _ = tla.arch.thread_idx()
+                old = tla.arch.atomic_sub(counter.ptr + tid, 1)
+        ```
+    """
+    if _runtime._in_simt_vec_func():
+        return _arch_atomic_sub_simt(ptr, value, loc=loc)
+    _op_error(
+        "atomic_sub",
+        "SIMD/scalar form of atomic_sub is not implemented yet; current support is inside tla.vec.func(mode='simt')",
+    )
+
+
+@dsl_user_op
+def arch_atomic_max(ptr: Pointer, value: Any, *, loc: mlir_ir.Location | None = None) -> Numeric | None:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Atomically replace the element `ptr` addresses with `max(old, value)`
+        (`tla.arch.atomic_max(ptr, value)`), returning the old element.
+
+        The pointer carries both the element type and the address space. The
+        caller passes the element address -- `t.ptr` is the storage base, so
+        `t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord`
+        names its first element -- and the read-modify-write is atomic, so any
+        number of cores or threads may target the same element without losing
+        an update.
+
+        Inside `tla.vec.func(mode="simt")`, each thread performs its own
+        update. In scalar code, PIPE_S updates one GM element per call on
+        AIC or AIV. The pointee type selects signed, unsigned or floating-point
+        comparison.
+
+        SIMT form:
+
+        - Supported pointee types: `i32`, `u32`, `i64`, `u64`, `f32`, `f16`,
+          `bf16`. The 64-bit types are only available in `gm`; the 32-bit and
+          floating-point types work in both `gm` and `ub`.
+        - Packed x2 types (such as `i4x2`, `f4e2m1x2`, `f4e1m2x2`) are not
+          supported.
+        - Signed and unsigned integers use distinct atom instructions: signed
+          types compare as signed (`i32`/`i64`), unsigned types compare as
+          unsigned (`u32`/`u64`), so values above `2**31 - 1` compare larger
+          than negative signed values.
+        - For `f32` the result follows maxNum semantics (measured on Ascend 950,
+          arch 3510: NaN loses to any non-NaN operand, so `max(-3, NaN) = -3`
+          and `max(NaN, 1) = 1`; `max(+Inf, NaN) = +Inf`; when both operands are
+          NaN the result stays NaN). `+Inf`/`-Inf` compare by value like finite
+          operands.
+        - A single interface covers integer and floating-point types; there is
+          no separate `atomic_fmax`. The returned value is typed like the
+          pointee: a `u32` pointer returns `UInt32`, a `u64` pointer returns
+          `UInt64`.
+        - The element's contents before the update are returned for the 32/64-bit
+          integer and `f32` forms. For `f16`/`bf16` the hardware return value is
+          not the original element, so the API returns `None`.
+
+        Parameters:
+        - `ptr` (`Pointer`): pointer to the element that is updated. Required.
+        - `value` (`Numeric | int | float`): candidate maximum. A host literal
+          is converted to the pointer's pointee type; a `Numeric` must already
+          be that type. Required.
+
+        Returns:
+
+        - `Numeric | None`: the element's value before the update, typed like
+          the pointee. `None` for the SIMT `f16`/`bf16` forms.
+
+        Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function.
+        - Scalar form: call inside `tla.vector()` or `tla.cube()`. Only
+          non-MIX kernels allow top-level calls. A MIX kernel would execute
+          a top-level update on both AIC and AIV after splitting.
+        - Scalar `ptr` must address a `gm` element of type `i32`, `u32`,
+          `f32`, `i64` or `u64`. Align 32-bit elements to 4 bytes and
+          64-bit elements to 8 bytes. Keep dynamic offsets aligned.
+        - Do not pass PCIe host memory to scalar operations. Scalar updates
+          bypass DCache, so clean dirty lines before the update. Use
+          `pipe_barrier` or `set_flag` / `wait_flag` for dependencies
+          across pipelines.
+        - Calls inside `tla.vec.func(mode="simd")` are unsupported.
+        - SIMT form: `ptr` must point into `gm` or `ub`. Build it inside the
+          region from `tensor.ptr` / `tensor.ptr_with_coord` or `tla.make_ptr` /
+          `inttoptr`. A pointer built outside the region is rejected, except an
+          `inttoptr`-backed pointer (for example from `tla.make_ptr`), whose
+          integer address is captured and rebuilt inside the region. Pointee
+          type must be `i32`, `u32`, `i64`, `u64`, `f32`, `f16` or `bf16`, with
+          the 64-bit types only in `gm`. Packed x2 types are rejected.
+        - Ascend 950 (arch 3510).
+
+        Example:
+        ```python
+        with tla.vector():
+            old = tla.arch.atomic_max(scores.ptr, local_score)
+
+        with tla.vector():
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                tid, _, _ = tla.arch.thread_idx()
+                old = tla.arch.atomic_max(peak.ptr + tid, score)
+        ```
+    """
+    if _runtime._in_simt_vec_func():
+        return _arch_atomic_max_simt(ptr, value, loc=loc)
+    return _emit_arch_atomic_extreme("atomic_max", _tla_ops_gen.arch_atomic_max, ptr, value, loc=loc)
+
+
+@dsl_user_op
+def arch_atomic_or(ptr: Pointer, value: Any, *, loc: mlir_ir.Location | None = None) -> Numeric:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Atomically bitwise-OR the element `ptr` addresses with `value`
+        (`tla.arch.atomic_or(ptr, value)`), returning the old element: the
+        element becomes `old | value`, and its previous contents are returned.
+
+        The pointer carries both the element type and the address space. The
+        caller passes the element address -- `t.ptr` is the storage base, so
+        `t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord`
+        names its first element -- and the read-modify-write is atomic, so any
+        number of threads may target the same element without losing an
+        update. Typical uses are feature bitmasks and flag aggregation.
+
+        The public entry is shared across execution regions. Currently only the
+        SIMT form inside `tla.vec.func(mode="simt")` is supported. Bitwise OR is
+        identical for signed and unsigned operands, so the signed and unsigned
+        pointees have the same bitwise semantics; the result is typed like the
+        pointee: a `u32` pointer returns `UInt32`, a `u64` pointer returns
+        `UInt64`. Scalar PIPE_S `atomic_or` is not implemented yet, and
+        `tla.vec.func(mode="simd")` / kernel top-level calls raise an explicit
+        error.
+
+        SIMT form:
+
+        - Supported pointee types: `i32`, `u32`, `i64`, `u64`. The 64-bit types
+          are only available in `gm`; the 32-bit types work in both `gm` and
+          `ub`. Floating-point types (`f32`, `f16`, `bf16`) and packed x2 types
+          are not supported and are rejected.
+        - The element's value before the update is returned for every supported
+          type.
+
+        Parameters:
+        - `ptr` (`Pointer`): pointer to the element that is updated. Required.
+        - `value` (`Numeric | int`): bit mask to OR in. A host literal is
+          converted to the pointer's pointee type; a `Numeric` must already be
+          that type. Required.
+
+        Returns:
+
+        - `Numeric`: the element's value before the update, typed like the
+          pointee.
+
+        Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function.
+        - Currently only the SIMT form inside `tla.vec.func(mode="simt")` is
+          supported; scalar PIPE_S forms are not implemented and
+          `tla.vec.func(mode="simd")` / kernel top-level calls raise an explicit
+          error.
+        - SIMT form: `ptr` must point into `gm` or `ub`. Build it inside the
+          region from `tensor.ptr` / `tensor.ptr_with_coord` or `tla.make_ptr` /
+          `inttoptr`; an in-region `ptr_add` or `recast_ptr` cannot launder a
+          pointer built outside the region. A pointer built outside the region
+          is rejected, except an `inttoptr`-backed pointer (for example from
+          `tla.make_ptr`), whose integer address is captured and rebuilt inside
+          the region. Pointee type must be `i32`, `u32`, `i64` or `u64`, with
+          the 64-bit types only in `gm`. Floating-point and packed x2 types are
+          rejected.
+        - Ascend 950 (arch 3510).
+
+        Example:
+        ```python
+        with tla.vector():
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                tid, _, _ = tla.arch.thread_idx()
+                old = tla.arch.atomic_or(flags.ptr + tid, tla.UInt32(1))
+        ```
+    """
+    if _runtime._in_simt_vec_func():
+        return _arch_atomic_or_simt(ptr, value, loc=loc)
+    _op_error(
+        "atomic_or",
+        "SIMD/scalar form of atomic_or is not implemented yet; current support is inside tla.vec.func(mode='simt')",
     )
 
 
@@ -15060,49 +18058,270 @@ def arch_atomic_exch(ptr: Pointer, value: Any, *, loc: mlir_ir.Location | None =
         Exchange is a single atomic swap, not a compare-and-swap: the element
         becomes `value` whatever it held before, and the previous contents are
         returned. Use it to publish a slot or to claim a location without a
-        retry loop. Like `tla.arch.atomic_add`, it is available from
-        `tla.vector()` and `tla.cube()`.
+        retry loop.
 
-        The returned value is the element's contents before the swap, in the
-        pointer's own type: `u32` returns `UInt32`, `u64` returns `UInt64`. As
-        with `tla.arch.atomic_add`, the old value can be written straight back
-        into a same-type tensor.
+        The pointer carries both the element type and the address space. The
+        caller passes the element address -- `t.ptr` is the storage base, so
+        `t.ptr + i` addresses element `i`; for a view, `t.ptr_with_coord` names
+        its first element. For `f32`, the swap moves the raw 32-bit pattern:
+        the stored value and the returned old value preserve the exact bits,
+        including NaN payloads and `-0.0`.
+
+        The entry serves both scalar and SIMT code:
+
+        - Scalar form, inside `tla.vector()` or `tla.cube()` outside any
+          `tla.vec.func`: the atom unit is shared, so a mixed AIV/AIC kernel
+          may target the same element from either core. `ptr` must be in `gm`
+          and the pointee must be `u32` or `u64`. The returned value is the
+          element's contents before the swap, in the pointer's own type:
+          `u32` returns `UInt32`, `u64` returns `UInt64`, and it can be written
+          straight back into a same-type tensor.
+        - SIMT form, inside `tla.vec.func(mode="simt")`: every thread issues
+          its own atomic swap and receives the old value. The pointer must be
+          built inside the region and may name `gm` or `ub`; pointee types are
+          `i32`, `u32`, `i64`, `u64` and `f32`, with the 64-bit types only in
+          `gm`. Every supported type returns the old value (`u32` returns
+          `UInt32`, `u64` returns `UInt64`).
 
         Parameters:
-        - `ptr` (`Pointer`): GM pointer to the element that is exchanged.
+        - `ptr` (`Pointer`): pointer to the element that is exchanged.
           Required.
-        - `value` (`Numeric | int`): Replacement value. A host literal is
-          converted to the pointer's pointee type; a `Numeric` must already be
-          that type. Required.
+        - `value` (`Numeric | int | float`): Replacement value. A host literal
+          is converted to the pointer's pointee type; a `Numeric` must already
+          be that type. Required.
 
         Returns:
-        - `Numeric`: the element's value before the swap, typed like the pointee.
+
+        - `Numeric`: the element's value before the swap, typed like the
+          pointee: a `u32` pointer returns `UInt32`, a `u64` pointer returns
+          `UInt64`.
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
-        - Must be inside `tla.vector()` or `tla.cube()`, and must not be inside
-          any `tla.vec.func`: the atom unit is a scalar instruction, so it
-          cannot run as part of a vector function. Call it directly in the
-          scalar part of `tla.vector()`, or anywhere in `tla.cube()`.
-        - `ptr` must be a `gm` pointer; the atom unit has no UB form.
-        - Pointee type must be `u32` or `u64`; the exchange instruction has no
-          signed or floating-point form.
+        - Scalar form: inside `tla.vector()` or `tla.cube()` and not inside any
+          `tla.vec.func`; `ptr` must be a `gm` pointer; pointee type must be
+          `u32` or `u64`.
+        - SIMT form: inside `tla.vec.func(mode="simt")`; `ptr` must be in `gm`
+          or `ub` and built inside the region from `tensor.ptr` /
+          `tensor.ptr_with_coord` or `tla.make_ptr` / `inttoptr`. A pointer
+          built outside the region is rejected, except an `inttoptr`-backed
+          pointer (for example from `tla.make_ptr`), whose integer address is
+          captured and rebuilt inside the region. Pointee type must be `i32`,
+          `u32`, `i64`, `u64` or `f32`; the 64-bit types are only available in
+          `gm`. Scalar `f16` / `bf16` and packed x2 types are not supported.
+        - Calls at kernel top level or inside `tla.vec.func(mode="simd")` are
+          rejected instead of falling back to a scalar or SIMD op.
         - Ascend 950 (arch 3510).
 
         Example:
         ```python
         with tla.vector():
             old = tla.arch.atomic_exch(flag.ptr_with_coord, tla.UInt32(1))
+
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                tid, _, _ = tla.arch.thread_idx()
+                old = tla.arch.atomic_exch(slot.ptr + tid, tla.Float32(1.0))
         ```
     """
-    return _emit_simd_atomic(
+    if _runtime._in_simt_vec_func():
+        return _arch_atomic_exch_simt(ptr, value, loc=loc)
+    return _emit_scalar_atomic(
         "atomic_exch",
-        _tla_ops_gen.simd_atomic_exch,
+        _tla_ops_gen.arch_atomic_exch,
         _ATOMIC_EXCH_ELEMENT_TOKENS,
         ptr,
         value,
         loc=loc,
     )
+
+
+@dsl_user_op
+def arch_atomic_min(ptr: Pointer, value: Any, *, loc: mlir_ir.Location | None = None) -> Numeric:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Atomically store the minimum of the element `ptr` addresses and
+        `value` (`tla.arch.atomic_min(ptr, value)`), returning the old element.
+
+        The comparison follows the pointee: signed integer, unsigned integer,
+        or `f32`. Placement, alignment and the returned old value match
+        the scalar form of `tla.arch.atomic_max`.
+
+        Parameters:
+        - `ptr` (`Pointer`): GM pointer to the element. Required.
+        - `value` (`Numeric | int | float`): Candidate minimum. A host literal
+          is converted to the pointee type; a `Numeric` must already be that
+          type. Required.
+
+        Returns:
+
+        - `Numeric`: the element's value before the update.
+
+        Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function.
+        - In a MIX kernel, call inside `tla.vector()` or `tla.cube()`. A
+          top-level call is rejected because splitting the kernel would
+          duplicate the atomic operation on AIC and AIV. Other kernels
+          also allow top-level calls.
+        - Do not call inside `tla.vec.func`, including `mode="simt"`.
+        - `ptr` must be a `gm` pointer. 32-bit pointees require 4-byte
+          alignment and 64-bit pointees require 8-byte alignment.
+        - Pointee type must be `i32`, `u32`, `f32`, `i64` or `u64`.
+        - Ascend 950 (arch 3510).
+        - A `gm` pointer is not a PCIe host address. Do not pass PCIe memory;
+          the frontend and verifier only check the address space.
+        - These atomics do not order with each other or with a later use on
+          PIPE_MTE2, PIPE_MTE3 or PIPE_FIX. Insert `pipe_barrier` or
+          `set_flag` / `wait_flag` for a cross-pipe dependence.
+        - The instruction bypasses DCache. Clean a dirty line for the same
+          address before the atomic, or the update can miss that data.
+
+        Example:
+        ```python
+        with tla.vector():
+            old = tla.arch.atomic_min(indexes.ptr, local_index)
+        ```
+    """
+    return _emit_arch_atomic_extreme("atomic_min", _tla_ops_gen.arch_atomic_min, ptr, value, loc=loc)
+
+
+def _saturation_bit(name: str, mode: SaturationMode) -> int:
+    if not isinstance(mode, SaturationMode):
+        _op_error(name, "mode must be a tla.params.SaturationMode")
+    return mode.value
+
+
+def _read_saturation_bit(name: str, bit: int, loc: mlir_ir.Location | None) -> Bool:
+    _require_frontend_state(name)
+    _require_core_region(name)
+    from .tla import _ctrl
+
+    bits = _ctrl._get_ctrl_bits(start_bit=bit, end_bit=bit, loc=loc)
+    return Bool(_mlir_arith.TruncIOp(mlir_ir.IntegerType.get_signless(1), bits, loc=loc).result)
+
+
+def _write_saturation_bit(bit: int, value: bool | Bool, loc: mlir_ir.Location | None) -> None:
+    operand = value.to(Int64, loc=loc) if isinstance(value, Bool) else int(value)
+    arch_set_ctrl(operand, start_bit=bit, end_bit=bit, loc=loc)
+
+
+@dsl_user_op
+def arch_get_saturation_mode(mode: SaturationMode, *, loc: mlir_ir.Location | None = None) -> Bool:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Read the selected global saturation flag on the issuing Ascend 950 core.
+        Returns a `tla.Bool` for the stored flag.
+
+        Parameters:
+        - `mode`: Compile-time `tla.params.SaturationMode` member (`FLOAT`, `FLOAT8`, `INT`, or `CAST`).
+
+        Constraints:
+        - Scalar `tla.vector()` or `tla.cube()` code on Ascend 950.
+
+        Example:
+        ```python
+        with tla.vector():
+            flag = tla.arch.get_saturation_mode(tla.params.SaturationMode.CAST)
+        ```
+    """
+    name = "arch.get_saturation_mode"
+    value = _read_saturation_bit(name, _saturation_bit(name, mode), loc)
+    return value if mode is SaturationMode.INT else value == False  # noqa: E712
+
+
+@dsl_user_op
+def arch_set_saturation_mode(
+    mode: SaturationMode, enabled: bool | Bool, *, loc: mlir_ir.Location | None = None
+) -> None:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Set the selected global saturation flag on the issuing Ascend 950 core.
+
+        Parameters:
+        - `mode`: Compile-time `tla.params.SaturationMode` member (`FLOAT`, `FLOAT8`, `INT`, or `CAST`).
+        - `enabled`: Python bool or staged `tla.Bool`.
+
+        Constraints:
+        - Scalar `tla.vector()` or `tla.cube()` code on Ascend 950.
+        - Complete affected instructions before changing the setting.
+        - `FLOAT` uses the shared CTRL update, which performs store-atomic cache maintenance.
+
+        Example:
+        ```python
+        with tla.vector():
+            tla.arch.set_saturation_mode(tla.params.SaturationMode.CAST, False)
+        ```
+    """
+    name = "arch.set_saturation_mode"
+    bit = _saturation_bit(name, mode)
+    _require_frontend_state(name)
+    _require_core_region(name)
+    if not isinstance(enabled, (bool, Bool)):
+        _op_error(name, "enabled must be a Python bool or tla.Bool")
+    encoded = enabled if mode is SaturationMode.INT else enabled == False  # noqa: E712
+    _write_saturation_bit(bit, encoded, loc)
+
+
+@dsl_user_op
+def arch_get_saturation_strategy(*, loc: mlir_ir.Location | None = None) -> StagedOverrideStrategy:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Read the issuing Ascend 950 core's live saturation strategy.
+        The staged result can be compared with an `OverrideStrategy` enum member
+        or passed to `tla.arch.set_saturation_strategy()` to restore the setting.
+
+        Parameters:
+        - None.
+
+        Constraints:
+        - Scalar `tla.vector()` or `tla.cube()` code on Ascend 950.
+
+        Example:
+        ```python
+        with tla.vector():
+            strategy = tla.arch.get_saturation_strategy()
+        ```
+    """
+    return StagedOverrideStrategy(_read_saturation_bit("arch.get_saturation_strategy", 60, loc))
+
+
+@dsl_user_op
+def arch_set_saturation_strategy(
+    strategy: OverrideStrategy | StagedOverrideStrategy,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> None:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Select `USE_API` or `USE_GLOBAL` on the issuing Ascend 950 core.
+        Accepts a constant strategy or a value read by `tla.arch.get_saturation_strategy()`.
+
+        Parameters:
+        - `strategy`: A `tla.params.OverrideStrategy` enum member or a
+          `tla.params.StagedOverrideStrategy` returned by the getter.
+
+        Constraints:
+        - Scalar `tla.vector()` or `tla.cube()` code on Ascend 950.
+        - Complete affected instructions before changing the setting.
+        - Casts preserve the current strategy. Select `USE_API` explicitly to use the instruction saturation setting.
+
+        Example:
+        ```python
+        with tla.vector():
+            tla.arch.set_saturation_strategy(tla.params.OverrideStrategy.USE_GLOBAL)
+        ```
+    """
+    name = "arch.set_saturation_strategy"
+    if not isinstance(strategy, (OverrideStrategy, StagedOverrideStrategy)):
+        _op_error(
+            name,
+            "strategy must be a tla.params.OverrideStrategy or StagedOverrideStrategy",
+        )
+    _require_frontend_state(name)
+    _require_core_region(name)
+    if isinstance(strategy, StagedOverrideStrategy):
+        _write_saturation_bit(60, strategy._use_global, loc)
+    else:
+        arch_set_ctrl(CTRLValue(saturation_strategy=strategy), loc=loc)
 
 
 @dsl_user_op
@@ -16067,18 +19286,166 @@ def arch_get_system_cycle(*, loc: mlir_ir.Location | None = None) -> Int64:
 
 
 @dsl_user_op
+def arch_get_arch_version(*, loc: mlir_ir.Location | None = None) -> int:
+    """Directory: System Variable Access / Architecture Helpers
+
+    Description:
+        Return the compile-target NPU architecture numeric version (`int`, e.g.
+        `3510` on Ascend 950).
+
+        This is a kernel-side compile-time constant resolved from the active
+        `--npu-arch` target (not a hardware register read). Using it in an `if`
+        condition inside `@tla.kernel` prunes the untaken branch during AST
+        tracing with no runtime IR emitted.
+
+    Parameters:
+        - None.
+
+    Returns:
+
+    - `int`: Public numeric architecture version (for example `3510`).
+
+    Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function;
+          host-side calls are rejected.
+        - Legal in all kernel scopes (`tla.cube()`, `tla.vector()`,
+          `tla.vec.func`, and kernel top level).
+
+    Example:
+        ```python
+        @tla.kernel
+        def arch_dispatch(out_gm: tla.Tensor):
+            if tla.arch.get_arch_version() == 3510:
+                out_gm[0] = tla.Int32(tla.arch.get_arch_version())
+        ```
+    """
+    del loc
+    _require_frontend_state("arch.get_arch_version")
+    from .base_dsl.arch import get_arch_version_int
+
+    emit_state = _runtime._current_frontend_state()
+    target_token = emit_state.npu_arch if emit_state is not None else None
+    return get_arch_version_int(target_token)
+
+
+@dsl_user_op
+def arch_dynamic_ub_size(*, loc: mlir_ir.Location | None = None) -> Int32:
+    """Directory: System Variable Access / Architecture Helpers
+
+    Description:
+        Return the dynamic Unified Buffer (UB) size in bytes requested at
+        kernel launch via `ub=`.
+
+        This returns the extent of the launch-sized dynamic UB region starting
+        at `tla.arch.get_dyn_ub()`, excluding static UB allocations and
+        alignment padding. It returns `0` when the kernel does not declare a
+        dynamic UB region via `tla.arch.get_dyn_ub()`, or when launched with
+        `ub=0` (or without `ub=`).
+
+        The value is constant for the lifetime of a launch, so repeated queries
+        can share one result. It is available across SIMD, SIMT, and MIX
+        kernels, including directly inside `tla.vec.func(mode="simd")` and
+        `tla.vec.func(mode="simt")`.
+
+    Parameters:
+        - None.
+
+    Returns:
+
+    - `Int32`: Launch-time dynamic UB size in bytes (`ub=`).
+
+    Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function;
+          rejected on the host.
+        - Returns `0` unless the kernel declares a dynamic UB region with
+          `tla.arch.get_dyn_ub()` and the host passes a positive `ub=` at
+          launch.
+        - Passing a positive `ub=` at launch raises an error when the kernel
+          does not declare a dynamic UB region via `tla.arch.get_dyn_ub()`.
+        - Ascend 950 (arch 3510).
+
+    Example:
+        ```python
+        with tla.vector():
+            dyn_ub = tla.arch.get_dyn_ub(tla.Float16, byte_alignment=256)
+            dyn_bytes = tla.arch.dynamic_ub_size()
+            max_elems = dyn_bytes // 2  # Two bytes per Float16 element.
+        ```
+    """
+    api = "arch.dynamic_ub_size"
+    _require_frontend_state(api)
+    i32 = mlir_ir.IntegerType.get_signless(32)
+    return Int32(_tla_ops_gen.arch_dynamic_ub_size(i32, loc=loc))
+
+
+@dsl_user_op
+def arch_get_program_counter(*, loc: mlir_ir.Location | None = None) -> Int64:
+    """Directory: System Variable Access / Counters
+
+    Description:
+        Read the issuing core's scalar program counter (`Int64`, low 48 bits
+        valid, upper 16 bits zeroed).
+
+        The PC is the address of the read instruction in the generated code.
+        The compiler may share that instruction across source calls, so a
+        loop iteration and the read after the loop can return the same PC.
+        Addresses need not increase in execution order.
+
+    Parameters:
+        - None.
+
+    Returns:
+
+    - `Int64`: Program counter bit pattern with the low 48 bits preserved
+      and upper 16 bits zeroed.
+
+    Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function.
+        - Legal in scalar code inside `tla.cube()`, `tla.vector()`, or at kernel
+          top level (AIV, AIC, and MIX kernels).
+        - Unavailable on the host and inside `tla.vec.func` (both `mode="simd"`
+          and `mode="simt"`): SIMD vector functions execute on the vector
+          sequencer without a scalar PC read instruction, and hoisting out of
+          the vector function would report the caller's address instead of the
+          in-body sampling point.
+        - Ascend 950 (arch 3510).
+
+    Example:
+        ```python
+        with tla.vector():
+            pc_start = tla.arch.get_program_counter()
+            ...
+            pc_end = tla.arch.get_program_counter()
+            pc_out_gm[0] = pc_start
+            pc_out_gm[1] = pc_end
+        ```
+    """
+    api = "arch.get_program_counter"
+    _require_frontend_state(api)
+    if _runtime._has_enclosing_region("vec.func"):
+        if _runtime._in_simt_vec_func():
+            _op_error(api, "is unavailable inside tla.vec.func(mode='simt')")
+        _op_error(
+            api,
+            "reads the AI Core scalar PC register and cannot execute inside tla.vec.func(mode='simd'); "
+            "place it in an enclosing scalar scope (tla.vector(), tla.cube(), or kernel top level)",
+        )
+    i64 = mlir_ir.IntegerType.get_signless(64)
+    return Int64(_tla_ops_gen.arch_get_program_counter(i64, loc=loc))
+
+
+@dsl_user_op
 def arch_thread_block_dim(*, loc: mlir_ir.Location | None = None) -> tuple[Int32, Int32, Int32]:
     """Directory: System Variable Access / Architecture Helpers
     Description:
         Return the enclosing thread block's `(x, y, z)` extents.
 
-        These are the values the region was declared with in
-        `tla.vec.func(thread_block_dim=...)`, read back as `Int32` so a thread
-        can use them in index arithmetic -- most often as the stride of the loop
-        over the elements it owns.
+        The compiler folds each used component to the value declared in
+        `tla.vec.func(thread_block_dim=...)`, even for loops without unroll hints.
+        The API returns `Int32` values for index arithmetic, such as the step of
+        a loop over the elements assigned to each thread.
 
-        This is the *thread* geometry of one block, not the grid: the number of
-        blocks (AI Cores) in the launch is `tla.arch.block_num()`.
+        Use `tla.arch.block_num()` for the number of blocks in the launch.
 
         Parameters:
         - None.
@@ -16159,11 +19526,56 @@ def arch_get_datablock_size_in_bytes() -> int:
     return 32
 
 
+_ON_CHIP_SCOPES = (
+    AddressSpace.l1,
+    AddressSpace.l0a,
+    AddressSpace.l0b,
+    AddressSpace.l0c,
+    AddressSpace.ub,
+    AddressSpace.biasbuf,
+    AddressSpace.ssbuf,
+)
+
+_SSBUF_SLOT_BYTES = 32
+_SSBUF_DTYPES = (
+    Bool,
+    Int8,
+    UInt8,
+    Int16,
+    UInt16,
+    Int32,
+    UInt32,
+    Int64,
+    UInt64,
+    Float16,
+    BFloat16,
+    Float32,
+    Float64,
+)
+
+
 def arch_get_capacity_in_bytes(mem_scope: AddressSpace) -> int:
     """Directory: System Variable Access / Architecture Helpers
     Description:
-        Return the byte capacity of an on-chip memory space for the compile
-        target.
+        Return the physical byte capacity of an on-chip memory space for the
+        compile target.
+
+        On Ascend 950, `tla.AddressSpace.ub` reports 256 KiB of physical UB.
+        The default reserve uses 2 KiB for general purposes and 6 KiB for
+        the VF stack. Pure SIMD kernels can use `256 - 2 - 6 = 248` KiB.
+        Enabling both `--cce-disable-asc-reserved-ubuf` and
+        `--cce-disable-vf-stack-reserved-ubuf` releases the full 8 KiB.
+
+        Kernels with SIMT code also need at least 32 KiB of Data Cache.
+        With the default reserve, `256 - 32 - 8 = 216` KiB is an upper
+        bound. The host also budgets 2 KiB for SIMT runtime overhead.
+        Use `tla.arch.dynamic_ub_size()` inside a kernel to query the
+        launch-time dynamic UB size requested with `ub=`.
+
+        On the host, `compiled.get_kernel_ub_size()` reports static usage.
+        `compiled.max_ub_bytes` is zero without a dynamic region. Otherwise
+        it returns `max(0, ub_programmable_bytes - ub_dynamic_base)`, the
+        programmable budget less the aligned start offset, in bytes.
 
         Parameters:
         - `mem_scope` (`AddressSpace`): On-chip space to query; see
@@ -16181,15 +19593,6 @@ def arch_get_capacity_in_bytes(mem_scope: AddressSpace) -> int:
         ```
     """
     from .base_dsl.arch import get_localmem_capacity_bytes
-
-    _ON_CHIP_SCOPES: tuple[AddressSpace, ...] = (
-        AddressSpace.l1,
-        AddressSpace.l0a,
-        AddressSpace.l0b,
-        AddressSpace.l0c,
-        AddressSpace.ub,
-        AddressSpace.biasbuf,
-    )
 
     if not isinstance(mem_scope, AddressSpace) or mem_scope not in _ON_CHIP_SCOPES:
         supported = ", ".join(f"tla.AddressSpace.{scope.name.upper()}" for scope in _ON_CHIP_SCOPES)
@@ -16225,7 +19628,28 @@ def allocate(
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - `mem_scope` must be on-chip (`l1` / `l0a` / `l0b` / `l0c` / `ub` /
-          `biasbuf`), not `gm` / `generic`; `shape` must be fully static.
+          `biasbuf` / `ssbuf`). Provide a fully static `shape`.
+        - Allocate SSBuf at the top level of a C1V2 MIX kernel on Ascend 950PR
+          and 950DT (`dav-3510`). Each block has a separate 3 KiB region shared
+          by its AIC and two AIVs. A positive, static rank-1 shape reserves
+          one 32-byte slot per element. Set `byte_alignment=32`. Supported types
+          are `Bool`, `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32`, `UInt32`,
+          `Int64`, `UInt64`, `Float16`, `BFloat16`, `Float32`, and `Float64`.
+          Scalar access uses 32-bit or 64-bit storage and preserves the
+          logical dtype and bit pattern.
+        - Use `tla.make_tensor` with a static rank-1 `VectorLayout` that fits
+          the allocation, unit logical stride, matching origin shape, and zero
+          coordinate. Each index advances by 32 bytes. Access `slots[i]` from
+          Scalar code in `tla.cube()` or `tla.vector()`. The caller must keep
+          a runtime index within the view's bounds.
+        - Set a mode 4 cross-core flag on the `SCALAR` pipe after writing and
+          wait for the flag before reading. Before reusing a slot, wait for the
+          consumer to acknowledge that it has read the value.
+          [SSBuf scalar handoff example](../../../tests/end_to_end/ssbuf_scalar_handoff.py)
+        - To manage SSBuf within a kernel, use either `tla.allocate` or a
+          `tla.extern` implementation that manages its own SSBuf. Mixing them can
+          cause overlapping SSBuf byte ranges or conflicting cross-core flag IDs.
+          A kernel that allocates SSBuf with `tla.allocate` can call `tla.mmad`.
         - `byte_alignment` must be a whole multiple of the space's local-memory
           alignment, since a buffer cannot start mid-block: 32 bytes for `l1` / `ub`, 512 for
           `l0a` / `l0b`, 1024 for `l0c`, 64 for `biasbuf`. L0C is stricter than
@@ -16270,11 +19694,21 @@ def allocate(
     dtype, element_bits = _require_allocation_dtype("allocate", dtype)
     align = _require_byte_alignment("allocate", byte_alignment, 3)
     addr_token = _require_pointer_addrspace("allocate", mem_scope, 2)
-    if mem_scope in (AddressSpace.generic, AddressSpace.gm):
+    if mem_scope not in _ON_CHIP_SCOPES:
         _op_error(
             "allocate",
-            "invalid argument 'mem_scope' (position 2): expected on-chip AddressSpace (l1, l0a, l0b, l0c, ub, biasbuf)",
+            "invalid argument 'mem_scope' (position 2): expected on-chip AddressSpace (l1, l0a, l0b, l0c, ub, biasbuf, ssbuf)",
         )
+    if mem_scope is AddressSpace.ssbuf:
+        if mlir_ir.InsertionPoint.current.block.owner.name != "tla.func":
+            _op_error("allocate", "SSBuf allocation must be at the top level of a MIX kernel")
+        if len(_flatten_tla_tuple(shape)) != 1:
+            _op_error("allocate", "SSBuf requires a rank-1 allocation shape")
+        if dtype not in _SSBUF_DTYPES:
+            _op_error("allocate", f"unsupported SSBuf dtype: {dtype.__name__}")
+        if align != _SSBUF_SLOT_BYTES:
+            _op_error("allocate", "SSBuf slots require byte_alignment=32")
+        element_bits = _SSBUF_SLOT_BYTES * _BITS_PER_BYTE
     align = _resolve_allocation_alignment("allocate", mem_scope, align)
     size_bytes = _round_up(
         _static_allocation_size_bytes("allocate", shape, dtype, element_bits),
@@ -16461,6 +19895,53 @@ def arch_clz(value: Any, *, loc: mlir_ir.Location | None = None) -> Int64:
 
 
 @dsl_user_op
+def arch_bfind(value: Int32 | UInt32 | Int64 | UInt64, *, loc: mlir_ir.Location | None = None) -> UInt32:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Find the highest set bit of an unsigned scalar or the highest bit
+        that differs from the sign bit of a signed scalar.
+
+        `bfind` zero-extends `UInt32` to `UInt64` and sign-extends `Int32` to `Int64`.
+        For unsigned inputs, it counts leading zeros. For signed inputs, it
+        counts consecutive bits that match the sign bit, starting just below it.
+        It converts the resulting `Int64` count to a `UInt32` bit index.
+
+        Parameters:
+        - `value`: an `Int32`, `UInt32`, `Int64` or `UInt64` scalar.
+
+        Returns:
+
+        - `UInt32`: the bit index, with bit 0 at the least significant end.
+          Returns `0xffffffff` for zero and for signed `-1`.
+
+        Constraints:
+        - Call inside `tla.cube()` or `tla.vector()` in a `@tla.kernel`,
+          outside `tla.vec.func`. Ascend 950 (3510) only.
+
+        Example:
+        ```python
+        with tla.vector():
+            pos = tla.arch.bfind(tla.Int64(-2))  # 0
+            high = tla.arch.bfind(tla.UInt32(0x80000000))  # 31
+        ```
+    """
+    name = "arch.bfind"
+    _require_frontend_state(name)
+    _require_core_region(name)
+    operand = _resolve_bound_value(value)
+    if isinstance(operand, (Int32, UInt32, Int64, UInt64)):
+        operand = operand.ir_value(loc=loc)
+    if not isinstance(operand, mlir_ir.Value) or not mlir_ir.IntegerType.isinstance(operand.type):
+        _op_error(name, "value must be an Int32, UInt32, Int64 or UInt64 scalar")
+    dtype = mlir_ir.IntegerType(operand.type)
+    if dtype.width not in (32, 64):
+        _op_error(name, f"value must be an Int32, UInt32, Int64 or UInt64 scalar, got {dtype}")
+    carrier = _as_signless_int_ssa(operand, dtype.width, what=name, loc=loc)
+    result = _tla_ops_gen.scalar_bfind(mlir_ir.IntegerType.get_signless(32), carrier, dtype.is_unsigned, loc=loc)
+    return UInt32(_as_unsigned_view(result, 32, loc=loc))
+
+
+@dsl_user_op
 def arch_sff0(value: Any, *, loc: mlir_ir.Location | None = None) -> Int64:
     """Directory: System Variable Access / Architecture Helpers
     Description:
@@ -16526,6 +20007,61 @@ def arch_sff1(value: Any, *, loc: mlir_ir.Location | None = None) -> Int64:
         ```
     """
     return _emit_arch_bit_op("arch.sff1", "sff1", value, loc=loc)
+
+
+@dsl_user_op
+def arch_popc(value: Any, *, loc: mlir_ir.Location | None = None) -> Int32:
+    """Directory: System Variable Access / Architecture Helpers
+    Description:
+        Count the `1` bits in the binary representation of a per-thread
+        `UInt32` or `UInt64` scalar.
+
+        The 32-bit input counts bits in `[0, 32]`, the 64-bit input in
+        `[0, 64]`. This is the SIMT `__popc` query: it runs once per thread and
+        is available only inside a SIMT region, not on the core's scalar unit.
+
+        Parameters:
+        - `value`: a `UInt32` or `UInt64` scalar, a non-negative Python `int`
+          that fits 64 bits, or a runtime scalar argument of that type.
+          A Python `int` below 2**32 is treated as `UInt32`, otherwise as
+          `UInt64`. Construct non-literal integers with the matching unsigned
+          type.
+
+        Returns:
+
+        - `Int32`: the number of `1` bits in the input.
+
+        Constraints:
+        - Must be called inside a `@tla.kernel`-decorated kernel function.
+        - Only available inside `tla.vec.func(mode="simt")`.
+        - A 32-bit input calls the Ascend C SIMT `__popc(unsigned int)`; a
+          64-bit input calls `__popc(unsigned long long)`.
+
+        Example:
+        ```python
+        with tla.vec.func(mode="simt", thread_block_dim=32):
+            tid, _, _ = tla.arch.thread_idx()
+            mask = tla.arch.vote_ballot_sync(tid % 2 == 0)
+            n = tla.arch.popc(mask)
+        ```
+    """
+    _require_arch_warp_region("arch.popc")
+    if isinstance(value, bool):
+        _op_error("arch.popc", "value must be a UInt32 or UInt64 scalar, not bool")
+    if isinstance(value, int):
+        if not 0 <= value < (1 << 64):
+            _op_error("arch.popc", "value must be a non-negative Python int that fits in 64 bits")
+        num = UInt32(value) if value < (1 << 32) else UInt64(value)
+    else:
+        num = value if isinstance(value, Numeric) else as_numeric(value)
+        if type(num) not in (UInt32, UInt64):
+            _op_error(
+                "arch.popc",
+                f"value must be a UInt32 or UInt64 scalar; got {type(num).__name__}",
+            )
+    operand = num.ir_value(loc=loc)
+    result = _tla_ops_gen.arch_popc(mlir_ir.IntegerType.get_signless(32), operand, loc=loc)
+    return Int32(result)
 
 
 # Largest divisor the fast-division closed form / long division is defined on.
@@ -16952,15 +20488,15 @@ def make_ptr(
     Description:
         Build a pointer from an address value.
 
-        Inside ``@tla.kernel``: builds `!tla.ptr`. Outside a kernel: same
-        ``Pointer`` type holding a Host address for Host ``tla.make_tensor``
-        (no MLIR); ``value`` must be a Python ``int`` address.
+        Inside `@tla.kernel`: builds `!tla.ptr`. Outside a kernel: same
+        `Pointer` type holding a Host address for Host `tla.make_tensor`
+        (no MLIR); `value` must be a Python `int` address.
 
         Parameters:
         - `dtype` (`type[Numeric] | None`): Pointee element type; `None` means
           `Int8`. Required.
         - `value` (`int | Numeric | address SSA`): Address value. Required.
-          Host path requires ``int``.
+          Host path requires `int`.
         - `mem_space` (`AddressSpace`): Address space of the pointer. Optional, default `AddressSpace.gm`.
         - `assumed_align` (`int | None`): Assumed alignment in bytes. Optional, default `None`.
 
@@ -16976,6 +20512,10 @@ def make_ptr(
     """
     if dtype is not None and (not isinstance(dtype, type) or not issubclass(dtype, Numeric) or not dtype.dtype):
         _op_error("make_ptr", f"expects dtype to be a type of Numeric, but got {dtype}")
+    if mem_space is AddressSpace.rmem:
+        _op_error("make_ptr", "rmem storage is created with tla.make_rmem_tensor")
+    if mem_space is AddressSpace.ssbuf:
+        _op_error("make_ptr", "SSBuf storage is created with tla.allocate")
     dt = Int8 if dtype is None else dtype
 
     if _runtime._current_frontend_state() is None:
@@ -17042,6 +20582,8 @@ def recast_ptr(
     alloc_size_bytes = getattr(ptr, "_alloc_size_bytes", None)
     p = _coerce_pointer_arg(ptr)
     src_ty = p._ptr_ty
+    if src_ty.addrspace == "ssbuf":
+        _op_error("recast_ptr", "SSBuf pointers only support tla.make_tensor")
     new_pointee = dtype.mlir_type(ctx)
     out_ptr_ty = PtrType.get(new_pointee, src_ty.addrspace, src_ty.alignment, context=ctx)
     return _Pointer(
@@ -17059,6 +20601,10 @@ def _emit_tensor_ptr(source: mlir_ir.Value, loc: mlir_ir.Location | None = None)
     """
     _require_frontend_state("tensor_ptr")
     ptr_ty = _tla_type_bridge.tensor_ptr_type_get(source.type)
+    if _tla_type_bridge.ptr_addrspace(ptr_ty) == "rmem":
+        _op_error("tensor_ptr", "rmem tensors support only scalar element access")
+    if _tla_type_bridge.ptr_addrspace(ptr_ty) == "ssbuf":
+        _op_error("tensor_ptr", "SSBuf tensors support only scalar element access")
     op = mlir_ir.Operation.create(
         "tla.tensor_ptr",
         operands=[source],
@@ -17084,6 +20630,10 @@ def _emit_tensor_ptr_with_coord(source: mlir_ir.Value, loc: mlir_ir.Location | N
     """
     _require_frontend_state("tensor_ptr_with_coord")
     ptr_ty = _tla_type_bridge.tensor_ptr_type_get(source.type)
+    if _tla_type_bridge.ptr_addrspace(ptr_ty) == "rmem":
+        _op_error("tensor_ptr_with_coord", "rmem tensors support only scalar element access")
+    if _tla_type_bridge.ptr_addrspace(ptr_ty) == "ssbuf":
+        _op_error("tensor_ptr_with_coord", "SSBuf tensors support only scalar element access")
     op = mlir_ir.Operation.create(
         "tla.tensor_ptr_with_coord",
         operands=[source],
@@ -17104,8 +20654,11 @@ _require_generated("set_flag")
 _require_generated("store")
 _require_generated("wait_flag")
 _require_generated("pipe_barrier")
+_require_generated("nop")
 _require_generated("prof_start")
 _require_generated("prof_end")
+_require_generated("trace_start")
+_require_generated("trace_end")
 _require_generated("trap")
 _require_generated("mutex")
 _require_generated("mutex_lock")
@@ -17147,7 +20700,7 @@ _require_generated("mull")
 _require_generated("deinterleave")
 _require_generated("pack")
 _require_generated("unpack")
-for _unary_op_name in ("exp", "log", "sqrt", "abs", "neg"):
+for _unary_op_name in ("exp", "log", "log2", "log10", "sqrt", "abs", "neg"):
     _require_generated(_unary_op_name)
 _require_generated("cmp")
 _require_generated("arch_block_idx")
@@ -17164,7 +20717,9 @@ _require_generated("arch_vote_all")
 _require_generated("arch_vote_any")
 _require_generated("arch_lanemask")
 _require_generated("arch_warp_reduce")
+_require_generated("arch_popc")
 _require_generated("scalar_bit_op")
+_require_generated("scalar_bfind")
 _require_generated("scalar_fast_div_divisor")
 _require_generated("scalar_simd_fast_div")
 _require_generated("scalar_simd_fast_mod")
@@ -17173,22 +20728,58 @@ _require_generated("simt_fast_mod")
 _require_generated("simt_add")
 _require_generated("simt_sub")
 _require_generated("simt_mul")
+_require_generated("simt_mul_hi")
 _require_generated("simt_div")
 _require_generated("simt_abs")
 _require_generated("simt_exp")
+_require_generated("simt_log2")
+_require_generated("simt_log10")
 _require_generated("simt_sqrt")
+_require_generated("simt_floor")
+_require_generated("simt_trunc")
+_require_generated("simt_fma")
+_require_generated("simt_rem")
+_require_generated("simt_roundeven")
+_require_generated("simt_round")
+_require_generated("simt_sin")
+_require_generated("simt_cos")
+_require_generated("simt_tan")
+_require_generated("simt_erfc")
+_require_generated("simt_erfinv")
+_require_generated("simt_expm1")
+_require_generated("simt_signbit")
+_require_generated("simt_asin")
+_require_generated("simt_acos")
+_require_generated("simt_atan")
+_require_generated("simt_sinh")
+_require_generated("simt_cosh")
+_require_generated("simt_tanh")
 _require_generated("simt_pow")
+_require_generated("simt_isnan")
+_require_generated("simt_isinf")
+_require_generated("simt_isfinite")
 _require_generated("simt_load")
 _require_generated("simt_store")
 _require_generated("simt_atomic_add")
+_require_generated("simt_atomic_cas")
+_require_generated("simt_atomic_sub")
+_require_generated("simt_atomic_max")
+_require_generated("simt_atomic_or")
+_require_generated("simt_atomic_exch")
 _require_generated("arch_sync_threads")
 _require_generated("arch_dcci_cacheline")
+_require_generated("arch_dcci_ub_cacheline")
 _require_generated("arch_dcci_cachelines")
 _require_generated("arch_dci")
-_require_generated("simd_atomic_add")
-_require_generated("simd_atomic_exch")
+_require_generated("arch_atomic_add")
+_require_generated("arch_atomic_exch")
+_require_generated("arch_atomic_cas")
+_require_generated("arch_atomic_max")
+_require_generated("arch_atomic_min")
 _require_generated("arch_get_ar")
 _require_generated("arch_clear_ar")
+_require_generated("arch_dynamic_ub_size")
+_require_generated("arch_get_program_counter")
 _require_generated("arch_load_bypass_dcache")
 _require_generated("arch_store_bypass_dcache")
 _require_generated("inttoptr")
@@ -17196,6 +20787,7 @@ _require_generated("recast_ptr")
 
 arch = _Namespace()
 arch._set("sub_exp", arch_sub_exp)
+arch._set("mul_hi", arch_mul_hi)
 arch._set("VLx2", _Sentinel("tla.arch.VLx2"))
 arch._set("dcache_prefetch", arch_dcache_prefetch)
 arch._set("dcci_cacheline", arch_dcci_cacheline)
@@ -17207,13 +20799,19 @@ arch._set("atomic_exch", arch_atomic_exch)
 arch._set("bcnt0", arch_bcnt0)
 arch._set("bcnt1", arch_bcnt1)
 arch._set("clz", arch_clz)
+arch._set("bfind", arch_bfind)
 arch._set("sff0", arch_sff0)
 arch._set("sff1", arch_sff1)
+arch._set("popc", arch_popc)
 arch._set("axpy", arch_axpy)
 arch._set("sub_abs", arch_sub_abs)
 arch._set("muls_cast", arch_muls_cast)
 arch._set("get_ctrl", arch_get_ctrl)
 arch._set("set_ctrl", arch_set_ctrl)
+arch._set("get_saturation_mode", arch_get_saturation_mode)
+arch._set("set_saturation_mode", arch_set_saturation_mode)
+arch._set("get_saturation_strategy", arch_get_saturation_strategy)
+arch._set("set_saturation_strategy", arch_set_saturation_strategy)
 arch._set("block_idx", arch_block_idx)
 arch._set("sub_block_idx", arch_sub_block_idx)
 arch._set("block_num", arch_block_num)
@@ -17244,13 +20842,23 @@ arch._set("shuffle_sync_down", arch_shuffle_sync_down)
 arch._set("shuffle_sync_bfly", arch_shuffle_sync_bfly)
 arch._set("inplace_mul_add", arch_inplace_mul_add)
 arch._set("atomic_add", arch_atomic_add)
+arch._set("atomic_cas", arch_atomic_cas)
+arch._set("atomic_sub", arch_atomic_sub)
+arch._set("atomic_max", arch_atomic_max)
+arch._set("atomic_min", arch_atomic_min)
+arch._set("atomic_or", arch_atomic_or)
 arch._set("mul_inplace_add", arch_mul_inplace_add)
 arch._set("get_capacity_in_bytes", arch_get_capacity_in_bytes)
 arch._set("get_vec_len_in_bytes", arch_get_vec_len_in_bytes)
 arch._set("get_datablock_size_in_bytes", arch_get_datablock_size_in_bytes)
 arch._set("get_dyn_ub", arch_get_dyn_ub)
+arch._set("get_arch_version", arch_get_arch_version)
+arch._set("dynamic_ub_size", arch_dynamic_ub_size)
+arch._set("get_program_counter", arch_get_program_counter)
 arch._set("zN", _LayoutTag("zN"))
 arch._set("nZ", _LayoutTag("nZ"))
+arch._set("zNSmallC0", _LayoutTag("zNSmallC0"))
+arch._set("nZSmallC0", _LayoutTag("nZSmallC0"))
 arch._set("zZMxScale", _LayoutTag("zZMxScale"))
 arch._set("nNMxScale", _LayoutTag("nNMxScale"))
 arch._set("RowMajorMxScaleA", _LayoutTag("RowMajorMxScaleA"))
@@ -17358,8 +20966,8 @@ def create_mask(
           `Bool` uses one byte per lane and produces `!tla.mask<256>`.
           Optional, default `Float32`.
         - `length` (`_Sentinel | None`): `None` selects one VL (default).
-          `tla.arch.VLx2` produces `!tla.mask<64>` for `VectorSSA[dtype, 2]` with dtype `Int64` or `UInt64`.
-          Use `length=None` with CANN toolkit 9.2.0.
+          `tla.arch.VLx2` produces a 128-lane mask for `ComplexFloat16` and a
+          64-lane mask for `Int64`, `UInt64` and `ComplexFloat32`.
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
@@ -17407,14 +21015,15 @@ def update_mask(
     """Directory: SIMD Vector Compute / Mask Compute
 
     Description:
-        Create a tail mask and return the remaining element count.
+        Create a tail mask and return `max(true_shape - lanes, 0)`, where
+        `lanes` is the number of elements processed by the selected register length.
 
         Parameters:
-        - `true_shape` (`IndexLike`): Shape of the currently valid (true) region. Required.
+        - `true_shape` (`IndexLike`): Non-negative number of elements still to process. Required.
         - `dtype` (`DTypeLike`): Element type associated with the mask. Optional, default `Float32`.
         - `length` (`_Sentinel | None`): `None` selects one VL (default).
-          `tla.arch.VLx2` produces a 64-lane tail mask for `Int64` or `UInt64`.
-          Use `length=None` with CANN toolkit 9.2.0.
+          `tla.arch.VLx2` produces a 128-lane tail mask for `ComplexFloat16` and a
+          64-lane tail mask for `Int64`, `UInt64` and `ComplexFloat32`.
 
         Constraints:
         - Must be called inside a `@tla.kernel`-decorated kernel function.
@@ -17616,6 +21225,8 @@ def _resolve_arch_layout_tag(value: Any | None, *, for_op: str) -> str:
     token = _name_token(value)
     if token is None:
         raise TypeError(f"{for_op}: layout sentinel produced no token: {value!r}")
+    if token in _SMALL_C0_LAYOUT_TOKENS:
+        _op_error(for_op, f"create {token} L1 tensors with tla.make_tensor_like")
     return token
 
 
@@ -17723,6 +21334,96 @@ def prof_scope(*, loc: mlir_ir.Location | None = None) -> _ProfScope:
     return _ProfScope(loc)
 
 
+@dataclass(frozen=True)
+class _TraceMarker:
+    op_name: str
+    region: str | None
+    pipe: str
+    apid: int
+    loc: mlir_ir.Location | None
+
+
+def _emit_trace(op_name: str, pipe: PipeLike | int, apid: int | None, loc: mlir_ir.Location | None) -> None:
+    _require_frontend_state(op_name)
+    state = _runtime._current_frontend_state()
+    if apid is None:
+        apid, pipe = pipe, _runtime.pipes.SCALAR
+    if isinstance(apid, bool) or not isinstance(apid, int) or not 0 <= apid <= 1023:
+        _op_error(op_name, "apid must be a compile-time Python int in [0, 1023]")
+    if _runtime._has_enclosing_region("vec.func"):
+        mode = "SIMT" if _runtime._in_simt_vec_func() else "SIMD"
+        _op_error(op_name, f"trace markers are unsupported inside a {mode} vector function")
+
+    _require_pipe(op_name, "pipe", pipe, 0)
+    token = str(_token(pipe))
+    region = state.active_regions[0] if state.active_regions else None
+    if token == "all":
+        _op_error(op_name, f"unsupported trace pipe '{token}' in {region or 'kernel'}")
+
+    emit = _tla_ops_gen.trace_start if op_name == "trace_start" else _tla_ops_gen.trace_end
+    emit(_pipe_attr_from_token(token, loc=loc), apid, loc=loc)
+    state.trace_markers.append(_TraceMarker(op_name, region, token, apid, loc))
+
+
+@dsl_user_op
+def trace_start(
+    pipe: PipeLike | int = _runtime.pipes.SCALAR, apid: int | None = None, *, loc: mlir_ir.Location | None = None
+) -> None:
+    """Directory: Debug APIs
+    Description:
+        Start a trace interval on the selected pipe. An all-pipe barrier precedes and follows the start marker.
+
+        Parameters:
+        - `pipe` selects a single pipeline from `tla.pipes` at compile time. `ALL` is invalid.
+        - `apid` is the interval ID, a compile-time Python integer from 0 through 1023.
+        - Use `tla.trace_start(apid)` for `SCALAR` or `tla.trace_start(pipe, apid)` to select a pipe.
+
+        Constraints:
+        - Both cores support `SCALAR` and `MTE2`. Cube also supports `CUBE`, `MTE1` and `FIX`. Vector also supports `VECTOR` and `MTE3`.
+        - An unsupported pipe in a single-core kernel or inside `tla.cube()` or `tla.vector()` causes a compilation error.
+        - In a MIX kernel, only `SCALAR` and `MTE2` are valid outside `tla.cube()` and `tla.vector()`. Place markers for other pipes inside the corresponding core region.
+        - Close the interval with `tla.trace_end` on the same core and pipe before reusing the ID. In MIX kernels, kernel-level and region markers share IDs on each issuing core.
+        - Place trace markers outside `tla.vec.func()` in both SIMD and SIMT modes.
+
+        Example:
+        ```python
+        with tla.cube():
+            tla.trace_start(tla.pipes.CUBE, 2)
+            tla.mmad(acc, lhs, rhs, init_c=True)
+            tla.trace_end(tla.pipes.CUBE, 2)
+        ```
+    """
+    _emit_trace("trace_start", pipe, apid, loc)
+
+
+@dsl_user_op
+def trace_end(
+    pipe: PipeLike | int = _runtime.pipes.SCALAR, apid: int | None = None, *, loc: mlir_ir.Location | None = None
+) -> None:
+    """Directory: Debug APIs
+    Description:
+        End the interval opened by `tla.trace_start`. An all-pipe barrier precedes and follows the end marker.
+
+        Parameters:
+        - `pipe` and `apid` must match the start marker on the same core.
+        - Use `tla.trace_end(apid)` for `SCALAR` or `tla.trace_end(pipe, apid)` to select a pipe.
+
+        Constraints:
+        - Pair the markers on every execution path. The compiler checks the emitted marker order on each core.
+        - In a MIX kernel, only `SCALAR` and `MTE2` are valid outside `tla.cube()` and `tla.vector()`.
+        - Place trace markers outside `tla.vec.func()` in both SIMD and SIMT modes.
+
+        Example:
+        ```python
+        with tla.cube():
+            tla.trace_start(0)
+            tla.mmad(acc, lhs, rhs, init_c=True)
+            tla.trace_end(0)
+        ```
+    """
+    _emit_trace("trace_end", pipe, apid, loc)
+
+
 __all__ = [
     "TlaCoreAPIError",
     "ceil_div",
@@ -17735,6 +21436,7 @@ __all__ = [
     "tile_view",
     "get_tile",
     "make_tensor",
+    "make_rmem_tensor",
     "make_tensor_like",
     "copy",
     "print",
@@ -17746,11 +21448,14 @@ __all__ = [
     "set_flag",
     "wait_flag",
     "pipe_barrier",
+    "nop",
     "sync_all",
     "sync_all_aiv",
     "prof_start",
     "prof_end",
     "prof_scope",
+    "trace_start",
+    "trace_end",
     "local_mem_bar",
     "data_sync_barrier",
     "mutex",
@@ -17787,9 +21492,36 @@ __all__ = [
     "bitwise_xor",
     "exp",
     "log",
+    "log2",
+    "log10",
+    "log1p",
+    "rsqrt",
     "sqrt",
+    "floor",
+    "ceil",
+    "trunc",
+    "roundeven",
+    "round",
     "abs",
+    "fma",
+    "rem",
+    "sin",
+    "cos",
+    "tan",
+    "erfc",
+    "erfinv",
+    "expm1",
+    "signbit",
+    "asin",
+    "acos",
+    "atan",
+    "sinh",
+    "cosh",
+    "tanh",
     "neg",
+    "isnan",
+    "isinf",
+    "isfinite",
     "interleave",
     "addc",
     "subc",
@@ -17866,3 +21598,37 @@ _tla_ast_decorators._register_trusted_dsl_types(
         if isinstance(candidate, type) and getattr(candidate, "__module__", None) in _TRUSTED_DSL_TYPE_MODULES
     )
 )
+
+# Document functions under ``tla.math.*`` and keep their top-level aliases.
+# ``tla.math.floor`` and ``tla.math.roundeven`` are the documented spellings
+# and ``tla.floor`` / ``tla.roundeven`` stay as compatibility aliases; both
+# names are the same objects. Keep it under a private name -- this module
+# already imports the stdlib ``math`` module and must not shadow it.
+_math_namespace = _Namespace()
+_math_namespace._set("log2", log2)
+_math_namespace._set("log10", log10)
+_math_namespace._set("floor", floor)
+_math_namespace._set("ceil", ceil)
+_math_namespace._set("trunc", trunc)
+_math_namespace._set("log1p", log1p)
+_math_namespace._set("rsqrt", rsqrt)
+_math_namespace._set("fma", fma)
+_math_namespace._set("rem", rem)
+_math_namespace._set("roundeven", roundeven)
+_math_namespace._set("round", round)
+_math_namespace._set("sin", sin)
+_math_namespace._set("cos", cos)
+_math_namespace._set("tan", tan)
+_math_namespace._set("erfc", erfc)
+_math_namespace._set("erfinv", erfinv)
+_math_namespace._set("expm1", expm1)
+_math_namespace._set("signbit", signbit)
+_math_namespace._set("isnan", isnan)
+_math_namespace._set("isinf", isinf)
+_math_namespace._set("isfinite", isfinite)
+_math_namespace._set("asin", asin)
+_math_namespace._set("acos", acos)
+_math_namespace._set("atan", atan)
+_math_namespace._set("sinh", sinh)
+_math_namespace._set("cosh", cosh)
+_math_namespace._set("tanh", tanh)

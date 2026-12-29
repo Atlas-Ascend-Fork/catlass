@@ -27,8 +27,10 @@ _SIGNED_DTYPE = {8: tla.Int8, 16: tla.Int16, 32: tla.Int32, 64: tla.Int64}
 # Build a full register of 32-bit lanes before bitcasting to 64-bit lanes.
 _FULL_DTYPE = {**_SIGNED_DTYPE, 64: tla.Int32}
 _PACK_CASES = [
+    ("mask", tla.Int64, tla.Int32),
     ("mask", tla.Int32, tla.Int16),
     ("mask", tla.Int16, tla.Int8),
+    ("mask", tla.Int8, tla.Int8),
     *[("vector", src, dst) for src, dst in _PACK_VECTOR_PAIRS],
 ]
 
@@ -74,6 +76,30 @@ def test_pack_emits_mlir(src_kind, src_dtype, dst_dtype, part) -> None:
         src_type = f"ui{src_bits}" if src_dtype.dtype.startswith("u") else f"i{src_bits}"
         assert f"!tla.vector<{2048 // src_bits}x{src_type}>" in line
         assert f"!tla.vector<{2048 // dst_bits}xui{dst_bits}>" in line
+
+
+@tla.kernel
+def _pack_x2_emit(src: tla.Tensor, part: tla.Constexpr[tla.RegPart]) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simd"):
+            params = tla.params.NormalLoadParams(length=tla.arch.VLx2)
+            tla.pack(src.load(params), part=part)
+
+
+@pytest.mark.parametrize(("dtype", "element"), [(tla.Int64, "i64"), (tla.UInt64, "ui64")])
+def test_pack_x2_emits_uint32(dtype, element) -> None:
+    src = make_fake_tensor(dtype, (64,), (1,), addrspace=tla.AddressSpace.ub, assumed_align=256)
+    mlir = _pack_x2_emit.dump_mlir(type_args=(src, tla.RegPart.LOW))
+    (line,) = [line for line in mlir.splitlines() if "tla.pack" in line]
+    assert f"!tla.vector_x2<{element}>" in line
+    assert "!tla.vector<64xui32>" in line
+
+
+@pytest.mark.parametrize("dtype", [tla.Int64, tla.UInt64])
+def test_pack_x2_rejects_high(dtype) -> None:
+    src = make_fake_tensor(dtype, (64,), (1,), addrspace=tla.AddressSpace.ub, assumed_align=256)
+    with pytest.raises(tla.TlaCoreAPIError, match="double-VL pack requires part=RegPart.LOW"):
+        _pack_x2_emit.dump_mlir(type_args=(src, tla.RegPart.HIGH))
 
 
 @tla.kernel
@@ -141,10 +167,12 @@ def _mask_pack_compile_kernel(
 @pytest.mark.parametrize(
     ("value_dtype", "source_mask_dtype", "lanes"),
     [
+        (tla.Int32, tla.Int64, 64),
         (tla.Int16, tla.Int32, 128),
         (tla.Int8, tla.Int16, 256),
+        (tla.Int8, tla.Int8, 256),
     ],
-    ids=["mask64-mask128", "mask128-mask256"],
+    ids=["mask32-mask64", "mask64-mask128", "mask128-mask256", "mask256-mask256"],
 )
 def test_pack_mask_compiles_to_kernel_object(
     isolated_compile_cache, value_dtype, source_mask_dtype, lanes
@@ -191,23 +219,6 @@ def test_pack_rejects_plain_integer_part() -> None:
 
 
 @tla.kernel
-def _pack_unsupported_mask(dtype: tla.Constexpr[type]) -> None:
-    with tla.vector():
-        with tla.vec.func(mode="simd"):
-            mask = tla.create_mask(pattern=tla.mask.ALL, dtype=dtype)
-            tla.pack(mask, part=tla.RegPart.LOW)
-
-
-@pytest.mark.parametrize(
-    ("dtype", "width"),
-    [(tla.Int64, 32), (tla.Int8, 256)],
-)
-def test_pack_rejects_unsupported_mask_widths(dtype, width) -> None:
-    with pytest.raises(tla.TlaCoreAPIError, match=f"unsupported mask width {width}"):
-        _pack_unsupported_mask.dump_mlir(type_args=(dtype,))
-
-
-@tla.kernel
 def _pack_in_simt() -> None:
     with tla.vector():
         with tla.vec.func(mode="simt"):
@@ -220,9 +231,9 @@ def test_pack_rejects_simt_mode() -> None:
         _pack_in_simt.dump_mlir()
 
 
-@pytest.mark.parametrize("src_lanes", [64, 128])
+@pytest.mark.parametrize(("src_lanes", "result_lanes"), [(32, 64), (64, 128), (128, 256), (256, 256)])
 @pytest.mark.parametrize("part", ["low", "high"])
-def test_pack_verifier_accepts_lowered_func(src_lanes, part) -> None:
+def test_pack_verifier_accepts_lowered_func(src_lanes, result_lanes, part) -> None:
     import catlass.runtime as runtime
     from catlass._mlir import ir
 
@@ -231,10 +242,32 @@ def test_pack_verifier_accepts_lowered_func(src_lanes, part) -> None:
             f"""
             module {{
               func.func @lowered(%src: !tla.mask<{src_lanes}>)
-                  -> !tla.mask<{2 * src_lanes}> {{
+                  -> !tla.mask<{result_lanes}> {{
                 %result = tla.pack %src, <{part}>
-                    : !tla.mask<{src_lanes}> -> !tla.mask<{2 * src_lanes}>
-                return %result : !tla.mask<{2 * src_lanes}>
+                    : !tla.mask<{src_lanes}> -> !tla.mask<{result_lanes}>
+                return %result : !tla.mask<{result_lanes}>
+              }}
+            }}
+            """
+        )
+        assert module.operation.verify()
+
+
+@pytest.mark.parametrize("src_lanes", [64, 128, 256])
+@pytest.mark.parametrize("part", ["low", "high"])
+def test_unpack_verifier_accepts_lowered_func(src_lanes, part) -> None:
+    import catlass.runtime as runtime
+    from catlass._mlir import ir
+
+    with runtime._eager_capture():
+        module = ir.Module.parse(
+            f"""
+            module {{
+              func.func @lowered(%src: !tla.mask<{src_lanes}>)
+                  -> !tla.mask<{src_lanes // 2}> {{
+                %result = tla.unpack %src, <{part}>
+                    : !tla.mask<{src_lanes}> -> !tla.mask<{src_lanes // 2}>
+                return %result : !tla.mask<{src_lanes // 2}>
               }}
             }}
             """
@@ -418,6 +451,27 @@ def test_unpack_rejects_fragments() -> None:
 
 
 @tla.kernel
+def _unpack_x2_emit(dtype: tla.Constexpr[type], part: tla.Constexpr[tla.RegPart]) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simd"):
+            src = tla.full(1, dtype)
+            tla.unpack(src, part=part, length=tla.arch.VLx2)
+
+
+@pytest.mark.parametrize(("dtype", "element"), [(tla.Int32, "i64"), (tla.UInt32, "ui64")])
+def test_unpack_x2_emits_matching_signedness(dtype, element) -> None:
+    mlir = _unpack_x2_emit.dump_mlir(type_args=(dtype, tla.RegPart.LOW))
+    (line,) = [line for line in mlir.splitlines() if "tla.unpack" in line]
+    assert f"!tla.vector_x2<{element}>" in line
+
+
+@pytest.mark.parametrize(("dtype", "part"), [(tla.Int32, tla.RegPart.HIGH), (tla.Int16, tla.RegPart.LOW)])
+def test_unpack_x2_rejects_unsupported_part_or_type(dtype, part) -> None:
+    with pytest.raises(tla.TlaCoreAPIError, match="double-VL unpack requires a full Int32 or UInt32 register"):
+        _unpack_x2_emit.dump_mlir(type_args=(dtype, part))
+
+
+@tla.kernel
 def _unpack_mask(dtype: tla.Constexpr[type], part: tla.Constexpr[object]) -> None:
     with tla.vector():
         with tla.vec.func(mode="simd"):
@@ -426,7 +480,7 @@ def _unpack_mask(dtype: tla.Constexpr[type], part: tla.Constexpr[object]) -> Non
             assert isinstance(result, MaskSSA)
 
 
-@pytest.mark.parametrize(("dtype", "src_lanes"), [(tla.Int8, 256), (tla.Int16, 128)])
+@pytest.mark.parametrize(("dtype", "src_lanes"), [(tla.Int32, 64), (tla.Int16, 128), (tla.Int8, 256)])
 @pytest.mark.parametrize("part", [tla.RegPart.LOW, tla.RegPart.HIGH])
 def test_unpack_mask_emits_mlir(dtype, src_lanes, part) -> None:
     mlir = _unpack_mask.dump_mlir(type_args=(dtype, part))
@@ -435,7 +489,7 @@ def test_unpack_mask_emits_mlir(dtype, src_lanes, part) -> None:
     assert f"!tla.mask<{src_lanes}> -> !tla.mask<{src_lanes // 2}>" in line
 
 
-@pytest.mark.parametrize(("dtype", "lanes"), [(tla.Int32, 64), (tla.Int64, 32)])
+@pytest.mark.parametrize(("dtype", "lanes"), [(tla.Int64, 32)])
 def test_unpack_rejects_unsupported_mask_width(dtype, lanes) -> None:
     with pytest.raises(tla.TlaCoreAPIError, match=f"unsupported mask width {lanes}"):
         _unpack_mask.dump_mlir(type_args=(dtype, tla.RegPart.LOW))

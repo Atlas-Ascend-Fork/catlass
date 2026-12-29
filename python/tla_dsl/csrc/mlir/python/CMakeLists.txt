@@ -1,3 +1,13 @@
+# -----------------------------------------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
 set(CMAKE_SUPPRESS_DEVELOPER_WARNINGS ON CACHE BOOL
     "Suppress developer warnings from the pinned MLIR Python helper" FORCE)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
@@ -178,8 +188,28 @@ target_link_libraries(CatlassAggregateCAPI PRIVATE
   -Wl,--no-whole-archive
   -Wl,--start-group
   ${CATLASS_DSL_HIVM_REQUIRED_LIB_FILES}
+  ${CATLASS_DSL_HIVMC_REQUIRED_LIB_FILES}
   -Wl,--end-group
 )
+# Bind internally defined functions inside CatlassAggregateCAPI to its own
+# definitions so weak C++ template instantiations from the statically linked
+# HIVMC/MLIR/LLVM archives (e.g. std::__detail::_Scanner, which lacks an
+# abi:cxx11 mangling tag despite containing a std::string) cannot be interposed
+# at runtime by preloaded RTLD_GLOBAL libraries built with
+# _GLIBCXX_USE_CXX11_ABI=0 (such as CANN's libgraph_base.so). Keep
+# -Bsymbolic-functions rather than -Bsymbolic so data symbols (MLIR TypeID,
+# llvm::cl::opt, RTTI typeinfo) remain unique across DSOs.
+target_link_options(CatlassAggregateCAPI PRIVATE -Wl,-Bsymbolic-functions)
+if(CATLASS_SHARED_CXX_RUNTIME)
+  # Keep this policy on the Python shared library. TlaCompile may use a
+  # different final linker driver for conda toolchains. Clang needs the
+  # explicit suppression; GCC already links its C++ runtime by default.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_link_options(CatlassAggregateCAPI PRIVATE -nostdlib++)
+  endif()
+  target_link_libraries(CatlassAggregateCAPI PRIVATE
+    "${CATLASS_SHARED_CXX_RUNTIME}")
+endif()
 add_dependencies(CatlassAggregateCAPI TlaCompilePipeline TlaPasses)
 
 add_mlir_python_modules(CatlassPythonModules

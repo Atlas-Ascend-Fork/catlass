@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import concurrent.futures
+import math
 import os
 import re
 import subprocess
@@ -48,7 +49,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 SCHEMES = ("http://", "https://")
-SKIP_SCHEMES = ("mailto:", "tel:", "data:", "javascript:", "#")
+SKIP_SCHEMES = ("mailto:", "tel:", "data:", "javascript:")
 USER_AGENT = "catlass-md-link-check/1.0"
 
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
@@ -128,13 +129,21 @@ def extract_links(masked: str) -> list[tuple[int, str]]:
         if dest:
             found.append((m.end(), dest))
 
-    # reference definitions: [label]: dest
-    for m in re.finditer(r"^ {0,3}\[[^\]]+\]:\s*(\S+)", masked, re.MULTILINE):
-        found.append((m.start(1), m.group(1)))
+    # reference definitions: [label]: dest or [label]: <dest with spaces>
+    for m in re.finditer(
+        r"^ {0,3}\[[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(?:<([^<>\r\n]*)>|([^\s<>]+))",
+        masked,
+        re.MULTILINE,
+    ):
+        group = 1 if m.group(1) is not None else 2
+        found.append((m.start(group), m.group(group)))
+        spans.append((m.start(), m.end()))
 
     # autolinks: <https://...>
     for m in AUTOLINK_RE.finditer(masked):
-        found.append((m.start(1), m.group(1)))
+        pos = m.start(1)
+        if not any(start <= pos < end for start, end in spans):
+            found.append((pos, m.group(1)))
 
     # bare URLs that are not already part of another link
     for m in BARE_URL_RE.finditer(masked):
@@ -207,7 +216,7 @@ def check_anchor(target: Path, anchor: str, cache: dict) -> tuple[bool, str]:
         return True, ""
     if re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", want) in loose:
         return True, ""
-    return False, f"anchor '#{anchor}' not found in {target.relative_to(REPO_ROOT)}"
+    return False, f"anchor '#{anchor}' not found in {target.relative_to(REPO_ROOT) if target.is_absolute() else target}"
 
 
 # --------------------------------------------------------------------------- external
@@ -285,6 +294,12 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=8, help="parallel requests")
     parser.add_argument("--skip-host", action="append", default=[], help="host to ignore (repeatable)")
     args = parser.parse_args()
+    if args.retries < 0:
+        parser.error("--retries must be non-negative")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be finite and positive")
 
     if os.environ.get("MDLINK_NO_EXTERNAL") == "1":
         args.no_external = True

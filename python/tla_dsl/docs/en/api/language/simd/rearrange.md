@@ -14,17 +14,22 @@ Do not edit manually. Update docstrings/Examples in catlass/core_api.py
 
 Interleave / deinterleave and related lane reshuffles.
 
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.pack`](#tlapack) | For a `MaskSSA` input, place the source mask in the selected half of a mask with twice as many lanes, except that a `mask<256>` source packs into a `mask<256>` result. |
+| [`tla.unpack`](#tlaunpack) | For a `MaskSSA` input, return the selected half as a mask with half as many lanes. |
+| [`tla.interleave`](#tlainterleave) | Alternate lanes from `src0` and `src1`, starting with lane zero of `src0`. |
+| [`tla.deinterleave`](#tladeinterleave) | Take `src0` followed by `src1` as one sequence. |
+
 ## `tla.pack`
 
 **Source:** [`catlass.core_api.pack`](../../../../../catlass/core_api.py)
 
 Description:
 
-Pack a predicate value, or truncate integer vector elements to their
-low 8, 16, or 32 bits and place them in the selected destination half.
-The other destination half of a vector is unspecified. The
-destination element type is derived from the source: the result is
-always unsigned, with half the source bit width.
+For a `MaskSSA` input, place the source mask in the selected half of a mask with twice as many lanes, except that a `mask<256>` source packs into a `mask<256>` result. For integer vectors, keep the low 8, 16, or 32 bits of each element. The result has unsigned elements with half the source bit width. A single-VL vector writes to the selected half of the destination register. A double-VL vector fills the destination register and preserves lane order.
 
 Prototype:
 
@@ -35,16 +40,18 @@ tla.pack(src: VectorSSA | MaskSSA, *, part: RegPart) -> VectorSSA | MaskSSA
 Parameters:
 
 - `src` (`VectorSSA | MaskSSA`): Source register value. Required.
-- `part` (`tla.RegPart`): Destination register half: `LOW` (low) or `HIGH` (high). Required.
+- `part` (`tla.RegPart`): `LOW` or `HIGH` selects the destination half for a mask or a single-VL vector. Use `LOW` for a double-VL vector. Required.
 
 Constraints:
 
-- Must be called inside a `@tla.kernel`-decorated kernel function.
-- Must be called inside `tla.vec.func(mode="simd")`.
-- Mask inputs support `mask<64> -> mask<128>` and `mask<128> -> mask<256>`.
-- Vector pairs (destination <- source): `UInt8 <- Int16/UInt16`, `UInt16 <- Int32/UInt32`, `UInt32 <- Int64/UInt64`.
-- Vector inputs must fill one 256-byte register (RegTraitNumOne). The result has twice as many lanes. For 64-bit sources, AscendC Pack composes zero fill and deinterleave.
-- Vector form supports Ascend 950 (`--npu-arch 3510`) only. `LOW/HIGH` map to CANN `HighLowPart::LOWEST/HIGHEST`.
+- Must be called inside a `@tla.kernel`-decorated kernel function and `tla.vec.func(mode="simd")`.
+- Mask inputs support `mask<32> -> mask<64>`, `mask<64> -> mask<128>`, `mask<128> -> mask<256>`,
+  and `mask<256> -> mask<256>`.
+- A `mask<256>` source keeps its lane count: lane `i` (`LOW`) or lane `128 + i` (`HIGH`) takes
+  source lane `2 * i`, the other half is zero, and the odd source lanes are dropped.
+- Single-VL vector pairs (destination <- source): `UInt8 <- Int16/UInt16`, `UInt16 <- Int32/UInt32`, `UInt32 <- Int64/UInt64`. The input must fill a 256-byte register. The unused half of the result is zero for 64-bit inputs and unspecified for 16-bit and 32-bit inputs.
+- A double-VL `VectorSSA[tla.Int64, 2]` or `VectorSSA[tla.UInt64, 2]` contains 64 elements. With `part=tla.RegPart.LOW`, the result contains the low 32 bits of each input as a single-VL `UInt32` vector with 64 lanes.
+- In the double-VL example, `src64_ub` and `dst32_ub` are contiguous UB tiles with 64 elements each. The source tile holds `Int64` or `UInt64` elements and the destination tile holds `UInt32` elements.
 
 Example:
 
@@ -52,6 +59,9 @@ Example:
 with tla.vec.func(mode="simd"):
     packed = tla.pack(src, part=tla.RegPart.LOW)
     narrow = tla.pack(src_reg, part=tla.RegPart.HIGH)
+    load_x2 = tla.params.NormalLoadParams(length=tla.arch.VLx2)
+    low_words = tla.pack(src64_ub.load(load_x2), part=tla.RegPart.LOW)
+    dst32_ub.store(low_words)
 ```
 
 ---
@@ -62,31 +72,31 @@ with tla.vec.func(mode="simd"):
 
 Description:
 
-Unpack predicates or extend integer elements from the selected source
-register half. For masks, expand the selected half into a predicate
-with half as many logical lanes.
-Signed types sign-extend; unsigned types zero-extend. The
-destination element type is derived from the source: the result
-keeps the source signedness, with twice the source bit width.
+For a `MaskSSA` input, return the selected half as a mask with half as many lanes. For integer vectors, a single-VL result uses the selected half of the source register and a double-VL result uses the entire source register. Signed elements are sign-extended and unsigned elements are zero-extended. The result element bit width is twice that of the source.
 
 Prototype:
 
 ```python
-tla.unpack(src: VectorSSA | MaskSSA, *, part: RegPart) -> VectorSSA | MaskSSA
+tla.unpack(src: VectorSSA | MaskSSA, *, part: RegPart, length: _Sentinel | None = None) -> VectorSSA | MaskSSA
 ```
 
 Parameters:
 
 - `src` (`VectorSSA | MaskSSA`): Source register value. Required.
-- `part` (`tla.RegPart`): Source half to read: `LOW` or `HIGH`. Required.
+- `part` (`tla.RegPart`): `LOW` or `HIGH` selects the source half for a mask or a single-VL vector result. Required.
+  Use `LOW` with `length=tla.arch.VLx2` to extend every source lane.
+- `length` (`_Sentinel | None`): `None` produces a single-VL result. Use `tla.arch.VLx2` for a double-VL result.
+  Optional, default `None`.
 
 Constraints:
 
 - Must be called inside a `@tla.kernel`-decorated kernel function and `tla.vec.func(mode="simd")`.
-- Mask inputs support `mask<256> -> mask<128>` and `mask<128> -> mask<64>`.
+- Mask inputs support `mask<256> -> mask<128>`, `mask<128> -> mask<64>`, and `mask<64> -> mask<32>`.
 - Vector pairs (destination <- source): `Int16 <- Int8`, `UInt16 <- UInt8`, `Int32 <- Int16`, `UInt32 <- UInt16`, `Int64 <- Int32`, `UInt64 <- UInt32`.
-- Vector inputs must fill one 256-byte register (RegTraitNumOne). The result has half as many lanes and keeps the source signedness. For 64-bit results, AscendC UnPack composes sign or zero fill and interleave.
-- Supports Ascend 950 (`--npu-arch 3510`) only. `LOW/HIGH` map to CANN `HighLowPart::LOWEST/HIGHEST`.
+- Vector inputs must fill one 256-byte register. A single-VL result has half as many lanes as the source.
+- With `length=tla.arch.VLx2`, pass a full 64-lane `tla.Int32` or `tla.UInt32` vector and `part=tla.RegPart.LOW`.
+  The result preserves lane order and signedness and has 64 `tla.Int64` or `tla.UInt64` elements, respectively.
+- In the double-VL example, `valid` is the number of elements to write to `dst64_ub`, a contiguous 64-element `tla.Int64` UB tile.
 
 Example:
 
@@ -95,6 +105,9 @@ with tla.vec.func(mode="simd"):
     mask_wide = tla.unpack(src_mask, part=tla.RegPart.LOW)
     wide = tla.unpack(src_reg, part=tla.RegPart.HIGH)
     wide64 = tla.unpack(src32_reg, part=tla.RegPart.LOW)  # Int32 -> Int64, sign extension
+    wide64_x2 = tla.unpack(src32_reg, part=tla.RegPart.LOW, length=tla.arch.VLx2)
+    active, _ = tla.update_mask(valid, dtype=tla.Int64, length=tla.arch.VLx2)
+    dst64_ub.store(wide64_x2, mask=active)
 ```
 
 ---
@@ -105,7 +118,16 @@ with tla.vec.func(mode="simd"):
 
 Description:
 
-Interleave two vector registers or predicate masks lane-wise.
+Alternate lanes from `src0` and `src1`, starting with lane zero of `src0`. Return the first half of the interleaved sequence as the first result and the second half as the second result.
+
+For `Int64` or `UInt64`, a double-VL vector is one `VectorSSA` value occupying two vector registers with 32 lanes each, for 64 lanes total. Load a 64-element UB tile in this form with `tla.params.NormalLoadParams(length=tla.arch.VLx2)`.
+
+Given two double-VL inputs `a = [a0, ..., a63]` and `b = [b0, ..., b63]`, the two results have the following lane order.
+
+```text
+lo = [a0, b0, ..., a31, b31]
+hi = [a32, b32, ..., a63, b63]
+```
 
 Prototype:
 
@@ -120,10 +142,11 @@ Parameters:
 
 Constraints:
 
+- The double-VL form requires `tla.vec.func(mode="simd")` and two double-VL inputs of the same element type (`Int64` or `UInt64`). Both results are double-VL vectors of that type.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`; inputs must match type. MaskSSA supports only mask<64>, mask<128>, and mask<256>. mask<32>/b64 is unsupported.
-- VectorSSA supports i8/i16/i32, u8/u16/u32, and f16/bf16/f32.
-- Use MaskSSA for predicate rearrangement. The b64 RegTraitNumTwo form is unsupported.
+- Single-VL `VectorSSA` supports bool, i8/i16/i32, u8/u16/u32, and f16/bf16/f32. Bool occupies one byte per lane (b8, 256 lanes) and uses the same rearrangement as i8.
+- Use `MaskSSA` to rearrange masks.
 
 Example:
 
@@ -141,8 +164,16 @@ with tla.vec.func(mode="simd"):
 
 Description:
 
-Concatenate two vector registers or predicate masks, then return
-the even-position and odd-position lanes as two registers.
+Take `src0` followed by `src1` as one sequence. Return the lanes at even positions in the first result and the lanes at odd positions in the second result, counting from zero.
+
+For `Int64` or `UInt64`, a double-VL vector is one `VectorSSA` value occupying two vector registers with 32 lanes each, for 64 lanes total. Load a 64-element UB tile in this form with `tla.params.NormalLoadParams(length=tla.arch.VLx2)`.
+
+Given two double-VL inputs `a = [a0, ..., a63]` and `b = [b0, ..., b63]`, the two results have the following lane order.
+
+```text
+even = [a0, a2, ..., a62, b0, b2, ..., b62]
+odd  = [a1, a3, ..., a63, b1, b3, ..., b63]
+```
 
 Prototype:
 
@@ -157,10 +188,11 @@ Parameters:
 
 Constraints:
 
+- The double-VL form requires `tla.vec.func(mode="simd")` and two double-VL inputs of the same element type (`Int64` or `UInt64`). Both results are double-VL vectors of that type.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`; both vectors must match element type and lane count.
-- VectorSSA supports i8/i16/i32, u8/u16/u32, and f16/bf16/f32.
-- Use MaskSSA for predicate rearrangement. The b64 RegTraitNumTwo form is unsupported.
+- Single-VL `VectorSSA` supports bool, i8/i16/i32, u8/u16/u32, and f16/bf16/f32. Bool occupies one byte per lane (b8, 256 lanes) and uses the same rearrangement as i8.
+- Use `MaskSSA` to rearrange masks.
 - MaskSSA operands and results have the same type; only mask<64>, mask<128>, and mask<256> are supported. mask<32>/b64 is unsupported.
 
 Example:

@@ -78,7 +78,7 @@ After pulling the image, start the container with specific parameters so that it
         -it $CANN_REPO:$CANN_TAG bash
     ```
 
-=== "Ascend 950 series products with x86_64 CPUs"
+=== "Ascend 950PR&950DT series products with x86_64 CPUs"
 
     ```bash
     export CANN_REPO=swr.cn-south-1.myhuaweicloud.com/ascendhub/cann
@@ -97,7 +97,7 @@ After pulling the image, start the container with specific parameters so that it
         -it $CANN_REPO:$CANN_TAG bash
     ```
 
-=== "Ascend 950 series products with aarch64 CPUs"
+=== "Ascend 950PR&950DT series products with aarch64 CPUs"
 
     ```bash
     export CANN_REPO=swr.cn-south-1.myhuaweicloud.com/ascendhub/cann
@@ -128,8 +128,8 @@ After pulling the image, start the container with specific parameters so that it
 | `--device /dev/davinci_manager` | Maps the NPU device management interface. | - |
 | `--device /dev/devmm_svm` | Maps the device memory management interface. | Required only on Atlas A2 series products and Atlas A3 series products. |
 | `--device /dev/hisi_hdc` | Maps the communication interface between the host and the device. | - |
-| `--device /dev/ubcore` <br> `--device /dev/ummu` <br> `--device /dev/uburma` | Communication interfaces for devices related to the Lingqu bus. | Required only on Ascend 950 series products with aarch64 CPUs. |
-| `-v /usr/local/dcmi:/usr/local/dcmi` | Mounts the tools and libraries related to the device container management interface (DCMI). | - |
+| `--device /dev/ubcore` <br> `--device /dev/ummu` <br> `--device /dev/uburma` | Communication interfaces for devices related to the Lingqu bus. | Required only on Ascend 950PR&950DT series products with aarch64 CPUs. |
+| `-v /usr/local/dcmi:/usr/local/dcmi` | Mounts the tools and libraries related to the device management interface (DCMI). | - |
 | `-v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi` | Mounts the `npu-smi` tool. | Lets you run this command inside the container to query NPU status and performance information. |
 | `-v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/` | Key mount: maps the NPU driver library on the host into the container. | - |
 | `-v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info` | Mounts the driver version information file. | - |
@@ -256,8 +256,6 @@ bash scripts/build.sh [options] <target>
   - `catlass_examples`: Builds all samples in the repository.
   - `python_extension`: Builds the Pybind extension. For details, see [Python-based CATLASS Sample Calls](../../../examples/python_extension/README.md).
   - `torch_library`: Builds the Torch extension. For details, see [Python-based CATLASS Sample Calls](../../../examples/python_extension/README.md).
-  - `mstuner_catlass`: Builds msTuner_CATLASS. For details, see [`mstuner_catlass` Usage Guide](../../../tools/tuner/README.md).
-
 Take the [basic_matmul](../../../examples/00_basic_matmul/README.md) sample as an example. Run the following command (for other samples that support the Ascend 950PR&950DT series products, add `-DCATLASS_ARCH=3510`):
 
 ```bash

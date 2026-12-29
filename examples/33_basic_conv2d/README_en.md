@@ -66,8 +66,8 @@ where `C1 = CeilDiv(Cin, C0)`, `Cout1 = CeilDiv(Cout, C0)`, and `C0 = 16`.
 - Basic constraints:
   - Dilation coefficients `dilations` and convolution kernel strides `strides` cannot be zero.
   - The effective receptive field size of the convolution kernel cannot exceed the input feature map size:
-    - `hi + padTop + padBottom > dilationH * (kh - 1) + 1`
-    - `wi + padLeft + padRight > dilationW * (kw - 1) + 1`
+    - `hi + padTop + padBottom >= dilationH * (kh - 1) + 1`
+    - `wi + padLeft + padRight >= dilationW * (kw - 1) + 1`
 
     where `hi` and `wi` are the height and width of the input feature map, `kh` and `kw` are the height and width of the convolution kernel, `dilationH` and `dilationW` are the dilation coefficients in the two directions, and `padTop`, `padBottom`, `padLeft`, and `padRight` are the top, bottom, left, and right padding sizes.
 
@@ -95,15 +95,14 @@ where `C1 = CeilDiv(Cin, C0)`, `Cout1 = CeilDiv(Cout, C0)`, and `C0 = 16`.
   - **Output feature map**: `(N, Cout1, Ho, Wo, C0)`, corresponding to `layout::NC1HWC0`
 - Data types:
   - The feature map, convolution kernel, bias, and output are all `fp16_t` (half precision).
-  - Convolution accumulation and BiasAdd/SiLU intermediate computation use float (FP32) precision by default to ensure numerical stability.
-  - Optional specialization macros (both disabled by default):
-    - `ENABLE_FP16_ACCUMULATOR=1`: convolution accumulation in fp16 precision
+  - Convolution accumulation uses FP32. BiasAdd and SiLU use FP32 by default.
+  - Optional specialization macro (disabled by default):
     - `ENABLE_FP16_SILU=1`: SiLU computed in fp16 precision (corresponding to the extra build target `33_conv2d_bias_silu_fp16_silu`)
 - Basic constraints:
   - Dilation coefficients `dilations` and convolution kernel strides `strides` cannot be zero.
   - The effective receptive field size of the convolution kernel cannot exceed the input feature map size:
-    - `hi + padTop + padBottom > dilationH * (kh - 1) + 1`
-    - `wi + padLeft + padRight > dilationW * (kw - 1) + 1`
+    - `hi + padTop + padBottom >= dilationH * (kh - 1) + 1`
+    - `wi + padLeft + padRight >= dilationW * (kw - 1) + 1`
   - L1/L0 cache space constraints must be satisfied (same as the [basic_conv2d constraints](#basic_conv2d)). Tile Shape:
     - `FmapL1TileShape<8, 12, 8>`, `FilterL1TileShape<96, 8>`, `L0TileShape<16, 96, 16>`
     - Note: the L1 requirement grows with `strideH/strideW` (`hi`/`wi` scale with the stride). Estimated from the Tile Shape above, with the default config a 3x3 kernel only supports stride=1 (about 98% L1 usage); for stride=2 a smaller kernel is required (for example 2x2, about 75% L1 usage), otherwise the case is rejected by `CanImplement`.

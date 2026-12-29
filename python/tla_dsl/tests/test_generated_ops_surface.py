@@ -48,6 +48,7 @@ def _ops_surface_kernel(src: tla.Tensor, dst: tla.Tensor) -> None:
         tla.cross_core_set_flag(cross, tla.pipes.MTE3)
         tla.cross_core_wait_flag(cross, tla.pipes.SCALAR)
         tla.pipe_barrier(tla.pipes.MTE3)
+        tla.nop()
         mutex_ping = tla.mutex(resource="l0a_ping", id=0)
         mutex_pong = tla.mutex(resource="l0a_pong", id=1)
         block_range = tla.range(0, 10, 1)
@@ -69,6 +70,7 @@ def test_generated_binding_symbols_exist_for_wrapped_ops() -> None:
         "set_flag",
         "wait_flag",
         "pipe_barrier",
+        "nop",
         "data_sync_barrier",
         "mutex",
         "mutex_lock",
@@ -86,18 +88,52 @@ def test_generated_binding_symbols_exist_for_wrapped_ops() -> None:
         "arch_lane_idx",
         "arch_lanemask",
         "arch_warp_reduce",
+        "arch_atomic_cas",
+        "arch_atomic_max",
+        "arch_atomic_min",
         "scalar_bit_op",
+        "scalar_bfind",
         "simt_add",
         "simt_sub",
         "simt_mul",
         "simt_div",
         "simt_pow",
         "simt_sqrt",
+        "simt_floor",
+        "simt_trunc",
+        "simt_round",
+        "simt_isnan",
+        "simt_isinf",
+        "simt_isfinite",
+        "simt_roundeven",
         "simt_exp",
+        "simt_log2",
+        "simt_log10",
         "simt_abs",
+        "simt_sin",
+        "simt_cos",
+        "simt_tan",
+        "simt_asin",
+        "simt_acos",
+        "simt_atan",
+        "simt_sinh",
+        "simt_cosh",
+        "simt_tanh",
+        "simt_erfc",
+        "simt_erfinv",
+        "simt_expm1",
+        "simt_signbit",
+        "arch_popc",
+        "simt_fma",
+        "simt_rem",
         "simt_load",
         "simt_store",
         "simt_atomic_add",
+        "simt_atomic_cas",
+        "simt_atomic_sub",
+        "simt_atomic_max",
+        "simt_atomic_or",
+        "simt_atomic_exch",
         "arch_sync_threads",
         "recast_ptr",
         "adds",
@@ -114,6 +150,8 @@ def test_generated_binding_symbols_exist_for_wrapped_ops() -> None:
         "bitwise_or",
         "bitwise_and",
         "bitwise_not",
+        "log2",
+        "log10",
         "neg",
         "cmp",
         "bitcast",
@@ -123,6 +161,8 @@ def test_generated_binding_symbols_exist_for_wrapped_ops() -> None:
     )
     for symbol in required:
         assert hasattr(tla_ops_gen, symbol)
+    assert callable(tla_ops_gen.simt_log1p)
+    assert callable(tla_ops_gen.simt_rsqrt)
     assert not hasattr(tla_ops_gen, "hivm_memref_as_ptr")
     assert not hasattr(tla_ops_gen, "HivmMemrefAsPtrOp")
 
@@ -191,6 +231,26 @@ def test_cross_flag_public_api_emits_call_site_pipes() -> None:
     assert "pipe = #tla.pipe<scalar>" in wait_line
 
 
+def test_math_namespace_exposes_floor_alias() -> None:
+    assert "math" in dir(tla)
+    assert callable(tla.math.floor)
+    assert tla.math.floor is tla.floor
+
+
+def test_math_namespace_exposes_log1p_and_rsqrt_aliases() -> None:
+    assert callable(tla.math.log1p)
+    assert callable(tla.math.rsqrt)
+    assert tla.math.log1p is tla.log1p
+    assert tla.math.rsqrt is tla.rsqrt
+
+
+def test_math_namespace_exposes_float_predicate_aliases() -> None:
+    for name in ("isnan", "isinf", "isfinite"):
+        predicate = getattr(tla.math, name)
+        assert callable(predicate)
+        assert predicate is getattr(tla, name)
+
+
 def test_public_api_exports_representative_helpers() -> None:
     assert callable(tla.tile_view)
     assert callable(tla.copy)
@@ -250,6 +310,7 @@ def test_ops_surface_kernel_lowers_key_op_families() -> None:
         "tla.cross_core_set_flag",
         "tla.cross_core_wait_flag",
         "tla.pipe_barrier",
+        "tla.nop",
         "tla.mutex",
         "tla.mutex_lock",
         "tla.mutex_unlock",

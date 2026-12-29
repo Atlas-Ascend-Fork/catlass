@@ -26,6 +26,21 @@ with tla.vector():
 
 The subsections below follow the same order as **SIMD Vector Compute**: what the region is and what may appear in it, then how a thread moves data and computes. Thread index / block geometry / `sync_threads` live under **System Variable Access**.
 
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.arch.mul_hi`](#tlaarchmul_hi) | Return the high half of the full product of two per-thread integers in the input type. |
+| [`tla.math.log1p`](#tlamathlog1p) | Compute the natural logarithm of one plus a per-thread scalar. |
+| [`tla.math.rsqrt`](#tlamathrsqrt) | Compute the reciprocal square root of a per-thread scalar. |
+| [`tla.math.erfc`](#tlamatherfc) | Complementary error function of a per-thread f32 scalar. |
+| [`tla.math.erfinv`](#tlamatherfinv) | Inverse error function of a per-thread f32 scalar. |
+| [`tla.math.expm1`](#tlamathexpm1) | Computes `e**x - 1` for a per-thread f32 scalar `x`. |
+| [`tla.math.signbit`](#tlamathsignbit) | Test the sign bit of a per-thread f32 scalar. |
+| [`tla.math.isnan`](#tlamathisnan) | Return a per-thread `Bool` that is true for quiet and signaling NaNs of either sign. |
+| [`tla.math.isinf`](#tlamathisinf) | Return a per-thread `Bool` that is true for positive and negative infinity. |
+| [`tla.math.isfinite`](#tlamathisfinite) | Return a per-thread `Bool` that is true for normal numbers, subnormals and both signed zeros. |
+
 ## Region Scope
 
 The region is declared by `tla.vec.func` (see **Scopes and Control Flow**), which owns the geometry rules, the 2048 threads-per-block limit and the capture rule: scalar runtime values, plus tensor pointers read through `t.ptr` / `t.ptr_with_coord`. On-chip scratch is allocated with `tla.allocate` (see **Resource Management**): when the region accesses it through `tensor[i]`, allocate it and build the view outside the region; a raw pointer may also be allocated inside. A pipe barrier goes after the allocation, inside `tla.vector()`, as the example above does.
@@ -36,7 +51,7 @@ The body is per-thread scalar code. These are available:
 
 - Element access on a `gm` or `ub` tensor (`tensor[i]`, `tensor[i] = value`) -- see **Element Access** below.
 - Tensor pointers `tensor.ptr` (raw storage base) and `tensor.ptr_with_coord` (view-start address), with element offset arithmetic -- see **Pointer Access** below.
-- Atomic add on a `gm` or `ub` element (`tla.arch.atomic_add(ptr, value)`) -- see **System Variable Access**.
+- Atomic add, subtract, maximum, compare-and-swap, bitwise-or and exchange on a `gm` or `ub` element (`tla.arch.atomic_add(ptr, value)`, `tla.arch.atomic_sub(ptr, value)`, `tla.arch.atomic_max(ptr, value)`, `tla.arch.atomic_cas(ptr, compare, value)`, `tla.arch.atomic_or(ptr, value)`, `tla.arch.atomic_exch(ptr, value)`) -- see **System Variable Access**.
 - Scalar arithmetic, comparison, selection and conversion on `Numeric` values, each emitting its per-thread op -- see **Basic Arithmetic**, **Compare and Select** and **Type Conversion** below.
 - `tla.range` loops and runtime `if`.
 - `tla.print` for per-thread scalars, formatted strings, and GM/UB prefixes -- see [Debug and Printing](../language/debug.md).
@@ -49,13 +64,14 @@ These are not, and are rejected when the kernel is compiled:
 
 - Register-vector and mask ops -- `VectorSSA` / `MaskSSA` values, the arithmetic and mask APIs under **SIMD Vector Compute**, `Tensor.load` / `Tensor.store`, `tla.full`, `tla.create_mask`. These APIs operate on SIMD register-vector values.
 - `tla.copy`: a DMA needs the tensor itself, and a SIMT region may capture only scalar runtime values and tensor pointers. Stage data before the region, or let each thread address global memory directly.
-- `tla.local_mem_bar`, `tla.data_sync_barrier` and `tla.pipe_barrier`.
+- `tla.local_mem_bar`, `tla.data_sync_barrier`, `tla.pipe_barrier` and `tla.nop`.
+- `tla.arch.atomic_min`: scalar PIPE_S atomic. Use `tla.vector()` or `tla.cube()` in MIX kernels. Only non-MIX kernels allow top-level calls. Calls inside `tla.vec.func` are rejected, including `mode="simt"`. See **System Variable Access**.
 - `while` loops, in any `tla.vec.func`; carry the iteration through `tla.range` instead.
 - A nested `tla.vec.func`.
 
 ## Element Access
 
-A thread moves data by element access on a `gm` or `ub` tensor: `value = tensor[i]` and `tensor[i] = value`, which emit the per-thread `tla.simt_load` / `tla.simt_store`. The layout must be `RowMajor`, `ColumnMajor` or `VectorLayout`, the logical rank 1 or 2, and sub-byte element types other than `Bool` are not supported. Both are documented as `tensor[i]` / `tensor[i] = value` under **Data Movement**.
+A thread moves data by element access on a `gm` or `ub` tensor: `value = tensor[i]` and `tensor[i] = value`, which emit the per-thread `tla.simt_load` / `tla.simt_store`. The layout must be `RowMajor`, `ColumnMajor` or `VectorLayout`, the logical rank 1 or 2, and sub-byte element types other than `Bool` are not supported. `rmem` tensors use the same element access. Both are documented as `tensor[i]` / `tensor[i] = value` in [scalar read](../language/data_movement/scalar_get.md) and [scalar write](../language/data_movement/scalar_set.md).
 
 ```python
 with tla.vec.func(mode="simt", thread_block_dim=256):
@@ -85,9 +101,17 @@ with tla.vec.func(mode="simt", thread_block_dim=256):
 
 ## Basic Arithmetic
 
-Arithmetic and unary math on `Numeric` values keep their SIMD spelling inside a SIMT region but emit the per-thread op: `+` / `-` / `*` / `/` become `tla.simt_add` / `simt_sub` / `simt_mul` / `simt_div`, and `tla.exp` / `log` / `abs` / `sqrt` / `max` / `min` become their `simt_` forms. The entries are shared with **SIMD Vector Compute / Basic Arithmetic**, where each one states its SIMT form under `Constraints:`.
+Arithmetic and unary math on `Numeric` values keep their SIMD spelling inside a SIMT region but emit the per-thread op: `+` / `-` / `*` / `/` become `tla.simt_add` / `simt_sub` / `simt_mul` / `simt_div`, and `tla.exp` / `log` / `abs` / `sqrt` / `floor` / `tla.math.trunc` / `tla.math.roundeven` / `tla.math.round` / `max` / `min` become their `simt_` forms. `tla.math.ceil` and its alias `tla.ceil` both emit `tla.simt_ceil`. `tla.math.round` and its alias `tla.round` both emit `tla.simt_round`. The entries are shared with **SIMD Vector Compute / Basic Arithmetic**, where each one states its SIMT form under `Constraints:`.
 
-`tla.exp` and `tla.log` are available *only* in this mode: the core's own scalar unit has neither, so the scalar form is rejected outside a SIMT region.
+The scalar forms of `tla.exp`, `tla.log`, `tla.math.floor` (alias `tla.floor`), `tla.math.ceil` (alias `tla.ceil`), `tla.math.trunc` (alias `tla.trunc`), `tla.math.roundeven` (alias `tla.roundeven`), `tla.math.round` (alias `tla.round`), `tla.math.log1p`, and `tla.math.rsqrt` are only supported inside `tla.vec.func(mode="simt")`. `tla.math.sin`, `tla.math.cos`, `tla.math.tan`, `tla.math.asin`, `tla.math.acos`, `tla.math.atan`, `tla.math.sinh`, `tla.math.cosh`, and `tla.math.tanh` also require a SIMT region.
+
+`tla.math.erfc`, `tla.math.erfinv`, and `tla.math.expm1` require a SIMT region and take and return a `Float32` scalar per thread.
+
+`tla.math.signbit` (compatibility alias `tla.signbit`) requires a SIMT region, takes a `Float32` scalar per thread, and returns an `Int32` sign bit.
+
+[`tla.math.fma`](../language/simd/arithmetic.md#tlamathfma) computes a fused multiply-add on three scalars of the same type (f16, bf16 or f32) and returns that type. [`tla.math.rem`](../language/simd/arithmetic.md#tlamathrem) computes an f32 remainder with the sign of the dividend. Both require a SIMT region. Their top-level aliases are `tla.fma` and `tla.rem`, respectively.
+
+The scalar forms of [`tla.math.log2`](../language/simd/arithmetic.md#tlamathlog2) and [`tla.math.log10`](../language/simd/arithmetic.md#tlamathlog10) require a SIMT region. They accept f16, bf16 or f32 and return the same type. Omit `mask` and use the default `mode`. The compatibility aliases are `tla.log2` and `tla.log10`, respectively.
 
 ```python
 with tla.vec.func(mode="simt", thread_block_dim=256):
@@ -96,9 +120,276 @@ with tla.vec.func(mode="simt", thread_block_dim=256):
     gm_out[tid] = tla.sqrt(tla.exp(x) + tla.abs(x))
 ```
 
+### `tla.arch.mul_hi`
+
+**Source:** [`catlass.core_api.arch_mul_hi`](../../../../catlass/core_api.py)
+
+Description:
+
+Return the high half of the full product of two per-thread integers in the input type. The result contains bits [63:32] for 32-bit inputs and bits [127:64] for 64-bit inputs.
+
+Prototype:
+
+```python
+tla.arch.mul_hi(lhs: Int32 | UInt32 | Int64 | UInt64, rhs: Int32 | UInt32 | Int64 | UInt64) -> Int32 | UInt32 | Int64 | UInt64
+```
+
+Parameters:
+
+- `lhs` (`Int32 | UInt32 | Int64 | UInt64`): Left operand. Required.
+- `rhs` (`Int32 | UInt32 | Int64 | UInt64`): Right operand. Required.
+
+Constraints:
+
+- Call inside a SIMT vector function on Ascend 950PR or Ascend 950DT.
+- Both operands must have the same supported integer type. That type determines whether the product is signed.
+- Construct literals explicitly with the matching integer type.
+
+Example:
+
+```python
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=128):
+        tid, _, _ = tla.arch.thread_idx()
+        dst[tid] = tla.arch.mul_hi(lhs[tid], rhs[tid])
+```
+
+---
+
+### `tla.math.log1p`
+
+**Source:** [`catlass.core_api.log1p`](../../../../catlass/core_api.py)
+
+Description:
+
+Compute the natural logarithm of one plus a per-thread scalar.
+
+`tla.math.log1p` is the preferred name. The alias `tla.log1p` refers to the same function.
+
+Prototype:
+
+```python
+tla.math.log1p(x: Float32 | float) -> Float32
+```
+
+Parameters:
+
+- `x` (`Float32 | float`): Input scalar. Required.
+
+Constraints:
+
+- Call inside a `@tla.kernel` and a `tla.vec.func(mode="simt")` region.
+- The scalar operand and result are Float32. Python float literals are converted to Float32.
+- VectorSSA operands and execution masks are not supported.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.log1p(gm_in[tid])
+```
+
+---
+
+### `tla.math.rsqrt`
+
+**Source:** [`catlass.core_api.rsqrt`](../../../../catlass/core_api.py)
+
+Description:
+
+Compute the reciprocal square root of a per-thread scalar.
+
+`tla.math.rsqrt` is the preferred name. The alias `tla.rsqrt` refers to the same function.
+
+Prototype:
+
+```python
+tla.math.rsqrt(x: Float16 | BFloat16 | Float32 | float) -> Float16 | BFloat16 | Float32
+```
+
+Parameters:
+
+- `x` (`Float16 | BFloat16 | Float32 | float`): Input scalar. Required.
+
+Constraints:
+
+- Call inside a `@tla.kernel` and a `tla.vec.func(mode="simt")` region.
+- The result preserves the scalar input type. Python float literals are converted to Float32.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    tid, _, _ = tla.arch.thread_idx()
+    gm_out[tid] = tla.math.rsqrt(gm_in[tid])
+```
+
+---
+
+### `tla.math.erfc`
+
+**Source:** [`catlass.core_api.erfc`](../../../../catlass/core_api.py)
+
+Description:
+
+Complementary error function of a per-thread f32 scalar.
+
+Two calling forms are available: `tla.math.erfc` (preferred name) and
+`tla.erfc` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.erfc(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand and result have type `tla.Float32`.
+- Calls the underlying SIMT math function `erfcf`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.erfc(x)
+```
+
+---
+
+### `tla.math.erfinv`
+
+**Source:** [`catlass.core_api.erfinv`](../../../../catlass/core_api.py)
+
+Description:
+
+Inverse error function of a per-thread f32 scalar. Inputs of -1 and 1
+yield negative and positive infinity, respectively. Inputs outside
+[-1, 1] yield NaN.
+
+Two calling forms are available: `tla.math.erfinv` (preferred name) and
+`tla.erfinv` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.erfinv(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand and result have type `tla.Float32`.
+- Calls the underlying SIMT math function `erfinvf`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.erfinv(x)
+```
+
+---
+
+### `tla.math.expm1`
+
+**Source:** [`catlass.core_api.expm1`](../../../../catlass/core_api.py)
+
+Description:
+
+Computes `e**x - 1` for a per-thread f32 scalar `x`.
+
+Two calling forms are available: `tla.math.expm1` (preferred name) and
+`tla.expm1` (compatibility alias); both refer to the same function object.
+
+Prototype:
+
+```python
+tla.math.expm1(operand: Numeric) -> Numeric
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand and result have type `tla.Float32`.
+- Calls the underlying SIMT math function `expm1f`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.expm1(x)
+```
+
+---
+
+### `tla.math.signbit`
+
+**Source:** [`catlass.core_api.signbit`](../../../../catlass/core_api.py)
+
+Description:
+
+Test the sign bit of a per-thread f32 scalar.
+
+Two calling forms are available: `tla.math.signbit` (preferred name) and
+`tla.signbit` (compatibility alias); both refer to the same function object.
+
+The result is `1` when the sign bit is set and `0` otherwise. This holds for
+negative zero, negative infinity and negative NaN (`1`), and for positive
+zero, positive infinity and positive NaN (`0`).
+
+Prototype:
+
+```python
+tla.math.signbit(operand: Numeric) -> Int32
+```
+
+Parameters:
+
+- `operand` (`Numeric`): Source f32 scalar. Required.
+
+Returns:
+
+- `Int32`: the sign bit, `0` or `1`.
+
+Constraints:
+
+- Must be called inside a `@tla.kernel`-decorated kernel function.
+- Must be called inside a `tla.vec.func(mode="simt")` region.
+- The operand must have type `tla.Float32`; the result has type `tla.Int32`.
+- Calls the underlying SIMT math function `signbit(float)`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=256):
+    y = tla.math.signbit(x)
+```
+
+---
+
 ## Compare and Select
 
-The comparisons emit `tla.simt_cmp` and produce a `Bool`, not a `MaskSSA`; `tla.where` on a `Bool` condition emits the per-thread `tla.simt_where`. The entries are shared with **SIMD Vector Compute / Compare and Select**.
+Scalar comparisons emit `tla.simt_cmp` and return a `Bool`. Passing that `Bool` to `tla.where` emits `tla.simt_where`. See **SIMD Vector Compute / Compare and Select** for the shared selection API.
+
+`tla.math.isnan`, `tla.math.isinf` and `tla.math.isfinite` each test a floating-point scalar and return a `Bool` for each thread.
 
 ```python
 with tla.vec.func(mode="simt", thread_block_dim=256):
@@ -106,6 +397,114 @@ with tla.vec.func(mode="simt", thread_block_dim=256):
     a = gm_a[tid]
     gm_out[tid] = tla.where(a > 0.0, a, -a)
 ```
+
+### `tla.math.isnan`
+
+**Source:** [`catlass.core_api.isnan`](../../../../catlass/core_api.py)
+
+Description:
+
+Return a per-thread `Bool` that is true for quiet and signaling NaNs of either sign.
+`tla.math.isnan` and `tla.isnan` are the same function.
+
+Prototype:
+
+```python
+tla.math.isnan(operand: Float16 | BFloat16 | Float32 | float, *, mask: None = None) -> Bool
+```
+
+Parameters:
+
+- `operand` (`Float16 | BFloat16 | Float32 | float`): Floating-point scalar. A Python `float` uses `Float32`.
+- `mask` (`None`): Omit this keyword or pass `None`.
+
+Constraints:
+
+- Call inside `tla.vec.func(mode="simt")` in a `@tla.kernel` function.
+- Supported scalar types are `Float16`, `BFloat16` and `Float32`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=128):
+    tid, _, _ = tla.arch.thread_idx()
+    flag = tla.math.isnan(src[tid])
+    dst[tid] = tla.where(flag, 1, 0)
+```
+
+---
+
+### `tla.math.isinf`
+
+**Source:** [`catlass.core_api.isinf`](../../../../catlass/core_api.py)
+
+Description:
+
+Return a per-thread `Bool` that is true for positive and negative infinity.
+`tla.math.isinf` and `tla.isinf` are the same function.
+
+Prototype:
+
+```python
+tla.math.isinf(operand: Float16 | BFloat16 | Float32 | float, *, mask: None = None) -> Bool
+```
+
+Parameters:
+
+- `operand` (`Float16 | BFloat16 | Float32 | float`): Floating-point scalar. A Python `float` uses `Float32`.
+- `mask` (`None`): Omit this keyword or pass `None`.
+
+Constraints:
+
+- Call inside `tla.vec.func(mode="simt")` in a `@tla.kernel` function.
+- Supported scalar types are `Float16`, `BFloat16` and `Float32`.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=128):
+    tid, _, _ = tla.arch.thread_idx()
+    flag = tla.math.isinf(src[tid])
+    dst[tid] = tla.where(flag, 1, 0)
+```
+
+---
+
+### `tla.math.isfinite`
+
+**Source:** [`catlass.core_api.isfinite`](../../../../catlass/core_api.py)
+
+Description:
+
+Return a per-thread `Bool` that is true for normal numbers, subnormals and both signed zeros.
+`tla.math.isfinite` and `tla.isfinite` are the same function.
+
+Prototype:
+
+```python
+tla.math.isfinite(operand: Float32 | float, *, mask: None = None) -> Bool
+```
+
+Parameters:
+
+- `operand` (`Float32 | float`): Floating-point scalar. A Python `float` uses `Float32`.
+- `mask` (`None`): Omit this keyword or pass `None`.
+
+Constraints:
+
+- Call inside `tla.vec.func(mode="simt")` in a `@tla.kernel` function.
+- Only `Float32` scalars are supported.
+
+Example:
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=128):
+    tid, _, _ = tla.arch.thread_idx()
+    flag = tla.math.isfinite(src[tid])
+    dst[tid] = tla.where(flag, 1, 0)
+```
+
+---
 
 ## Type Conversion
 

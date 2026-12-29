@@ -1,3 +1,13 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 //===----------------------------------------------------------------------===//
 // Synchronization ops: flags, barriers and mutexes.
 //
@@ -69,6 +79,21 @@ def Tla_PipeBarrierOp : Tla_Op<"pipe_barrier", []> {
   let assemblyFormat = [{
     `[` $pipe `]` attr-dict
   }];
+  let hasVerifier = 1;
+}
+
+def Tla_NopOp : Tla_Op<"nop", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Issue a compile-time number of scalar NOP instructions";
+  let description = [{
+    Issue ``count`` scalar NOP instructions between two all-pipe barriers.
+    Non-positive counts produce no instructions. The write effect prevents
+    repeated NOP sequences from being merged or removed as dead code.
+
+    Not nested in ``tla.vec.func``: the NOP sequence and its surrounding
+    barriers are supported only in scalar code outside vector-function regions.
+  }];
+  let arguments = (ins I64Attr:$count);
+  let assemblyFormat = "$count attr-dict";
   let hasVerifier = 1;
 }
 

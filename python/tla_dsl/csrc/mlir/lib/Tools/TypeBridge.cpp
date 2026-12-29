@@ -18,9 +18,11 @@
 #include "Passes/TlaTensorDescriptor.h"
 #include "Tools/AddressSpaceConversion.h"
 #include "Tools/CompilePipeline.h"
+#include "Tools/DiagnosticRecord.h"
 
 #include "mlir/Bindings/Python/PybindAdaptors.h"
 #include "mlir/CAPI/IR.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
@@ -50,6 +52,9 @@
 #include <vector>
 
 using namespace mlir;
+using tla::tools::captureDiagnosticRecords;
+using tla::tools::DiagnosticLocation;
+using tla::tools::DiagnosticRecord;
 
 namespace py = pybind11;
 
@@ -60,91 +65,13 @@ InFlightDiagnostic emitBridgeError(MLIRContext* ctx, StringRef message)
     return emitError(UnknownLoc::get(ctx), message);
 }
 
-StringRef diagnosticSeverityText(DiagnosticSeverity severity)
-{
-    switch (severity) {
-        case DiagnosticSeverity::Error:
-            return "error";
-        case DiagnosticSeverity::Warning:
-            return "warning";
-        case DiagnosticSeverity::Note:
-            return "note";
-        case DiagnosticSeverity::Remark:
-            return "remark";
-    }
-    llvm_unreachable("unknown MLIR diagnostic severity");
-}
-
-struct BridgeSourceLocation {
-    std::string filename;
-    unsigned line;
-    unsigned column;
-};
-
-struct BridgeDiagnostic {
-    std::string severity;
-    std::string message;
-    std::vector<BridgeSourceLocation> locations;
-    std::string rendered;
-};
-
-std::vector<BridgeSourceLocation> diagnosticLocations(Location location)
-{
-    std::vector<BridgeSourceLocation> locations;
-    auto append = [&](FileLineColLoc fileLocation) {
-        BridgeSourceLocation candidate{
-            fileLocation.getFilename().str(), fileLocation.getLine(), fileLocation.getColumn()};
-        if (!llvm::any_of(locations, [&](const BridgeSourceLocation& existing) {
-                return existing.filename == candidate.filename && existing.line == candidate.line &&
-                       existing.column == candidate.column;
-            }))
-            locations.push_back(std::move(candidate));
-    };
-    // Preserve every nested source coordinate in MLIR's deterministic
-    // traversal order. This covers fused, named, call-site, and opaque
-    // locations without requiring the bridge to interpret their storage.
-    location->walk([&](Location nested) {
-        if (auto fileLocation = dyn_cast<FileLineColLoc>(nested))
-            append(fileLocation);
-        return WalkResult::advance();
-    });
-
-    return locations;
-}
-
-BridgeDiagnostic captureDiagnostic(Diagnostic& diagnostic)
-{
-    BridgeDiagnostic result;
-    result.severity = diagnosticSeverityText(diagnostic.getSeverity()).str();
-    result.message = diagnostic.str();
-    result.locations = diagnosticLocations(diagnostic.getLocation());
-    llvm::raw_string_ostream stream(result.rendered);
-    if (!isa<UnknownLoc>(diagnostic.getLocation())) {
-        diagnostic.getLocation().print(stream);
-        stream << ": ";
-    }
-    stream << result.severity << ": " << result.message;
-    stream.flush();
-    return result;
-}
-
-void captureDiagnosticRecords(Diagnostic& diagnostic, std::vector<BridgeDiagnostic>& records)
-{
-    records.push_back(captureDiagnostic(diagnostic));
-    // The diagnostic engine invokes handlers for the primary diagnostic only.
-    // Preserve attached notes immediately after it, matching MLIR's output
-    // order without adding a second, nested Python diagnostic schema.
-    for (Diagnostic& note : diagnostic.getNotes())
-        captureDiagnosticRecords(note, records);
-}
-
-py::dict diagnosticToPython(const BridgeDiagnostic& diagnostic)
+py::dict diagnosticToPython(const DiagnosticRecord& diagnostic)
 {
     py::dict result;
     result["severity"] = diagnostic.severity;
     result["message"] = diagnostic.message;
     py::list locations;
-    for (const BridgeSourceLocation& candidate : diagnostic.locations) {
+    for (const DiagnosticLocation& candidate : diagnostic.locations) {
         py::dict item;
         item["filename"] = candidate.filename;
         item["line"] = candidate.line;
@@ -348,6 +275,8 @@ MlirType layoutTypeGet(
 
 MlirType vectorSSAElementTypeGet(MlirType vectorType)
 {
+    if (auto pair = dyn_cast_or_null<::tla::VectorSSAx2Type>(bridgeType(vectorType)))
+        return toMlirType(pair.getElementType(), "vector element type");
     auto vector = checkedTlaType<::tla::VectorSSAType>(vectorType, "!tla.vector type");
     return toMlirType(vector.getElementType(), "vector element type");
 }
@@ -787,7 +716,8 @@ std::optional<py::dict> buildKernelAbi(ModuleOp module, const KernelPointerProve
             if (function.getArgAttr(index, "tla.simt_print.workspace") ||
                 function.getArgAttr(index, "tla.debug_print.workspace") ||
                 function.getArgAttr(index, "tla.print_tensor.workspace") ||
-                function.getArgAttr(index, "tla.debug_tunnel.state"))
+                function.getArgAttr(index, "tla.debug_tunnel.state") ||
+                function.getArgAttr(index, "tla.dynamic_ub_size"))
                 continue;
             // originShape0/1 are already folded into the 13-slot memref_field list.
             if (skipOriginIndexArgs > 0) {
@@ -894,9 +824,15 @@ py::dict collectPrintTensorMetadata(ModuleOp module)
             auto ptr = op.getValue().getType().getPtr();
             py::dict tensor;
             tensor["shape"] = std::vector<int64_t>(op.getShape().begin(), op.getShape().end());
-            APInt length;
-            bool constant = matchPattern(op.getLength(), m_ConstantInt(&length));
-            tensor["count"] = constant ? py::cast(length.getSExtValue()) : py::none();
+            bool constant = false;
+            if (auto lengthOp = op.getLength().getDefiningOp<arith::ConstantOp>()) {
+                if (auto lengthAttr = dyn_cast<IntegerAttr>(lengthOp.getValue())) {
+                    tensor["count"] = py::cast(lengthAttr.getInt());
+                    constant = true;
+                }
+            }
+            if (!constant)
+                tensor["count"] = py::none();
             tensor["dtype"] = printType(ptr.getPointee());
             tensor["position"] = stringifyAddressSpace(ptr.getAddrspace()).str();
             tensor["call"] = py::len(tensors);
@@ -992,6 +928,7 @@ py::dict buildRuntimeMetadata(ModuleOp module, StringRef entrypoint, const py::d
     result["print_argument_layout"] = contextLayout;
 
     bool aicTensor = false, aivTensor = false, l1 = false, l0c = false, simtScalar = false;
+    py::list tensorTags;
     module.walk([&](func::CallOp call) {
         StringRef callee = call.getCallee();
         callee.consume_front("_mlir_ciface_");
@@ -1004,6 +941,11 @@ py::dict buildRuntimeMetadata(ModuleOp module, StringRef entrypoint, const py::d
             throw std::runtime_error("Tensor print helper has no enclosing core type.");
         aicTensor |= core.getFuncCoreType() == hivm::TFuncCoreType::AIC;
         aivTensor |= core.getFuncCoreType() == hivm::TFuncCoreType::AIV;
+        if (auto tag = call->getAttrOfType<IntegerAttr>("tla.print.desc")) {
+            auto id = call->getAttrOfType<IntegerAttr>("tla.print.call_id");
+            tensorTags.append(py::make_tuple(
+                core.getFuncCoreType() == hivm::TFuncCoreType::AIV, id.getInt(), tag.getValue().getZExtValue()));
+        }
         l1 |= callee.starts_with("l1_");
         l0c |= callee.starts_with("l0c_");
     });
@@ -1023,6 +965,8 @@ py::dict buildRuntimeMetadata(ModuleOp module, StringRef entrypoint, const py::d
     result["simt_print_formats"] = simt ? py::cast(formats ? formats.getValue().str() : "") : py::none();
     bool sharedRecords = scalar || simt || (aicTensor && aivTensor);
     auto key = py::str(entrypoint.str());
+    if (py::len(tensorTags))
+        result["tensor_tags"] = tensorTags;
     result["tensor_records"] = py::list();
     if (tensor && !sharedRecords && sourceTensors.contains(key))
         result["tensor_records"] = sourceTensors[key];
@@ -1075,7 +1019,7 @@ py::dict lowerToMlir(
 
     std::string output;
     std::string error;
-    std::vector<BridgeDiagnostic> diagnostics;
+    std::vector<DiagnosticRecord> diagnostics;
     ScopedDiagnosticHandler diagnosticHandler(context, [&](Diagnostic& diagnostic) {
         captureDiagnosticRecords(diagnostic, diagnostics);
         // Errors are transported through BridgeLoweringError. Non-errors are
@@ -1090,7 +1034,7 @@ py::dict lowerToMlir(
     result["success"] = success;
     result["error"] = success ? "" : (error.empty() ? "Failed to run Tla pipeline." : error);
     py::list diagnosticRecords;
-    for (const BridgeDiagnostic& diagnostic : diagnostics)
+    for (const DiagnosticRecord& diagnostic : diagnostics)
         diagnosticRecords.append(diagnosticToPython(diagnostic));
     result["diagnostics"] = std::move(diagnosticRecords);
     result["lowered_mlir"] = output;
@@ -1113,6 +1057,24 @@ py::dict lowerToMlir(
     // none. Zero is a real base -- a kernel can have a region and no static
     // allocations at all -- so absence needs a value outside the range.
     result["ub_dynamic_base"] = moduleI64("tla.ub_dynamic_base", -1);
+    bool usesDynamicUbSize = false;
+    bool sawEntryDynamicUbSize = false;
+    for (func::FuncOp function : module.getOps<func::FuncOp>()) {
+        if (function.isDeclaration() || !function->hasAttr("hacc.entry"))
+            continue;
+        bool hasArg = false;
+        for (unsigned index = 0; index < function.getNumArguments(); ++index) {
+            if (function.getArgAttr(index, "tla.dynamic_ub_size")) {
+                hasArg = true;
+                break;
+            }
+        }
+        if (sawEntryDynamicUbSize && hasArg != usesDynamicUbSize)
+            throw std::runtime_error("Mixed AIC/AIV entrypoints disagree on tla.dynamic_ub_size launch argument.");
+        usesDynamicUbSize = hasArg;
+        sawEntryDynamicUbSize = true;
+    }
+    result["uses_dynamic_ub_size"] = usesDynamicUbSize;
 
     // A failed pass may leave partially rewritten functions behind. ABI
     // collection is meaningful only for successful lowering and must never
@@ -1136,6 +1098,83 @@ py::dict lowerToMlir(
         result["kernel_abi"] = py::none();
     }
     return result;
+}
+
+::tla::tools::HivmcCompileOptions readHivmcCompileOptions(py::dict options)
+{
+    ::tla::tools::HivmcCompileOptions compileOptions;
+    auto readString = [&](const char* key, std::string& destination) {
+        if (options.contains(key))
+            destination = options[key].cast<std::string>();
+    };
+    readString("output_file", compileOptions.outputFile);
+    readString("target", compileOptions.target);
+    readString("append_bisheng_options", compileOptions.appendBishengOptions);
+    if (options.contains("bitcode_paths"))
+        compileOptions.bitcodePaths = options["bitcode_paths"].cast<std::vector<std::string>>();
+    if (options.contains("disable_ffts"))
+        compileOptions.disableFFTS = options["disable_ffts"].cast<bool>();
+    if (options.contains("compile_hivm"))
+        compileOptions.compileHIVM = options["compile_hivm"].cast<bool>();
+    if (options.contains("enable_debug_info"))
+        compileOptions.enableDebugInfo = options["enable_debug_info"].cast<bool>();
+    return compileOptions;
+}
+
+py::dict hivmcCompileResultToPython(::tla::tools::HivmcCompileResult compileResult)
+{
+    py::dict result;
+    result["success"] = compileResult.success;
+    result["error"] = compileResult.error;
+    result["compiler_output"] = compileResult.compilerOutput;
+    py::list diagnosticRecords;
+    for (const DiagnosticRecord& record : compileResult.diagnostics)
+        diagnosticRecords.append(diagnosticToPython(record));
+    result["diagnostics"] = std::move(diagnosticRecords);
+    return result;
+}
+
+void applyStampAttrs(ModuleOp module, py::list stampAttrs)
+{
+    MLIRContext* context = module.getContext();
+    for (py::handle item : stampAttrs) {
+        py::sequence pair = py::reinterpret_borrow<py::sequence>(item);
+        std::string name = pair[0].cast<std::string>();
+        std::string path = pair[1].cast<std::string>();
+        // Construct the attribute directly from the raw path: going through
+        // parseAttribute() would require Python to print an MLIR string
+        // literal, whose escaping rules (\\xx, not \uXXXX) differ from JSON.
+        Attribute attr;
+        if (name == "hivm.aic_bitcode")
+            attr = ::mlir::hivm::AIC_BITCODEAttr::get(context, StringAttr::get(context, path));
+        else if (name == "hivm.aiv_bitcode")
+            attr = ::mlir::hivm::AIV_BITCODEAttr::get(context, StringAttr::get(context, path));
+        else
+            throw py::value_error("unsupported module attribute: " + name);
+        module->setAttr(name, attr);
+    }
+}
+
+// Compile a live mlir.ir.Module (already lowered in place by the TLA bridge) to a
+// device kernel object in-process. There is no opaque handle or global registry:
+// Python passes the same module object it already owns, and the module lives in
+// this call's scope (owned by the caller's MLIRContext), so there is nothing to
+// park, release, or leak.
+py::dict compileModuleToKernel(MlirModule cModule, py::dict options)
+{
+    ModuleOp module = moduleFromCapsule(cModule);
+    if (options.contains("stamp_attrs"))
+        applyStampAttrs(module, options["stamp_attrs"].cast<py::list>());
+
+    ::tla::tools::HivmcCompileOptions compileOptions = readHivmcCompileOptions(options);
+    ::tla::tools::HivmcCompileResult compileResult;
+    {
+        // No Python objects are touched while HIVMC runs, so drop the GIL. The
+        // module is lowered in place.
+        py::gil_scoped_release release;
+        compileResult = ::tla::tools::runHivmcCompileToKernelModule(module, compileOptions);
+    }
+    return hivmcCompileResultToPython(std::move(compileResult));
 }
 
 } // namespace
@@ -1227,4 +1266,7 @@ PYBIND11_MODULE(_tla_type_bridge_native, m)
         "lower_to_mlir", &lowerToMlir, py::arg("module"), py::arg("mlir_print_ir_before"),
         py::arg("mlir_print_ir_after"), py::arg("mlir_print_ir_before_all"), py::arg("mlir_print_ir_after_all"),
         py::arg("pipeline_extension") = py::none(), "Lower an mlir.ir.Module through the typed MLIR Python bridge.");
+    m.def(
+        "compile_module_to_kernel", &compileModuleToKernel, py::arg("module"), py::arg("options") = py::dict(),
+        "Compile a live lowered mlir.ir.Module into a device kernel object in-process via hivmc.");
 }

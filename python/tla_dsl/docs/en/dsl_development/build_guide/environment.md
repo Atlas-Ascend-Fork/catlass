@@ -29,10 +29,12 @@ CATLASS Python supports only Ascend 950PR&950DT series products.
 | Ninja | `>=1.12` |
 | clang/lld | `>=10` (`19.1.7` recommended) |
 | AscendNPU-IR | `stable@693abf31f3d88d13d30d9578fcf6513b90c0ee33` |
+| cann-shmem | `1.9.0.post20261224` |
 | numpy | `>=1.24,<3` |
 | pybind11 | `2.13.6` |
 
 - To run host-only test cases, you also need to install `pytest`.
+- To run lit tests, you also need `lit` and a `FileCheck` that matches the LLVM toolchain. With Conda, `environment.yml` installs `lit`. `FileCheck` comes with the LLVM used to build AscendNPU-IR.
 - To run end-to-end test cases, you also need to install `torch` and the matching `torch_npu`; see [PyTorch Ascend Installation and Deployment](https://www.hiascend.com/developer/software/ai-frameworks/pytorch/download).
 
 ## Environment Check

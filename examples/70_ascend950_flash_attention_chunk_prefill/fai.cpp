@@ -191,7 +191,6 @@ static void Run(const Options& options)
     int32_t maskType = 1;
     int32_t cacheMode = 1;
     int32_t pageShape = 1;
-    int32_t layout = 1;
     int32_t innerPrec = 0;
     int32_t lseFlag = 0;
     int64_t preToken = 0;
@@ -228,7 +227,7 @@ static void Run(const Options& options)
         (uint64_t)numBlocks * (uint64_t)blockSize * (uint64_t)kvHeads * (uint64_t)qkHeadSize * sizeof(fp16_t);
     uint64_t vSize =
         (uint64_t)numBlocks * (uint64_t)blockSize * (uint64_t)kvHeads * (uint64_t)vHeadSize * sizeof(fp16_t);
-    uint64_t maskSize = 2048 * 2048 * sizeof(fp16_t);
+    uint64_t maskSize = 2048 * 2048 * sizeof(uint8_t);
     uint64_t blockTableSize =
         static_cast<uint64_t>(batch * ((maxKvSeqlen + blockSize - 1) / blockSize) * sizeof(int32_t));
     uint32_t tilingSize = sizeof(FAInferTilingData);
@@ -288,12 +287,6 @@ static void Run(const Options& options)
     AllocMem(&blockTableHost, &blockTableDevice, blockTableSize);
     ReadFile(dataPath + "/block_table.bin", blockTableHost, blockTableSize);
     ACL_CHECK(aclrtMemcpy(blockTableDevice, blockTableSize, blockTableHost, blockTableSize, ACL_MEMCPY_HOST_TO_DEVICE));
-
-    bool enableDN = false;
-    // 当前逻辑只支持half
-    if (maskType == 0 && qkHeadSize <= 128 && vHeadSize <= 128 && innerPrec == 0) {
-        enableDN = true;
-    }
 
     FAInferTilingData faiTilingData;
     FAInferContext faiContext;

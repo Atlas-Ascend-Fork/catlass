@@ -1,28 +1,30 @@
 # 在CATLASS样例工程进行性能调优
 
-CANN对算子开发的两个场景——单算子与整网开发，分别提供了对应的性能调优工具：[**msProf**](https://www.hiascend.com/document/redirect/CannCommunitymsOpProf)和[**Profiling**](https://www.hiascend.com/document/redirect/CannCommunitymsopprofuserguide)。
+本文说明如何在CATLASS样例工程中使用性能工具完成采集与可视化。工具能力、参数全集与字段说明见文档；拿到数据后的瓶颈判据与优化手段见[性能瓶颈分析及优化手段](./bottleneck_analysis_and_optimization.md)。调测文档全景见[CATLASS功能性能调测](../08_evaluation.md)。
+
+## 工具选型建议
+
+| 阶段     | 推荐工具                      | 目的                                         |
+| -------- | ----------------------------- | -------------------------------------------- |
+| 初测性能 | `msprof op`（上板）           | 获取算子实际耗时和流水占比，判断性能是否达标 |
+| 深入定位 | `msprof op simulator`（仿真） | 查看指令级流水图，定位断流原因               |
+| 整网场景 | Profiling（`msprof`）         | 在整网上下文中分析算子性能                   |
 
 ## 性能调优工具简介
 
+CANN对单算子与整网场景分别提供性能调优工具：**msProf**（`msprof op` / `msopprof`）与 **Profiling**（`msprof`）。
+
 ### msProf简介
 
-[msProf](https://www.hiascend.com/document/redirect/CannCommunitymsOpProf)是单算子性能分析工具，对应的指令为`msprof op`或`msopprof`。
-
-[msProf](https://www.hiascend.com/document/redirect/CannCommunitymsOpProf)工具用于采集和分析运行在昇腾AI处理器上算子的关键性能指标，用户可根据输出的性能数据，快速定位算子的软、硬件性能瓶颈，提升算子性能的分析效率。
-
-当前支持基于不同运行模式（上板或仿真）和不同文件形式（可执行文件或算子二进制`.o`文件）进行性能数据的采集和自动解析。
+msProf用于采集和分析运行在昇腾AI处理器上算子的关键性能指标，支持上板与仿真两种运行模式，以及可执行文件或算子二进制`.o`文件两种输入形式。官方用户指南（命令、参数、约束）见[msOpProf用户指南](https://gitcode.com/Ascend/msopprof/blob/master/docs/zh/user_guide/msopprof_user_guide.md)；CSV字段与优化建议见[msOpProf模式性能数据](https://gitcode.com/Ascend/msopprof/blob/master/docs/zh/user_guide/msopprof_performance_data.md)。
 
 ### <a name="profiling-introduction"></a>Profiling简介
 
-[Profiling](https://www.hiascend.com/document/redirect/CannCommunitymsopprofuserguide)是整网性能分析工具，对应的指令为`msprof`。
-
-[Profiling](https://www.hiascend.com/document/redirect/CannCommunitymsopprofuserguide)工具提供了AI任务运行性能数据、昇腾AI处理器系统数据等性能数据的采集和解析能力。
-
-其中，`msprof`采集通用命令是性能数据采集的基础，用于提供性能数据采集时的基本信息，包括参数说明、AI任务文件、数据存放路径、自定义环境变量等。
+Profiling用于采集AI任务运行性能数据、昇腾AI处理器系统数据等。快速上手流程见[msProf快速入门](https://gitcode.com/Ascend/msprof/blob/master/docs/zh/quick_start/msprof_quick_start.md)；输出目录与各文件字段见[性能数据文件参考](https://gitcode.com/Ascend/msprof/blob/master/docs/zh/user_guide/profile_data_file_references.md)。
 
 ## <a name="msprof-single-operator-analysis"></a>用`msProf`进行单算子性能分析
 
-以`00_basic_matmul`为例，演示基于[msProf](https://www.hiascend.com/document/redirect/CannCommunitymsOpProf)的性能分析过程。
+以`00_basic_matmul`为例，演示基于msProf的性能分析过程。更多参数与注意事项以[msOpProf用户指南](https://gitcode.com/Ascend/msopprof/blob/master/docs/zh/user_guide/msopprof_user_guide.md)为准。
 
 ### 上板性能采集
 
@@ -42,17 +44,15 @@ msprof op --application="./00_basic_matmul 256 512 1024 0"
 | 参数             | 是否必选       | 说明                                         | 取值                          | 配套参数/注意事项            |
 | ---------------- | -------------- | -------------------------------------------- | ----------------------------- | ---------------------------- |
 | `--application`  | 可选（二选一） | 指定可执行文件/执行指令                      | 有效路径或命令                | 与 `--config` 互斥           |
-| `--config`       | 可选（二选一） | 指定二进制文件 `.o`                          | 有效路径                      | 与 `--application` 互斥      |
+| `--config`       | 可选（二选一） | 指定算子配置文件（JSON，文件内给出算子二进制 `.o` 路径） | 有效路径                      | 与 `--application` 互斥      |
 | `--kernel-name`  | 可选           | 指定采集的算子名称（支持模糊匹配和多个采集） | 例：`"conv*"` 或 `"add\|mul"` | 需配合 `--launch-count` 使用 |
 | `--launch-count` | 可选           | 设置最大采集算子数量                         | 大于或等于1的整数（默认 1，上限以工具版本为准）          | 需配合 `--kernel-name` 使用  |
 | `--warm-up`      | 可选           | 预热次数（解决芯片未提频问题）               | 整数（默认 5）                | 小 shape 场景建议提高到 30   |
 | `--output`       | 可选           | 指定数据输出路径                             | 有效路径（默认当前目录）      | 需确保路径可写               |
 
-更多参数可参考[msProf工具概述](https://www.hiascend.com/document/redirect/CannCommunitymsOpProf)。
-
 - ⚠ 注意事项
   - 工具默认会读取第一个算子的性能，使用example进行调测时可直接获取到结果；若接入其他工程，工程中可能存在其他算子（虽然只跑某一个算子的用例），如果性能分析时未通过`--kernel-name`指定算子名称，则可能读取不到结果。
-  - 可设置环境变量`ASCEND_RT_VISIBLE_DEVICES`指定上板调测的Device Id号
+  - 可设置环境变量`ASCEND_RT_VISIBLE_DEVICES`指定上板调测的Device Id号。
 
 ```bash
 # 指定当前进程仅可使用Device Id为0，1，2，3的Device
@@ -76,34 +76,60 @@ msprof op ./00_basic_matmul 256 512 1024 0
 └──ResourceConflictRatio.csv  # UB上的 bank group、bank conflict和资源冲突率在所有指令中的占比，建议减少/避免对于同一个bank读写冲突或bank group的读读冲突
 ```
 
+各CSV字段的详细含义与优化建议，见官方[msOpProf模式性能数据](https://gitcode.com/Ascend/msopprof/blob/master/docs/zh/user_guide/msopprof_performance_data.md)。拿到`PipeUtilization.csv`等结果后如何判瓶颈，见[性能瓶颈分析及优化手段](./bottleneck_analysis_and_optimization.md#上板profiling分析流水情况)。
+
 ### <a name="performance-pipeline-simulation"></a>性能流水仿真
 
-通过仿真，可以获得**流水图**、**指令与代码行映射**、**代码热点图**、**内存热点图**等可视化数据，以便进一步分析优化算子计算瓶颈。
+通过仿真，可以获得**流水图**、**指令与代码行映射**、**代码热点图**、**内存热点图**等可视化数据，以便进一步分析优化算子计算瓶颈。仿真模式官方详细说明见[msOpProf仿真用户指南](https://gitcode.com/Ascend/msopprof/blob/master/docs/zh/user_guide/msopprof_simulator_user_guide.md)。
 
 #### <a name="msprof-op-simulator-example"></a>msprof op simulator使用示例
 
-1. 编译脚本增加选项`--simulator`， 以`simulator`模式编译算子。
+将 `CANN_TOOLKIT_DIR` 设为本机 CANN toolkit 的安装目录。先执行该目录下的 `set_env.sh` 加载 CANN 环境，使 Python 能导入 `acl`，再执行下面的命令。后续命令需在同一终端中执行。
+
+```bash
+CANN_TOOLKIT_DIR=/usr/local/Ascend/ascend-toolkit/latest
+source "${CANN_TOOLKIT_DIR}/set_env.sh"
+```
+
+1. 编译脚本增加选项`--simulator`， 以`simulator`模式编译算子。按目标设备选择对应的编译命令。
+
+    目标设备为 Atlas A2系列产品、Atlas A3系列产品时，执行以下命令。
 
     ```bash
     bash scripts/build.sh --simulator 00_basic_matmul
     ```
 
-    - 这个选项实际不会改变编译的二进制程序，区别为是否输出第2步的仿真器路径提示。
-
-2. 编译完成后，根据提示，加载仿真器二进制路径。
+    目标设备为 Ascend 950PR&950DT系列产品时，使用 [43_ascend950_basic_matmul](../../../../examples/43_ascend950_basic_matmul/README.md) 样例，编译时需额外指定 `-DCATLASS_ARCH=3510`。
 
     ```bash
-    # 根据第1步的实际输出执行
+    bash scripts/build.sh --simulator 43_ascend950_basic_matmul -DCATLASS_ARCH=3510
+    ```
+
+    - 该选项会改变链接方式与生成的二进制（非仿真构建会额外链接 `ascend_hal`；不加该选项编译的程序在 `msprof op simulator` 下通常无法正确采集仿真数据）。执行仿真采集前必须使用该选项重新编译，并按编译输出设置第2步的仿真器环境变量。
+
+2. 编译完成后，按第 1 步 `build.sh --simulator` 的输出，将命令中的占位符 `Ascendxxxyy` 替换为仿真器库目录及对应库文件路径。执行前，确认目录及其中的 `libruntime_camodel.so`、`libnpu_drv_camodel.so` 存在。若输出的目录不存在，在当前 CANN 安装目录中找到包含这两个库文件的 simulator `lib` 目录，并使用该目录。
+
+    ```bash
+    # 使用第 1 步输出的路径，或当前 CANN 安装中存在的仿真器库目录
     export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/tools/simulator/Ascendxxxyy/lib:$LD_LIBRARY_PATH
     export LD_PRELOAD=/usr/local/Ascend/ascend-toolkit/latest/tools/simulator/Ascendxxxyy/lib/libruntime_camodel.so:/usr/local/Ascend/ascend-toolkit/latest/tools/simulator/Ascendxxxyy/lib/libnpu_drv_camodel.so
     ```
 
-3. 切换到可执行文件的编译目录 `output/bin` 下， 使用`msprof op simulator`执行算子样例程序。
+3. 在 `output/bin` 下运行仿真。按目标设备选择对应的运行命令。命令行参数依次为可执行文件名、矩阵 m 轴、n 轴、k 轴和可选的 Device ID。
+
+    目标设备为 Atlas A2系列产品、Atlas A3系列产品时，执行以下命令。
 
     ```bash
     cd output/bin
-    # 可执行文件名 |矩阵m轴|n轴|k轴|Device ID（可选）
     msprof op simulator ./00_basic_matmul 256 512 1024 0
+    ```
+
+    目标设备为 Ascend 950PR&950DT系列产品时，仿真必须通过 `--soc-version` 指定实际查询到的 SoC 版本。
+
+    ```bash
+    cd output/bin
+    SOC_VERSION=$(python3 -c "import acl; print(acl.get_soc_name())")
+    msprof op simulator --soc-version="${SOC_VERSION}" ./43_ascend950_basic_matmul 256 512 1024 0
     ```
 
 - ⚠ 注意事项
@@ -136,7 +162,7 @@ msprof op ./00_basic_matmul 256 512 1024 0
 
 #### 性能数据可视化查看
 
-- 数据可视化依赖[MindStudio Insight](https://www.hiascend.com/zh/developer/software/mindstudio/download?versionId=148)工具，需要提前下载安装。
+- 数据可视化依赖[MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/master/docs/zh/quick_start/system_tuning_quick_start.md)工具，需要提前下载安装。下载入口见[MindStudio下载页](https://www.hiascend.com/zh/developer/software/mindstudio/download?versionId=148)。
 
 ##### 代码热点图
 
@@ -164,7 +190,7 @@ msprof op ./00_basic_matmul 256 512 1024 0
 
 ### 用MindStudio Insight查看更多可视化数据
 
-msProf工具采集到的数据，可导入可视化工具[MindStudio Insight](https://www.hiascend.com/document/redirect/MindStudioinsight)中，以便进一步分析算子计算瓶颈。将`visualize_data.bin`导入工具内，即可可视化地分析算子性能。
+msProf工具采集到的数据，可导入MindStudio Insight中，以便进一步分析算子计算瓶颈。将`visualize_data.bin`导入工具内，即可可视化地分析算子性能。快速入门见[系统调优快速入门](https://gitcode.com/Ascend/msinsight/blob/master/docs/zh/quick_start/system_tuning_quick_start.md)。
 
 ![MindStudio Insight Details](https://www.hiascend.com/doc_center/source/zh/mindstudio/80RC1/GUI_baseddevelopmenttool/msascendinsightug/figure/zh-cn_image_0000002274911037.png)
 
@@ -172,7 +198,7 @@ msProf工具采集到的数据，可导入可视化工具[MindStudio Insight](ht
 
 ## <a name="profiling-network-analysis"></a>用Profiling进行整网性能分析
 
-虽然CATLASS只提供单算子的调用示例，但单算子调用示例也可使用[Profiling](https://www.hiascend.com/document/redirect/CannCommunitymsopprofuserguide)工具进行性能分析。
+虽然CATLASS只提供单算子的调用示例，但单算子调用示例也可使用Profiling工具进行性能分析。官方快速入门见[msProf快速入门](https://gitcode.com/Ascend/msprof/blob/master/docs/zh/quick_start/msprof_quick_start.md)。
 
 下面以`00_basic_matmul`为例进行演示分析。
 
@@ -184,7 +210,7 @@ msProf工具采集到的数据，可导入可视化工具[MindStudio Insight](ht
     bash scripts/build.sh 00_basic_matmul
     ```
 
-2. 切换到可执行文件的编译目录`output/bin`下，用`msProf`执行算子样例程序。
+2. 切换到可执行文件的编译目录`output/bin`下，用`msprof`执行算子样例程序。
 
     ```bash
     cd output/bin
@@ -192,4 +218,4 @@ msProf工具采集到的数据，可导入可视化工具[MindStudio Insight](ht
     msprof ./00_basic_matmul 256 512 1024 0
     ```
 
-可参考[msProf性能数据文件参考](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/devaids/Profiling/docs/zh/user_guide/profile_data_file_references.md)了解性能数据各文件的功能。
+可参考[性能数据文件参考](https://gitcode.com/Ascend/msprof/blob/master/docs/zh/user_guide/profile_data_file_references.md)了解性能数据各文件的功能。

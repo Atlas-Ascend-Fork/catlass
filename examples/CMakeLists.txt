@@ -132,7 +132,12 @@ if(EXISTS ${ASCEND_HOME_PATH}/lib64/libunified_dlog.so)
 endif()
 
 if(NOT DEFINED ENABLE_SIMULATOR OR NOT ENABLE_SIMULATOR)
-    link_directories(${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/devlib)
+    set(_catlass_devlib "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/devlib")
+    link_directories("${_catlass_devlib}")
+    # CANN 9.2 ships the host HAL stub in an architecture-specific subdirectory.
+    if(EXISTS "${_catlass_devlib}/linux/${CMAKE_SYSTEM_PROCESSOR}/libascend_hal.so")
+        link_directories("${_catlass_devlib}/linux/${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
     link_libraries(ascend_hal)
 endif()
 
@@ -223,6 +228,8 @@ set(EXAMPLE_ASCEND950
     84_ascend950_syrk
     88_ascend950_bmm_broadcast
     89_ascend950_hif8_quant_batch_matmul
+    104_ascend950_hstu_backward
+    105_ascend950_fmha_backward
     106_ascend950_conv3d
     107_ascend950_mla
     108_ascend950_mamba_ssd

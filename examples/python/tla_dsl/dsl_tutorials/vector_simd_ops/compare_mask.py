@@ -10,10 +10,13 @@
 
 from __future__ import annotations
 
+import operator
+from itertools import product
 from pathlib import Path
 from typing import Any, Callable
 
 import catlass.tla as tla
+from catlass.tla.runtime import from_dlpack
 
 from vector_op_harness import (
     DirectVectorOpConfig,
@@ -404,8 +407,169 @@ HARNESS = DirectVectorOpHarness(
 )
 
 
+@tla.kernel
+def vector_ssa_x2_cmp(
+    src: tla.Tensor,
+    rhs: tla.Tensor,
+    dst: tla.Tensor,
+    valid: tla.Int32,
+    mode: tla.Constexpr[str],
+    has_mask: tla.Constexpr[bool],
+) -> None:
+    src_ptr = tla.allocate(64, src.element_type, tla.AddressSpace.ub, 32)
+    src_ub = tla.make_tensor_like(src_ptr, src, tla.arch.RowMajor)
+    rhs_ptr = tla.allocate(64, rhs.element_type, tla.AddressSpace.ub, 32)
+    rhs_ub = tla.make_tensor_like(rhs_ptr, rhs, tla.arch.RowMajor)
+    dst_ptr = tla.allocate(64, dst.element_type, tla.AddressSpace.ub, 32)
+    dst_ub = tla.make_tensor_like(dst_ptr, dst, tla.arch.RowMajor)
+    loaded = tla.flag("loaded", tla.pipes.MTE2, tla.pipes.VECTOR)
+    stored = tla.flag("stored", tla.pipes.VECTOR, tla.pipes.MTE3)
+    with tla.vector():
+        tla.copy(src_ub, src)
+        tla.copy(rhs_ub, rhs)
+        tla.copy(dst_ub, dst)
+        tla.set_flag(loaded)
+        tla.wait_flag(loaded)
+        with tla.vec.func(mode="simd"):
+            wide = tla.params.NormalLoadParams(length=tla.arch.VLx2)
+            left = src_ub.load(wide)
+            right = rhs_ub.load(wide)
+            if tla.const_expr(has_mask):
+                active, _ = tla.update_mask(valid, dtype=src.element_type, length=tla.arch.VLx2)
+                mask = tla.cmp(left, right, mode=mode, mask=active)
+            else:
+                mask = tla.cmp(left, right, mode=mode)
+            dst_ub.store(left, mask=mask)
+        tla.set_flag(stored)
+        tla.wait_flag(stored)
+        tla.copy(dst, dst_ub)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+
+def _run_cmp_x2(device: int) -> None:
+    import torch
+    import torch_npu  # noqa: F401
+
+    torch.npu.set_device(device)
+    torch_device = f"npu:{device}"
+
+    pairs = [
+        (0, 0),
+        (0, 1 << 32),  # Equal low 32 bits, different high 32 bits.
+        (-(1 << 63), -(1 << 63)),
+        (0, 1 << 31),
+        (0, (1 << 32) - 1),
+        ((1 << 32) - 1, 1 << 32),
+        (-(1 << 63), (1 << 63) - 1),
+        (-1, 0),
+    ]
+    pairs += [(right, left) for left, right in pairs]
+    pairs *= 4
+    sentinel = -9123456789
+    # Both element types use the same signed tensors to carry the 64-bit payloads.
+    source = torch.tensor([left for left, _ in pairs], dtype=torch.int64, device=torch_device)
+    other = torch.tensor([right for _, right in pairs], dtype=torch.int64, device=torch_device)
+    out = torch.empty_like(source)
+    modes = ("eq", "ne", "lt", "le", "gt", "ge")
+    for dtype in (tla.Int64, tla.UInt64):
+        tensors = tuple(
+            from_dlpack(buffer, layout_tag=tla.arch.RowMajor, element_type=dtype) for buffer in (source, other, out)
+        )
+        reference_pairs = pairs
+        if dtype == tla.UInt64:
+            word = (1 << 64) - 1
+            reference_pairs = [(left & word, right & word) for left, right in pairs]
+        for mode, valid in product(modes, (43, 64)):
+            compare = getattr(operator, mode)
+            expected = torch.tensor(
+                [pairs[i][0] if i < valid and compare(*pair) else sentinel for i, pair in enumerate(reference_pairs)],
+                dtype=torch.int64,
+            )
+            out.fill_(sentinel)
+            n_valid = tla.Int32(valid)
+            artifact = tla.compile(vector_ssa_x2_cmp, *tensors, n_valid, mode, valid < 64, options="--npu-arch 3510")
+            artifact(*tensors, n_valid, block_num=1)
+            torch.npu.synchronize()
+            case = f"dtype={dtype.__name__} mode={mode} valid={valid}"
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0, msg=lambda msg: f"{case}\n{msg}")
+            print(f"passed {case}")
+
+
+@tla.kernel
+def vector_ssa_x2_cmps(
+    src: tla.Tensor,
+    dst: tla.Tensor,
+    valid: tla.Int32,
+    scalar,
+    mode: tla.Constexpr,
+):
+    src_ptr = tla.allocate(64, src.element_type, tla.AddressSpace.ub, 32)
+    src_ub = tla.make_tensor_like(src_ptr, src, tla.arch.RowMajor)
+    dst_ptr = tla.allocate(64, dst.element_type, tla.AddressSpace.ub, 32)
+    dst_ub = tla.make_tensor_like(dst_ptr, dst, tla.arch.RowMajor)
+    loaded = tla.flag("loaded", tla.pipes.MTE2, tla.pipes.VECTOR)
+    stored = tla.flag("stored", tla.pipes.VECTOR, tla.pipes.MTE3)
+    with tla.vector():
+        tla.copy(src_ub, src)
+        tla.copy(dst_ub, dst)
+        tla.set_flag(loaded)
+        tla.wait_flag(loaded)
+        with tla.vec.func(mode="simd"):
+            wide = tla.params.NormalLoadParams(length=tla.arch.VLx2)
+            active, _ = tla.update_mask(valid, dtype=src.element_type, length=tla.arch.VLx2)
+            left = src_ub.load(wide)
+            predicate = tla.cmp(left, scalar, mode=mode, mask=active)
+            dst_ub.store(left, mask=predicate)
+        tla.set_flag(stored)
+        tla.wait_flag(stored)
+        tla.copy(dst, dst_ub)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+
+def _check_cmps_x2(device, dtype, mode):
+    import torch
+    import torch_npu  # noqa: F401
+
+    torch.npu.set_device(device)
+
+    lanes = torch.arange(64, dtype=torch.int64)
+    source = (lanes - 32) * ((1 << 34) + 7) + 3
+    scalar = (1 << 35) - 5
+    source = torch.where(lanes % 3 == 0, scalar, source)
+    initial = torch.full((64,), -9123456789, dtype=torch.int64)
+    valid = 43
+    expected = initial.clone()
+    comparison_lanes = source[:valid]
+    comparison_scalar = scalar
+    if dtype is tla.UInt64:
+        comparison_lanes = comparison_lanes ^ -(1 << 63)
+        comparison_scalar ^= -(1 << 63)
+    matches = getattr(torch, mode)(comparison_lanes, comparison_scalar)
+    expected[:valid] = torch.where(matches, source[:valid], initial[:valid])
+
+    device_buffers = tuple(buffer.npu() for buffer in (source, initial))
+    tensors = tuple(from_dlpack(buffer, layout_tag=tla.arch.RowMajor, element_type=dtype) for buffer in device_buffers)
+    args = (
+        *tensors,
+        tla.Int32(valid),
+        dtype(scalar if dtype is tla.Int64 else scalar % (1 << 64)),
+    )
+    artifact = tla.compile(vector_ssa_x2_cmps, *args, mode, options="--npu-arch 3510")
+    artifact(*args, block_num=1)
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(device_buffers[-1].cpu(), expected, rtol=0, atol=0)
+
+
+def _run_cmps_x2(device: int) -> None:
+    for dtype in (tla.Int64, tla.UInt64):
+        for mode in ("eq", "ne", "lt", "le", "gt", "ge"):
+            _check_cmps_x2(device, dtype, mode)
+            print(f"PASS cmps_x2 dtype={dtype.__name__} mode={mode}")
+
+
 def main() -> int:
-    return HARNESS.main()
+    return HARNESS.main(vlx2_cases={"cmp": _run_cmp_x2, "cmps": _run_cmps_x2})
 
 
 if __name__ == "__main__":

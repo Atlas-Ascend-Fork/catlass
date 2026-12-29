@@ -14,6 +14,14 @@ Do not edit manually. Update docstrings/Examples in catlass/core_api.py
 
 Gather elements by index, scatter register values into UB, and perform masked reductions (`VectorSSA.reduce`).
 
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.VectorSSA.reduce`](#tlavectorssareduce) | Reduce this register-resident vector under a mask. |
+| [`tla.gather`](#tlagather) | Gather elements or 32-byte blocks into a register. |
+| [`tla.scatter`](#tlascatter) | Scatter register values into UB at element offsets relative to `dst`. |
+
 ## `tla.VectorSSA.reduce`
 
 **Source:** [`catlass.core_api.VectorSSA.reduce`](../../../../../catlass/core_api.py)
@@ -22,10 +30,15 @@ Description:
 
 Reduce this register-resident vector under a mask. `mode` picks
 the reduction scope:
-- `ReduceMode.INTER_BLOCK` (default): reduce across all lanes
-  (`tla.ReductionOp.ADD` / `MAX` / `MIN`) to a one-lane fragment.
-  Broadcast the result back to full width with
-  `tla.full(fragment, dtype=...)`.
+
+- `ReduceMode.INTER_BLOCK` (default): reduce across all lanes.
+  A single-VL input supports `ADD`, `MAX`, and `MIN` and returns
+  a one-lane fragment. Use `tla.full(fragment, dtype=...)` to
+  broadcast it to one VL. A double-VL input supports `ADD`, `MAX`,
+  and `MIN` and returns a double-VL vector of the same type with the
+  reduction in lane 0. Use
+  `tla.full(result, dtype=..., length=tla.arch.VLx2)` with the
+  input dtype to broadcast lane 0 to both VLs.
 - `ReduceMode.INTRA_BLOCK`: reduce each 32-byte data block
   independently (`tla.ReductionOp.ADD` / `MAX` / `MIN`); each
   block's result is written contiguously to the least significant
@@ -57,10 +70,14 @@ Parameters:
 
 Constraints:
 
+- Double-VL reduction requires an `Int64` or `UInt64` vector in
+  SIMD mode, `ReduceMode.INTER_BLOCK`, and an explicit 64-lane
+  mask. For `ADD`, if the mask disables lane 0, the result in
+  lane 0 is zero even when other lanes participate.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`; `INTRA_BLOCK` and
   `PAIR_WISE` require `tla.vec.func(mode="simd")`.
-- Element type must be one of f16/f32/i16/i32/u16/u32.
+- Single-VL input element types are f16/f32/i16/i32/u16/u32.
   `PAIR_WISE` supports only f16/f32.
 - `init_value` and `reduction_profile` must be omitted or `None`.
 - `INTER_BLOCK`: a fully masked-off block yields the hardware
@@ -101,61 +118,89 @@ with tla.vec.func(mode="simd"):
 
 Description:
 
-Gather vector values by indices from a UB tile or a register.
+Gather elements or 32-byte blocks into a register.
 
-Two forms:
+`GatherMode.BLOCK` reads eight blocks from a UB tensor. The first
+eight `UInt32` entries of `y` are byte offsets from the start of
+the source view. Offsets may repeat or appear in any order. The
+result is a full 256-byte register of the source dtype. Disabled
+blocks are zero and retain their positions.
 
-- **UB→Reg**: ``x`` is a UB ``Tensor``; ``y`` contains Int32 or UInt16 indices.
-  Optional ``mask``. With Int32 indices, the result's **logical valid lane count** is the
-  product of ``x``'s ``origin_shape`` (source tile view), **not** the
+`GatherMode.ELEMENT` supports two single-VL forms by default:
+
+- **UB→Reg**: `x` is a UB `Tensor`; `y` contains Int32 or UInt16 indices.
+  Optional `mask`. With Int32 indices, the result's **logical valid lane count** is the
+  product of `x`'s `origin_shape` (source tile view), **not** the
   index vector length. That count is not a Python-accessible
-  ``VectorSSA`` attribute. A dynamic ``origin_shape`` keeps a dynamic
-  valid width. Pass a logical ``tla.tile_view`` when only a prefix of
+  `VectorSSA` attribute. A dynamic `origin_shape` keeps a dynamic
+  valid width. Pass a logical `tla.tile_view` when only a prefix of
   a larger allocation should define that logical window.
   A UInt8 or UInt16 source with UInt16 indices returns 128 UInt16 lanes.
   UInt8 elements are zero-extended.
-- **Reg→Reg**: ``x`` is ``VectorSSA``; ``y`` is an integer index
-  vector with the same element bit-width as ``x`` (``i8``/``u8``,
-  ``i16``/``u16``, or ``i32``/``u32``); ``result[i] = x[y[i] % VL]``.
-  ``y`` may have more valid lanes than ``x``; extra index lanes are
-  ignored and the result keeps ``x``'s logical valid lane count. No
-  ``mask``. Source element types include integer and
-  ``f16``/``bf16``/``f32`` (see Constraints).
+- **Reg→Reg**: `x` is `VectorSSA`; `y` is an integer index
+  vector with the same element bit-width as `x` (`i8`/`u8`,
+  `i16`/`u16`, or `i32`/`u32`); `result[i] = x[y[i] % VL]`.
+  `y` may have more valid lanes than `x`; extra index lanes are
+  ignored and the result keeps `x`'s logical valid lane count. No
+  `mask`. Source element types include integer and
+  `f16`/`bf16`/`f32` (see Constraints).
 
 Prototype:
 
 ```python
-tla.gather(x: Tensor | VectorSSA, y: VectorSSA, *, mask: MaskSSA | None = None) -> VectorSSA
+tla.gather(x: Tensor | VectorSSA, y: VectorSSA, *, mode: GatherMode = GatherMode.ELEMENT, mask: MaskSSA | None = None, length: _Sentinel | None = None) -> VectorSSA
 ```
 
 Parameters:
 
 - `x` (`Tensor | VectorSSA`): Source tile (UB) or source register. Required.
-- `y` (`VectorSSA`): Index vector register. Required.
-- `mask` (`MaskSSA | None`): Optional execution mask for UB→Reg only;
-  `None` means all lanes enabled. Optional, default `None`. An
-  explicit mask is checked against the **physical** mask lane count
-  for the result element type (for example ``f32`` → 64 lanes), not
-  against ``origin_shape`` product. Use
-  ``tla.create_mask(pattern=tla.mask.VL16, dtype=tla.Float32)`` to
+- `y` (`VectorSSA`): Element indices or byte offsets. Required.
+- `mode` (`GatherMode`): Gather granularity. Optional, default `GatherMode.ELEMENT`.
+- `mask` (`MaskSSA | None`): UB reads only. Optional, default `None`
+  enables all elements or blocks. In block mode the first eight
+  predicates of `mask<64>` control one block each. For single-VL
+  element gathers, the mask is checked against the **physical** mask lane count
+  for the result element type (for example `f32` → 64 lanes), not
+  against `origin_shape` product. Use
+  `tla.create_mask(pattern=tla.mask.VL16, dtype=tla.Float32)` to
   enable the first 16 of those 64 lanes when
-  ``origin_shape=(16,)``.
+  `origin_shape=(16,)`.
+- `length` (`None | tla.arch.VLx2`): Optional, default `None`.
+  Use `tla.arch.VLx2` in `GatherMode.ELEMENT` for double-VL gather.
 
 Constraints:
 
+- Double-VL gather requires SIMD mode and a one-dimensional `Int64`
+  or `UInt64` UB tensor with stride 1. Indices must be a full
+  64-lane `VectorSSA[UInt32]` or a `VectorSSA[UInt64, 2]`. Only the
+  low 32 bits of each `UInt64` index are used. Each active index
+  must address an existing element relative to the start of the
+  source tile. The result always has 64 lanes of the source dtype,
+  and the source tile may contain more than 64 elements. An explicit
+  execution mask must have 64 lanes.
+- A single-VL `Int64` or `UInt64` result from UB accepts a double-VL `UInt64` index pair.
+  It uses the low 32 bits of the first 32 index lanes and a 32-lane mask when supplied.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - Tensor source must reside in UB.
-- UB→Reg: the logical valid lane count comes from ``x.origin_shape``.
-  When that product is static it must lie in
-  ``1 .. 256 / sizeof(element)`` (register capacity for the result
-  dtype); use ``tla.tile_view`` on a larger UB buffer to stay within
-  the limit. An omitted mask does not clip the gather to that logical
-  width (lowering uses an all-true mask). ``tla.tile_view`` alone sets
-  the logical window and does not replace an explicit prefix mask when
-  you need fewer active mask lanes.
+- Block mode requires SIMD and a UB source of type i8/u8, i16/u16,
+  i32/u32, i64/u64, f16, bf16 or f32. The number of valid UInt32
+  offsets must be known at compile time and be at least 8. Offset
+  values may be computed at runtime. The view base and each active
+  offset must be 32-byte aligned. Each active block must fit in the
+  source buffer.
+- Block mode requires a 1D or 2D source view. A 3D view is invalid
+  even when the batch size is 1. Supported layouts are `RowMajor`,
+  `ColumnMajor`, `VectorLayout`, `zN` and `zNUnAlign`.
+  `nZ` and `L0Clayout` are unsupported.
+- For single-VL UB→Reg element gather with `Int32` or `UInt16` indices,
+  the static product of `x.origin_shape` must be in
+  `1 .. 256 / sizeof(source element)`. Use `tla.tile_view` to limit
+  the source view of a larger UB buffer. With `Int32` indices, this
+  product gives the logical result width. Omitting the mask enables
+  all physical lanes. Use an explicit prefix mask to activate fewer lanes.
 - For Reg→Reg, the index vector must have at least as many valid lanes
-  as ``x``; a wider index is allowed and its extra lanes are ignored.
+  as `x`; a wider index is allowed and its extra lanes are ignored.
 
 Example:
 
@@ -166,6 +211,8 @@ with tla.vec.func(mode="simd"):
     m16 = tla.create_mask(pattern=tla.mask.VL16, dtype=tla.Float32)
     vals = tla.gather(x16, idx_i32, mask=m16)
     w_brc = tla.gather(w, idx_u16)  # Reg→Reg
+    m4 = tla.create_mask(pattern=tla.mask.VL4, dtype=tla.UInt32)
+    blocks = tla.gather(ub_f32, offsets_u32, mode=tla.GatherMode.BLOCK, mask=m4)
 ```
 
 ---
@@ -188,29 +235,40 @@ tla.scatter(dst: Tensor, src: VectorSSA, indices: VectorSSA, *, mask: MaskSSA | 
 
 Parameters:
 
-- `dst` (`Tensor`): UB destination with the same dtype as `src`.
-- `src` (`VectorSSA`): One register of i8/u8/i16/u16/i32/u32/
-  i64/u64/f16/bf16/f32 values.
-- `indices` (`VectorSSA`): Unsigned element offsets: u16 for 8/16-bit
-  data, u32 for 32-bit data, and u32 or u64 for 64-bit data.
-- `mask` (`MaskSSA | None`): Predicate with 128 lanes for 8/16-bit
-  data, 64 for 32-bit, or 32 for 64-bit. `None` enables all lanes;
-  masked-off destination elements retain their values.
+- `dst` (`Tensor`): UB destination with the same dtype as `src`. A double-VL
+  source requires a rank-1 destination with unit stride.
+- `src` (`VectorSSA`): Single-VL register of i8/u8/i16/u16/i32/u32/
+  i64/u64/f16/bf16/f32 values, or double-VL register pair of 64 `Int64`
+  or `UInt64` values.
+- `indices` (`VectorSSA`): Unsigned element offsets. For a single-VL
+  source, use `UInt16` for 8- or 16-bit data, `UInt32` for 32-bit data,
+  and `UInt32` or `UInt64` for 64-bit data. Single-VL 64-bit data
+  also accepts a double-VL `UInt64` index register pair.
+  For a double-VL source, use a full single-VL `UInt32` register or a
+  double-VL `UInt64` register pair. `UInt64` indices use only their low 32 bits.
+- `mask` (`MaskSSA | None`): For a single-VL source, use 128 lanes for
+  8- or 16-bit data, 64 for 32-bit data, and 32 for 64-bit data. For a
+  double-VL source, use 64 lanes. `None` enables all lanes. Masked-off
+  destination elements retain their values.
 
 Constraints:
 
 - Call inside `@tla.kernel` and `tla.vec.func(mode="simd")`.
-- The caller must ensure a 32-byte-aligned destination base and unique
-  enabled indices within the destination allocation.
-- Source and indices each occupy one 256-byte register. Indices must
-  cover all valid source lanes, or ceil(valid_lanes / 2) for 8-bit data.
-- For 64-bit data, only the first 32 u32 indices are used; u64 indices
-  use only their low 32 bits.
-- `i64`/`u64` data can be staged between UB and registers with aligned,
-  full-width `DIST_NORM` loads and aligned `DIST_NORM` stores without
-  an explicit mask. GM/UB `RowMajor` copies are supported in both
-  directions, as are GM-to-UB `VectorLayout` copies. See the
-  `tla.copy` route table for copy constraints.
+- The caller must ensure that the destination base is 32-byte aligned
+  and that enabled indices address distinct elements within the destination
+  allocation. For a double-VL source, enabled indices must be within the
+  destination tile and are relative to its start.
+- For a single-VL source, indices must cover all valid source lanes, or
+  `ceil(valid_lanes / 2)` for 8-bit data. Single-VL 64-bit data uses
+  at most the first 32 indices, including with a double-VL `UInt64`
+  index register pair.
+- For `i64`/`u64` data, use aligned, full-width `DIST_NORM` loads.
+  An aligned `DIST_NORM` store can omit the mask for single-VL data.
+  Double-VL `Tensor.store` requires an explicit 64-lane `MaskSSA`.
+  `tla.scatter` accepts an omitted mask for either width.
+- GM/UB `RowMajor` copies are supported in both directions, as are
+  GM-to-UB `VectorLayout` copies. See the `tla.copy` route table for
+  copy constraints.
 
 Example:
 

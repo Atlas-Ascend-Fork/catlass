@@ -56,6 +56,8 @@ static FailureOr<StringRef> getDebugPrintScalarTypeToken(Type type)
     auto intType = dyn_cast<IntegerType>(type);
     if (intType) {
         unsigned width = intType.getWidth();
+        if (width == 64 && (intType.isSignless() || intType.isUnsigned()))
+            return intType.isUnsigned() ? StringRef("u64") : StringRef("i64");
         if (width == 8 || width == 16 || width == 32) {
             if (intType.isSignless())
                 return width == 8 ? StringRef("i8") : width == 16 ? StringRef("i16") : StringRef("i32");
@@ -161,7 +163,11 @@ static FailureOr<std::string> getGeneratedDebugPrintFormat(::tla::DebugPrintOp o
                                    << typeToString(op.getValues()[fieldIndex].getType());
                     return failure();
                 }
-                if (typeToken->starts_with("i"))
+                if (*typeToken == "i64")
+                    generated += "%ld";
+                else if (*typeToken == "u64")
+                    generated += "%lu";
+                else if (typeToken->starts_with("i"))
                     generated += "%d";
                 else if (typeToken->starts_with("u"))
                     generated += "%u";
@@ -226,9 +232,11 @@ FailureOr<DebugPrintHelperSpec> getDebugPrintHelperSpec(
         return failure();
     }
 
-    FailureOr<StringRef> suffix = getPrintTensorHelperSuffix(type, diagnostic);
-    if (failed(suffix))
+    FailureOr<StringRef> suffix = getDebugPrintScalarTypeToken(type);
+    if (failed(suffix)) {
+        diagnostic = "unsupported tla.debug_print scalar dtype " + printTensorDiagnosticTypeToken(type);
         return failure();
+    }
     StringRef callee = llvm::StringSwitch<StringRef>(*suffix)
                            .Case("i8", "_mlir_ciface_tla_printf_x_i8")
                            .Case("i16", "_mlir_ciface_tla_printf_x_i16")
@@ -236,6 +244,8 @@ FailureOr<DebugPrintHelperSpec> getDebugPrintHelperSpec(
                            .Case("u8", "_mlir_ciface_tla_printf_x_u8")
                            .Case("u16", "_mlir_ciface_tla_printf_x_u16")
                            .Case("u32", "_mlir_ciface_tla_printf_x_u32")
+                           .Case("i64", "_mlir_ciface_tla_printf_x_i64")
+                           .Case("u64", "_mlir_ciface_tla_printf_x_u64")
                            .Case("f16", "_mlir_ciface_tla_printf_v_f16")
                            .Case("f32", "_mlir_ciface_tla_printf_v_f32")
                            .Default("");
@@ -453,6 +463,12 @@ static FailureOr<Value> createFormattedScalarSlot(OpBuilder& builder, Location l
     Type i64Type = builder.getI64Type();
     Type valueType = value.getType();
     auto intType = dyn_cast<IntegerType>(valueType);
+    if (intType && intType.getWidth() == 64) {
+        if (intType.isUnsigned())
+            return builder.create<UnrealizedConversionCastOp>(loc, i64Type, value).getResult(0);
+        if (intType.isSignless())
+            return value;
+    }
     if (intType && (intType.getWidth() == 8 || intType.getWidth() == 16 || intType.getWidth() == 32)) {
         if (intType.isSignless())
             return builder.create<arith::ExtSIOp>(loc, i64Type, value).getResult();
@@ -883,12 +899,12 @@ static LogicalResult lowerPrintTensor(
         if (isL1) {
             op.emitWarning(
                 "dynamic L1 tensor print length is not runtime-validated; "
-                "it must stay within 1..8 elements at an aligned address, "
+                "it must stay within 1..64 elements at an aligned address, "
                 "or no native record is emitted");
         } else {
             op.emitWarning(
                 "dynamic L0C tensor print length is not runtime-validated; "
-                "it must equal 256 elements, or no native record is emitted");
+                "it must stay within 1..256 elements, or no native record is emitted");
         }
     }
     Value localRuntimeMemref;
@@ -929,7 +945,10 @@ static LogicalResult lowerPrintTensor(
         Value colElements = rewriter.createOrFold<arith::AddIOp>(op.getLoc(), term2, term3);
         elementOffset = rewriter.createOrFold<arith::AddIOp>(op.getLoc(), rowElements, colElements);
     }
-    Value elementBytes = rewriter.create<arith::ConstantIndexOp>(op.getLoc(), elementType.getIntOrFloatBitWidth() / 8);
+    FailureOr<int64_t> byteWidth = ::tla::getElementByteWidth(elementType);
+    if (failed(byteWidth))
+        return op.emitError("unsupported Tensor print storage width");
+    Value elementBytes = rewriter.create<arith::ConstantIndexOp>(op.getLoc(), *byteWidth);
     Value byteOffset = rewriter.create<arith::MulIOp>(op.getLoc(), elementOffset, elementBytes);
     Value tensorI64;
     Value byteOffsetI64;
@@ -960,7 +979,19 @@ static LogicalResult lowerPrintTensor(
     Value packedShape = rewriter.create<arith::OrIOp>(op.getLoc(), shape0, packedShape1);
     Value encodedCallId = rewriter.create<arith::ConstantIntOp>(op.getLoc(), callId, 64);
     std::string diagnostic;
-    FailureOr<StringRef> helperSuffix = getPrintTensorHelperSuffix(elementType, diagnostic);
+    std::string token = printTensorDiagnosticTypeToken(elementType);
+    StringRef extended = llvm::StringSwitch<StringRef>(token)
+                             .Case("i1", "i1")
+                             .Case("bf16", "bf16")
+                             .Case("i64", "i64")
+                             .Case("u64", "u64")
+                             .Case("f8E4M3FN", "f8e4m3fn")
+                             .Case("f8E5M2", "f8e5m2")
+                             .Case("!tla.f8e8m0", "f8e8m0")
+                             .Case("!tla.hif8", "hif8")
+                             .Default("");
+    FailureOr<StringRef> helperSuffix =
+        extended.empty() ? getPrintTensorHelperSuffix(elementType, diagnostic) : FailureOr<StringRef>(extended);
     if (failed(helperSuffix))
         return op.emitError(diagnostic);
     std::string calleeName;
@@ -997,7 +1028,12 @@ static LogicalResult lowerPrintTensor(
     if (debugTunnelState) {
         callee->setAttr("llvm.emit_c_interface", UnitAttr::get(rewriter.getContext()));
     }
-    rewriter.create<func::CallOp>(op.getLoc(), callee, callOperands);
+    auto call = rewriter.create<func::CallOp>(op.getLoc(), callee, callOperands);
+    if (auto tag = op->getAttrOfType<IntegerAttr>("tla.print.desc")) {
+        call->setAttr("tla.print.desc", tag);
+        call->setAttr("tla.print.call_id", rewriter.getI32IntegerAttr(callId));
+    }
+
     rewriter.eraseOp(op);
     return success();
 }

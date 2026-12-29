@@ -12,7 +12,19 @@ Do not edit manually. Update docstrings/Examples in catlass/core_api.py
 
 [Language Reference](index.md) | [API Quick Reference](../quick_reference.md)
 
-In-kernel scalar / tensor debug printing and exception termination.
+Print scalars and tensors, terminate a kernel with an exception, collect profiling data, or trace intervals on a pipeline.
+
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.print`](#tlaprint) | Print scalars, formatted strings, Tensor prefixes, or SIMD register values from a kernel. |
+| [`tla.trap`](#tlatrap) | Terminate the AI Core with a trap exception: on device the core stops and the kernel launch fails, and every output of the running kernel is undefined. |
+| [`tla.prof_start`](#tlaprof_start) | Start best-effort device profiling at this position. |
+| [`tla.prof_end`](#tlaprof_end) | End the interval opened by `tla.prof_start()`. |
+| [`tla.prof_scope`](#tlaprof_scope) | Emit the same profiling start/end pair around the body without moving or widening it. |
+| [`tla.trace_start`](#tlatrace_start) | Start a trace interval on the selected pipe. |
+| [`tla.trace_end`](#tlatrace_end) | End the interval opened by `tla.trace_start`. |
 
 ## `tla.print`
 
@@ -31,19 +43,27 @@ tla.print(*args: object, **kwargs: object) -> None
 Parameters:
 
 - *`args`* (`object`): Values to print (variadic positional arguments). Required.
-- **`kwargs`** (`object`): Keyword arguments are not accepted; passing any raises an error. Optional.
+- `desc` (`int | None`): Optional label for distinguishing Tensor print records in scalar regions. The label appears in the output. If an integer is provided, it must be a compile-time Python `int` within the `uint32` range.
 
 Constraints:
 
 - Call inside `tla.cube()` / `tla.vector()` or their SIMD/SIMT `tla.vec.func` regions; output order across threads, cores and channels is unspecified.
-- Supported dtypes are `f16`, `f32`, `i8`, `i16`, `i32`, `u8`, `u16` and `u32`. Cube prints GM/L1/L0C Tensors, outer Vector prints GM/UB Tensors, SIMD prints scalars, registers and UB Tensors, and SIMT prints per-thread scalars and statically shaped GM/UB Tensors.
+- Supported dtypes are `f16`, `f32`, `i8`, `i16`, `i32`, `u8`, `u16` and `u32`. Cube prints GM/L1/L0C Tensors, outer Vector prints GM/UB Tensors, SIMD prints scalars, registers and UB Tensors, and SIMT prints per-thread scalars and statically shaped GM/UB Tensors. Outer Cube and outer Vector Tensor printing also supports Bool, BF16, Int64, UInt64 and the FP8 E4M3FN, E5M2, E8M0 and HiFloat8 formats.
+- Scalar printing additionally accepts Bool and BF16. Int64 and UInt64 are supported in scalar AIC/AIV code outside vector functions.
 - Strings must be host-side `str` values with ASCII characters only and no NUL bytes. A format string accepts at most eight empty `{}` fields, whose count must equal the number of arguments; format specifiers, indexes and names such as `{:d}`, `{0}` and `{name}` are rejected. `{{`/`}}` print literal braces and `%` prints literally.
 - GM/UB Tensors are rank 1 or 2; printing reads a contiguous prefix from the view start and ignores strides. The caller ensures the data is ready and readable.
 - `length` is an integer element count, omitted only for a static Tensor whose elements all fit one call. A register defaults to its valid element count, or its physical capacity when that count is dynamic.
-- L1 requires Cube placement, a 32-byte-aligned zN/nZ dense prefix with a 32-byte C0 dimension, and at most 8 elements; L0C requires Cube placement, L0Clayout and a 32-byte-aligned 16x16 view (256 elements). L1 and L0C cannot be combined, and L0A/L0B are unsupported.
+- Of L1, L0A, L0B, and L0C, only L1 and L0C tensors can be printed.
+- A kernel cannot combine L1 and L0C printing.
+- L1 tensors must be on Cube. At most 64 elements can be printed.
+  - Both `VectorLayout` and `zN`/`nZ` require a 32-byte-aligned starting address.
+  - `VectorLayout` supports only contiguous prefixes.
+  - `zN`/`nZ` supports only dense prefixes whose `C0` dimension occupies 32 bytes.
+- L0C tensors must be on Cube and use `L0Clayout`.
+  - The backing view must be 16 × 16 (256 elements) with a 32-byte-aligned starting address.
 - SIMD orders print reads against preceding/subsequent Vector stores. SIMT printing does not synchronize threads; shared UB requires a block-wide barrier. Other dependencies remain the caller's responsibility.
 - Printing adds buffer, transfer and stream-synchronization costs; remove calls before performance measurements.
-- Per-call limits, alignment, runtime length handling, synchronization examples, log capacity, truncation and error recovery are described in the Printing Guide.
+- Per-call limits: a Cube print of a GM Tensor and an outer Vector print of a GM or UB Tensor accept at most 131056 Int64 or UInt64 elements and at most 262112 elements of other dtypes; a SIMD register print covers at most one 256-byte register; a SIMD UB Tensor print covers at most 1952 data bytes; a SIMT print of a statically shaped GM or UB Tensor accepts at most 262112 elements. Alignment, runtime length handling, synchronization examples, log capacity, truncation and error recovery rules are in the [Printing Guide](../../kernel_development/evaluation/print.md).
 
 Example:
 
@@ -217,4 +237,79 @@ with tla.vector():
     with tla.prof_scope():
         with tla.vec.func(mode="simd"):
             dst.store(tla.add(lhs.load(), rhs.load()))
+```
+
+---
+
+## `tla.trace_start`
+
+**Source:** [`catlass.core_api.trace_start`](../../../../catlass/core_api.py)
+
+Description:
+
+Start a trace interval on the selected pipe. An all-pipe barrier precedes and follows the start marker.
+
+Prototype:
+
+```python
+tla.trace_start(pipe: PipeLike | int = tla.pipes.SCALAR, apid: int | None = None) -> None
+```
+
+Parameters:
+
+- `pipe` selects a single pipeline from `tla.pipes` at compile time. `ALL` is invalid.
+- `apid` is the interval ID, a compile-time Python integer from 0 through 1023.
+- Use `tla.trace_start(apid)` for `SCALAR` or `tla.trace_start(pipe, apid)` to select a pipe.
+
+Constraints:
+
+- Both cores support `SCALAR` and `MTE2`. Cube also supports `CUBE`, `MTE1` and `FIX`. Vector also supports `VECTOR` and `MTE3`.
+- An unsupported pipe in a single-core kernel or inside `tla.cube()` or `tla.vector()` causes a compilation error.
+- In a MIX kernel, only `SCALAR` and `MTE2` are valid outside `tla.cube()` and `tla.vector()`. Place markers for other pipes inside the corresponding core region.
+- Close the interval with `tla.trace_end` on the same core and pipe before reusing the ID. In MIX kernels, kernel-level and region markers share IDs on each issuing core.
+- Place trace markers outside `tla.vec.func()` in both SIMD and SIMT modes.
+
+Example:
+
+```python
+with tla.cube():
+    tla.trace_start(tla.pipes.CUBE, 2)
+    tla.mmad(acc, lhs, rhs, init_c=True)
+    tla.trace_end(tla.pipes.CUBE, 2)
+```
+
+---
+
+## `tla.trace_end`
+
+**Source:** [`catlass.core_api.trace_end`](../../../../catlass/core_api.py)
+
+Description:
+
+End the interval opened by `tla.trace_start`. An all-pipe barrier precedes and follows the end marker.
+
+Prototype:
+
+```python
+tla.trace_end(pipe: PipeLike | int = tla.pipes.SCALAR, apid: int | None = None) -> None
+```
+
+Parameters:
+
+- `pipe` and `apid` must match the start marker on the same core.
+- Use `tla.trace_end(apid)` for `SCALAR` or `tla.trace_end(pipe, apid)` to select a pipe.
+
+Constraints:
+
+- Pair the markers on every execution path. The compiler checks the emitted marker order on each core.
+- In a MIX kernel, only `SCALAR` and `MTE2` are valid outside `tla.cube()` and `tla.vector()`.
+- Place trace markers outside `tla.vec.func()` in both SIMD and SIMT modes.
+
+Example:
+
+```python
+with tla.cube():
+    tla.trace_start(0)
+    tla.mmad(acc, lhs, rhs, init_c=True)
+    tla.trace_end(0)
 ```

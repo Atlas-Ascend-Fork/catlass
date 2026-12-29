@@ -13,10 +13,12 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -27,9 +29,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .base_dsl.arch import (
     DEFAULT_NPU_ARCH,
@@ -41,36 +44,49 @@ from .base_dsl.arch import (
 )
 from .base_dsl import BaseDSL, DSLLocation
 from .bc_compile import (
+    _lock_path,
     get_bc_paths as _get_bc_paths,
     system_counter_build_id as _system_counter_build_id,
 )
+from .base_dsl.runtime import op_profiling
 from .base_dsl.typing import Numeric, _signaling_nan_bits
+from .base_dsl.utils import _env_truthy
 from .compiler_bridge import (
     BridgeDiagnostic,
     BridgeLoweringError,
-    BridgeSourceLocation,
     BridgeUnavailableError,
     KernelAbiArgumentKind,
     KernelAbiIntegerSignedness,
     KernelAbiLayout,
     KernelAbiScalarCategory,
     KernelAbiScalarDescriptor,
+    _only_generic_backend_failure,
+    compile_module_to_kernel,
     kernel_abi_from_dict,
     kernel_abi_to_dict,
     lower_tlair_module_to_mlir,
     render_bridge_diagnostic,
     resolve_bridge_extension_path,
 )
+from .file_lock import file_lock as _file_lock
 from .frontend_diagnostics import verbose_errors_enabled
 from .types import dtype_size_bytes
+from .tla.runtime import _Tensor as _HostTensor
 from .compiler_metadata import (
     KernelRuntimeMetadata,
     PrintTensorMetadata as _PrintTensorMetadata,
 )
 
+#: Default address extraction of the built-in host Tensor.  A class-level
+#: replacement (subclass, monkeypatch) must keep going through the generic
+#: provider path instead of the direct-data_ptr fast path.
+_HOST_TENSOR_C_POINTERS = _HostTensor.__c_pointers__
+
 if TYPE_CHECKING:
     from .base_dsl.jit_executor import JitCompiledFunction
     from .execution_lowering import ExternCompileSpec
+
+_LOG = logging.getLogger(__name__)
 
 #: CATLASS_DSL_KEEP tokens: one per compile artifact, each named after the
 #: pipeline stage that produces it (see _parse_keep_tokens).  Every token stands
@@ -112,7 +128,8 @@ _PRINT_TENSOR_HEADER_BYTES = 72  # sizeof(PrintTensorTlv)
 _PRINT_TENSOR_PAYLOAD_ALIGNMENT = 32  # tensor payload alignment
 _PRINT_TENSOR_MAX_F32_ELEMENTS = 262_112
 _NATIVE_PRINT_TENSOR_RECORD_RE = re.compile(
-    r"^DumpTensor: call=(?P<call>\d+), block=(?P<block>\d+), "
+    r"^tla\.print: call=(?P<call>\d+), block=(?P<block>\d+), "
+    r"(?:desc=(?P<desc>[0-9]{1,10}), )?"
     r"(?:subblock=(?P<subblock>[01]), )?"
     r"data_type=(?P<dtype>[A-Za-z0-9_]+), "
     r"position=(?P<position>[A-Za-z0-9_]+), "
@@ -135,6 +152,9 @@ _HIVM_TEMPLATE_BITCODE_ATTRS = {
     "meta_op.aiv.print.icache.c310.bc": ("hivm.aiv_bitcode", "hivm.aiv_bitcode"),
 }
 _MAX_KERNEL_ABI_PAYLOAD_SIZE = 1 << 20
+# Device target the A5 HIVMC pipeline compiles for; the in-process entry keeps
+# the exact value the external ``hivmc-a5`` command used to receive.
+_HIVMC_A5_TARGET = "Ascend950PR_9589"
 # Bump when compiler options or cached launch metadata changes. Version 13
 # retains the HIVMC alias-analysis workaround and requires schema-v2 runtime
 # metadata, including the compiler-produced MIX AIV subblock count.
@@ -169,6 +189,8 @@ class TlaKernelCompileError(TlaExecutionError):
         super().__init__(message)
         self.diagnostics = tuple(diagnostics)
         self.pass_ir_dump = pass_ir_dump
+        # Optional backend output; native stderr is not redirected by the
+        # in-process A5 compiler path.
         self.compiler_output = tuple(compiler_output)
         self.verbose_detail = verbose_detail
         self.diagnostic_input_mlir = diagnostic_input_mlir
@@ -180,8 +202,11 @@ class TlaKernelCompileError(TlaExecutionError):
             render_bridge_diagnostic(diagnostic, input_mlir=self.diagnostic_input_mlir)
             for diagnostic in self.diagnostics
         )
+        backend_output = "\n".join(output.rstrip() for output in self.compiler_output if output.rstrip())
         if not rendered:
-            rendered = "\n".join(output.rstrip() for output in self.compiler_output if output.rstrip())
+            rendered = backend_output
+        elif backend_output and (verbose or _only_generic_backend_failure(self.diagnostics)):
+            rendered += "\n\n" + backend_output
         if not rendered:
             rendered = str(self.args[0])
         if verbose:
@@ -220,6 +245,7 @@ class _NativePrintTensorRecord:
     call: int
     block: int
     subblock: int | None
+    desc: int | None
 
 
 _PRINT_TENSOR_DTYPES = {
@@ -231,6 +257,14 @@ _PRINT_TENSOR_DTYPES = {
     "u8": _PrintTensorDTypeSpec("uint8", "integer", 0, 255),
     "u16": _PrintTensorDTypeSpec("uint16", "integer", 0, 65535),
     "u32": _PrintTensorDTypeSpec("uint32", "integer", 0, 4294967295),
+    "i1": _PrintTensorDTypeSpec("bool", "integer", 0, 1),
+    "i64": _PrintTensorDTypeSpec("int64", "integer", -(1 << 63), (1 << 63) - 1),
+    "u64": _PrintTensorDTypeSpec("uint64", "integer", 0, (1 << 64) - 1),
+    "bf16": _PrintTensorDTypeSpec("bfloat16", "float"),
+    "f8e4m3fn": _PrintTensorDTypeSpec("float8_e4m3fn", "float"),
+    "f8e5m2": _PrintTensorDTypeSpec("float8_e5m2", "float"),
+    "f8e8m0": _PrintTensorDTypeSpec("float8_e8m0", "float"),
+    "hif8": _PrintTensorDTypeSpec("hifloat8", "float"),
 }
 _PRINT_TENSOR_DTYPES_BY_NATIVE = {spec.native_name: token for token, spec in _PRINT_TENSOR_DTYPES.items()}
 
@@ -292,11 +326,20 @@ class _PreparedAbiPacker:
     host_size: int
     slots: tuple[_PreparedAbiSlot, ...]
     memref_runs: tuple[_PreparedMemrefRun, ...]
+    #: Logical indices that own exactly one POINTER slot.  Those can read a
+    #: built-in Tensor's address directly instead of resolving through the
+    #: generic provider path; repeated indices keep the provider cache.
+    single_pointer_indices: frozenset[int] = frozenset()
 
 
 _MEMORY_COMPILE_CACHE_LOCK = threading.RLock()
 _MEMORY_COMPILE_CACHE: dict[str, JitCompiledFunction] = {}
 _NATIVE_PRINT_TENSOR_STDOUT_LOCK = threading.RLock()
+
+#: Seconds a waiter blocks for one cache key's publication/read lock.
+_CACHE_ARTIFACT_LOCK_TIMEOUT_S = 60.0
+_CACHE_ARTIFACT_LOCK_INITIAL_BACKOFF_S = 0.001
+_CACHE_ARTIFACT_LOCK_MAX_BACKOFF_S = 0.008
 
 
 #: Compile options that carry no value: naming one turns it on.
@@ -306,6 +349,40 @@ _VALUELESS_COMPILE_OPTIONS = frozenset(
         "cce_disable_vf_stack_reserved_ubuf",
     }
 )
+
+
+def _cache_artifact_retry_delay(attempt: int) -> float:
+    return min(
+        _CACHE_ARTIFACT_LOCK_INITIAL_BACKOFF_S * (2 ** min(attempt, 3)),
+        _CACHE_ARTIFACT_LOCK_MAX_BACKOFF_S,
+    )
+
+
+@contextmanager
+def _cache_artifact_lock(artifact_dir: Path, *, shared: bool = False, timeout: float | None = None) -> Iterator[bool]:
+    """Synchronize per-cache-key publication and reads across processes.
+
+    Readers take a shared lock so concurrent cache hits proceed in parallel;
+    publication takes an exclusive lock for the short window replacing the
+    artifact generation and its manifest. Compilation itself happens outside
+    the lock. The lock file is kept beside the artifact directory and never
+    unlinked, so two processes cannot lock different inodes after a cache
+    directory is removed. If a missing lock file cannot be created, shared
+    readers use optimistic snapshot validation instead. Reader permissions
+    alone cannot establish whether another process can publish into the cache.
+    """
+    lock_path = _lock_path(artifact_dir)
+    if timeout is None:
+        timeout = _CACHE_ARTIFACT_LOCK_TIMEOUT_S
+    with _file_lock(
+        lock_path,
+        shared=shared,
+        timeout=timeout,
+        retry_delay=_cache_artifact_retry_delay,
+        allow_read_only=True,
+        timeout_message=(f"timed out after {timeout:.0f}s waiting for compilation cache lock {lock_path}"),
+    ) as acquired:
+        yield acquired
 
 
 def _parse_compile_options_from_str(options: Any) -> dict[str, str]:
@@ -359,13 +436,18 @@ def _compile_kernel(
     kind: str,
     options: Mapping[str, Any],
     compile_option: TlaCompileOption,
+    cleanup: ExitStack,
     type_args: Sequence[Any] | None = None,
     decorator_location: DSLLocation | None = None,
 ) -> "JitCompiledFunction":
+    lower_options = dict(options)
+    if "npu_arch" not in lower_options:
+        target_arch_token, _ = _parse_arch_scope(compile_option.arch_scope)
+        lower_options["npu_arch"] = target_arch_token
     lowered = BaseDSL()._lower(
         fn,
         kind=kind,
-        options=dict(options),
+        options=lower_options,
         type_args=type_args,
         location=decorator_location,
     )
@@ -379,112 +461,184 @@ def _compile_kernel(
     # Everything below needs CANN; the frontend IR does not, so flush it first.
     _write_early_tlair_dump(entrypoint, tlair_mlir)
     compiler_bridge_path = resolve_bridge_extension_path()
-    # Located, not required: the pass pipeline below runs without CANN, and the
-    # device-code step raises for itself once the IR has been flushed.
-    hivmc = _find_hivmc_a5()
     target = _resolve_kernel_target(compile_option)
     cache_dir = compile_option.cache_dir or _default_cache_dir()
     lowered_argument_trees = lowered.argument_trees
     original_signature = BaseDSL()._get_signature(fn)
+    annotation_globals = getattr(fn, "__globals__", None) if op_profiling.PROF_INFO_ENABLED else None
+
+    # Only a specialized module with communication ops needs the optional plugin and SHMEM BC.
+    pipeline_extension = None
+    dist_bitcodes = {}
+    communication_inputs = ()
+    plugin = sys.modules.get(f"{__package__}.tla_dist._pipeline")
+    if plugin is not None and '"tla_dist.' in tlair_mlir and plugin.contains_communication(lowered.module):
+        from ._mlir import ir
+        from .tla_dist._bc_compile import get_bitcodes
+        from .tla_dist._rdma import get_rdma_config
+
+        pipeline_extension = plugin.extension
+        lowered.module.operation.attributes["tla_dist.rdma_backend"] = ir.StringAttr.get(
+            get_rdma_config().backend, context=lowered.module.context
+        )
+        try:
+            dist_bitcodes = get_bitcodes()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            raise TlaKernelCompileError(f"Failed to prepare SHMEM bitcode: {exc}") from exc
+        # The final kernel mode is determined by lowering after cache lookup.
+        communication_inputs = (Path(plugin.__file__), *dist_bitcodes.values())
+
     cache_key = _cache_key(
         tlair_mlir=tlair_mlir,
         entrypoint=entrypoint,
         compile_option=compile_option,
         compiler_bridge_path=compiler_bridge_path,
-        hivmc=hivmc,
         target=target,
         extern_compile_specs=extern_compile_specs,
+        communication_inputs=communication_inputs,
     )
     artifact_dir = cache_dir / cache_key
     manifest = artifact_dir / "manifest.json"
 
-    can_reuse_cache = compile_option.cache_enabled and not compile_option.force_recompile
-    current_extern_manifest = None
-    # For kernels with tla.extern, check if current cache is valid, load it or recompile if not.
-    if can_reuse_cache and extern_compile_specs:
-        current_extern_manifest = _load_current_extern_cache_manifest(
-            manifest,
-            cache_key=cache_key,
-            target_arch=target.target_arch,
-            extern_compile_specs=extern_compile_specs,
-        )
-        can_reuse_cache = current_extern_manifest is not None
-
-    # For all kernels, check the memory cache, and reuse it if valid.
-    if can_reuse_cache:
-        cached_memory = _get_memory_cached_function(cache_key)
-        if cached_memory is not None:
-            compiled = _new_jit_compiled_function_from_cached(
-                cached_memory,
-                argument_trees=lowered_argument_trees,
-                original_signature=original_signature,
-            )
-            _set_memory_cached_function(compiled)
-            _copy_kept_artifacts(compiled)
-            return compiled
-
-    # For kernels with tla.extern, reuse the above cache (or None);
-    # For other kernels, load the manifest if it exists.
-    if can_reuse_cache and manifest.exists():
-        cached = current_extern_manifest if current_extern_manifest is not None else _load_manifest(manifest)
-        kernel_binary_path = artifact_dir / str(cached["kernel_binary"])
-        mlir_path = artifact_dir / str(cached["lowered_mlir"])
-        cached_pass_dump = cached.get("pass_ir_dump")
-        pass_dump_path = artifact_dir / str(cached_pass_dump) if cached_pass_dump else None
-        static_metadata = _runtime_metadata_from_manifest(cached, entrypoint=entrypoint)
-        if (
-            static_metadata is not None
-            and _cache_manifest_has_current_workspace_abis(cached)
-            and kernel_binary_path.exists()
-            and mlir_path.exists()
-        ):
-            lowered_llvm = mlir_path.read_text()
-            expected_entrypoint = static_metadata.entrypoint
-            cached_kernel_abi, cached_abi_packer = _prepared_kernel_abi_from_manifest(
-                cached, expected_entrypoint=expected_entrypoint
-            )
-            compiled = _new_jit_compiled_function(
-                cache_key=cache_key,
-                cache_dir=artifact_dir,
-                tlair_mlir=tlair_mlir,
-                lowered_llvm=lowered_llvm,
-                entrypoint=entrypoint,
-                compiler_bridge_path=compiler_bridge_path,
-                hivmc_path=hivmc,
-                kernel_binary_path=kernel_binary_path,
-                compile_option=_resolve_compile_option_from_metadata(
-                    compile_option,
-                    static_metadata,
-                ),
-                pass_ir_dump=pass_dump_path.read_text() if pass_dump_path and pass_dump_path.exists() else "",
-                kernel_abi=cached_kernel_abi,
-                abi_packer=cached_abi_packer,
-                runtime_metadata=static_metadata,
-                ub_static_bytes=int(cached.get("ub_static_bytes", 0)),
-                ub_programmable_bytes=int(cached.get("ub_programmable_bytes", 0)),
-                ub_dynamic_base=int(cached.get("ub_dynamic_base", -1)),
-                argument_trees=lowered_argument_trees,
-                original_signature=original_signature,
-            )
-            _set_memory_cached_function(compiled)
-            _copy_kept_artifacts(compiled)
-            return compiled
+    cached_compiled = None
+    if compile_option.cache_enabled and not compile_option.force_recompile:
+        snapshot_deadline = time.monotonic() + _CACHE_ARTIFACT_LOCK_TIMEOUT_S
+        snapshot_attempt = 0
+        while True:
+            if snapshot_attempt and time.monotonic() >= snapshot_deadline:
+                raise TlaKernelCompileError(f"Cannot restore a consistent cache snapshot at {manifest}")
+            # Dependency scans invoke ccec and must not hold the publication lock.
+            cached = _load_manifest(manifest) if extern_compile_specs else None
+            dependency_groups = {}
+            if cached is not None and isinstance(cached.get("extern_dependency_groups"), list):
+                dependency_groups = _scan_extern_dependency_groups(extern_compile_specs, target.target_arch)
+            remaining = max(0.0, snapshot_deadline - time.monotonic())
+            with _cache_artifact_lock(artifact_dir, shared=True, timeout=remaining) as cache_locked:
+                snapshot_changed = False
+                if extern_compile_specs:
+                    snapshot_changed = _load_manifest(manifest) != cached
+                    if snapshot_changed:
+                        cached = None
+                    else:
+                        cached = _load_current_extern_cache_manifest(
+                            manifest,
+                            cache_key=cache_key,
+                            target_arch=target.target_arch,
+                            extern_compile_specs=extern_compile_specs,
+                            current_dependency_groups=dependency_groups,
+                        )
+                else:
+                    cached = _load_manifest(manifest)
+                if cached is not None:
+                    manifest_generation = _manifest_generation(cached)
+                    # For all kernels, check the memory cache, and reuse it only
+                    # when it matches the validated on-disk publication.
+                    cached_memory = _get_memory_cached_function(
+                        cache_key,
+                        manifest_generation=manifest_generation,
+                    )
+                    if cached_memory is not None:
+                        cached_compiled = _new_jit_compiled_function_from_cached(
+                            cached_memory,
+                            argument_trees=lowered_argument_trees,
+                            original_signature=original_signature,
+                            annotation_globals=annotation_globals,
+                        )
+                    else:
+                        try:
+                            kernel_binary_path = artifact_dir / str(cached["kernel_binary"])
+                            mlir_path = artifact_dir / str(cached["lowered_mlir"])
+                            cached_pass_dump = cached.get("pass_ir_dump")
+                            pass_dump_path = artifact_dir / str(cached_pass_dump) if cached_pass_dump else None
+                            static_metadata = _runtime_metadata_from_manifest(cached, entrypoint=entrypoint)
+                            if (
+                                static_metadata is not None
+                                and _cache_manifest_has_current_workspace_abis(cached)
+                                and kernel_binary_path.is_file()
+                                and mlir_path.is_file()
+                            ):
+                                lowered_llvm = _read_verified_manifest_artifact(
+                                    mlir_path, cached, "lowered_mlir"
+                                ).decode()
+                                kernel_binary_data = _read_verified_manifest_artifact(
+                                    kernel_binary_path, cached, "kernel_binary"
+                                )
+                                pass_ir_dump = (
+                                    _read_verified_manifest_artifact(pass_dump_path, cached, "pass_ir_dump").decode()
+                                    if pass_dump_path is not None
+                                    else ""
+                                )
+                                expected_entrypoint = static_metadata.entrypoint
+                                cached_kernel_abi, cached_abi_packer = _prepared_kernel_abi_from_manifest(
+                                    cached, expected_entrypoint=expected_entrypoint
+                                )
+                                cached_compiled = _new_jit_compiled_function(
+                                    cache_key=cache_key,
+                                    cache_dir=artifact_dir,
+                                    tlair_mlir=tlair_mlir,
+                                    lowered_llvm=lowered_llvm,
+                                    entrypoint=entrypoint,
+                                    compiler_bridge_path=compiler_bridge_path,
+                                    kernel_binary_path=kernel_binary_path,
+                                    kernel_binary_data=kernel_binary_data,
+                                    compile_option=_resolve_compile_option_from_metadata(
+                                        compile_option,
+                                        static_metadata,
+                                    ),
+                                    pass_ir_dump=pass_ir_dump,
+                                    kernel_abi=cached_kernel_abi,
+                                    abi_packer=cached_abi_packer,
+                                    runtime_metadata=static_metadata,
+                                    ub_static_bytes=int(cached.get("ub_static_bytes", 0)),
+                                    ub_programmable_bytes=int(cached.get("ub_programmable_bytes", 0)),
+                                    ub_dynamic_base=int(cached.get("ub_dynamic_base", -1)),
+                                    uses_dynamic_ub_size=bool(cached.get("uses_dynamic_ub_size", False)),
+                                    argument_trees=lowered_argument_trees,
+                                    original_signature=original_signature,
+                                    annotation_globals=annotation_globals,
+                                    cache_manifest_generation=manifest_generation,
+                                )
+                        except (OSError, KeyError, TypeError, ValueError, TlaKernelCompileError) as exc:
+                            if cache_locked:
+                                _LOG.warning("Cannot restore compilation cache at %s; rebuilding: %s", manifest, exc)
+                            else:
+                                _LOG.debug("Retrying compilation cache snapshot at %s: %s", manifest, exc)
+                if cached_compiled is not None:
+                    if not cache_locked and _load_manifest(manifest) != cached:
+                        cached_compiled = None
+                    else:
+                        _set_memory_cached_function(cached_compiled)
+            if cached_compiled is not None or (cache_locked and not snapshot_changed):
+                break
+            # Retry a changed manifest or an interrupted lockless read using
+            # the original deadline, rather than rebuilding from a mixed snapshot.
+            remaining = snapshot_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TlaKernelCompileError(f"Cannot restore a consistent cache snapshot at {manifest}")
+            time.sleep(min(_cache_artifact_retry_delay(snapshot_attempt), remaining))
+            snapshot_attempt += 1
+    if cached_compiled is not None:
+        _copy_kept_artifacts(cached_compiled)
+        return cached_compiled
 
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    mlir_path = artifact_dir / "lowered.mlir"
-    pass_dump_path = artifact_dir / "pass-ir-dump.mlir"
+    build_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=artifact_dir, prefix=".compile-")))
+    mlir_path = build_dir / "lowered.mlir"
+    pass_dump_path = build_dir / "pass-ir-dump.mlir"
     kernel_binary_path = artifact_dir / "kernel.o"
+    staged_kernel_binary = build_dir / kernel_binary_path.name
 
     try:
         lowering_result = _run_tla_lowering_to_mlir(
             lowered_module=lowered.module,
-            tlair_mlir=tlair_mlir,
             mlir_path=mlir_path,
             compile_option=compile_option,
+            pipeline_extension=pipeline_extension,
         )
     except TlaKernelCompileError as exc:
         if exc.pass_ir_dump:
-            _write_pass_ir_dump(pass_dump_path, exc.pass_ir_dump)
+            failure_dump_path = artifact_dir / "failed-pass-ir-dump.mlir"
+            _write_pass_ir_dump(failure_dump_path, exc.pass_ir_dump)
             _write_early_lowering_dump(entrypoint, None, exc.pass_ir_dump)
             raise TlaKernelCompileError(
                 str(exc),
@@ -495,7 +649,7 @@ def _compile_kernel(
                     detail
                     for detail in (
                         exc.verbose_detail,
-                        f"pass IR dump: {pass_dump_path}",
+                        f"pass IR dump: {failure_dump_path}",
                     )
                     if detail
                 ),
@@ -504,7 +658,10 @@ def _compile_kernel(
         raise
     if lowering_result.pass_ir_dump:
         _write_pass_ir_dump(pass_dump_path, lowering_result.pass_ir_dump)
-    lowered_llvm = mlir_path.read_text()
+    # Compile from the in-memory lowered MLIR. The lowering step already persisted
+    # the on-disk ``lowered.mlir`` artifact (kept for cache reload and ``--keep``
+    # inspection), so the device-compile path must not round-trip through it.
+    lowered_llvm = lowering_result.lowered_mlir
     if not lowered_llvm.strip():
         raise TlaKernelCompileError("Compiler produced empty lowered MLIR.")
     # The pass pipeline is done and needed no CANN, so flush its IR before the
@@ -527,18 +684,17 @@ def _compile_kernel(
     expected_entrypoint = static_metadata.entrypoint
     abi_packer = _prepare_compiled_abi_packer(kernel_abi, expected_entrypoint=expected_entrypoint)
     # Everything above this point ran without CANN and has already exported its
-    # IR. This is the first step that needs hivmc-a5, so it is where a missing
-    # toolkit is reported.
-    if hivmc is None:
-        raise _hivmc_a5_not_found_error()
+    # IR. This is the first step that needs the device compiler; any failure from
+    # here on is reported as a TlaKernelCompileError.
     variant = _select_bc_aggregate_variant(static_metadata)
     icache_cores = lowering_result.icache_prefetch_cores
     if icache_cores:
-        bitcodes = _resolve_hivm_template_bitcode(resolved_option, variant=variant, icache_cores=icache_cores)
+        template_bitcodes = _resolve_hivm_template_bitcode(resolved_option, variant=variant, icache_cores=icache_cores)
     else:
-        bitcodes = _resolve_hivm_template_bitcode(resolved_option, variant=variant)
-    helper_bitcode_files = bitcodes.split(",")
-    hivmc_mlir_path, _ = _create_stamped_hivmc_input(mlir_path, lowered.module, static_metadata, bitcodes=bitcodes)
+        template_bitcodes = _resolve_hivm_template_bitcode(resolved_option, variant=variant)
+    if dist_bitcodes:
+        template_bitcodes += f",{dist_bitcodes[resolved_option.kernel_mode]}"
+    helper_bitcode_files = template_bitcodes.split(",")
     user_bitcodes: list[Path] = []
     # Group dependencies by source content and compile target, because even if
     # the same source is compiled for multiple targets, the dependencies may differ.
@@ -552,7 +708,7 @@ def _compile_kernel(
         _bitcodes, dependencies_by_target = _compile_ascendc_extern_source(
             spec.source,
             source_index=source_index,
-            artifact_dir=artifact_dir,
+            artifact_dir=build_dir,
             targets=_resolve_extern_targets(
                 core_types=spec.core_types,
                 target_arch=target.target_arch,
@@ -563,29 +719,57 @@ def _compile_kernel(
         source_sha256 = _extern_source_sha256(spec.source)
         for target_name, dependencies in dependencies_by_target.items():
             extern_dependency_groups[(source_sha256, target_name)] = dependencies
+    link_bitcodes = template_bitcodes
     if user_bitcodes:
-        bitcodes = ",".join((bitcodes, *(str(path) for path in user_bitcodes)))
-    hivmc_input_mlir = hivmc_mlir_path.read_text()
+        link_bitcodes = ",".join((template_bitcodes, *(str(path) for path in user_bitcodes)))
     try:
-        _run_checked(
-            _build_hivmc_a5_command(
-                compiler=hivmc,
-                mlir_path=hivmc_mlir_path,
-                kernel_binary_path=kernel_binary_path,
-                compile_option=resolved_option,
-                bitcodes=bitcodes,
-            ),
-            label="hivmc-a5",
-            cwd=artifact_dir,
-            diagnostic_input_mlir=hivmc_input_mlir,
+        # Compile the in-memory ModuleOp directly -- no MLIR text is
+        # serialised or re-parsed. Only the template-bitcode module attrs are
+        # needed; the print-bitcode ABI is validated before handing off.
+        compile_module_to_kernel(
+            lowered.module,
+            output_path=staged_kernel_binary,
+            target=_HIVMC_A5_TARGET,
+            bitcode_paths=[path for path in link_bitcodes.split(",") if path],
+            stamp_attrs=_hivmc_stamp_attrs(static_metadata, template_bitcodes),
+            disable_ffts=True,
+            compile_hivm=(resolved_option.kernel_mode == "mix"),
+            enable_debug_info=resolved_option.debug_info,
+            append_bisheng_options=_append_bisheng_options(resolved_option),
         )
-    finally:
-        if hivmc_mlir_path != mlir_path:
-            hivmc_mlir_path.unlink(missing_ok=True)
-    if not kernel_binary_path.exists():
+    except BridgeLoweringError as exc:
         raise TlaKernelCompileError(
-            f"hivmc-a5 completed but output kernel artifact was not created at {kernel_binary_path}"
+            "In-process hivmc compile failed.",
+            diagnostics=exc.diagnostics,
+            compiler_output=(exc.compiler_output,) if exc.compiler_output else (),
+            diagnostic_input_mlir=lowered_llvm,
+            verbose_detail=(f"hivmc input MLIR:\n{lowered_llvm}" if verbose_errors_enabled() else ""),
+        ) from None
+    except TlaKernelCompileError:
+        raise
+    except Exception as exc:
+        # A missing binding or a stamping/validation failure must reach the
+        # caller through the same exception type as an hivmc diagnostic.
+        raise TlaKernelCompileError(
+            f"In-process hivmc compile failed: {exc}",
+            diagnostic_input_mlir=lowered_llvm,
+            verbose_detail=(f"hivmc input MLIR:\n{lowered_llvm}" if verbose_errors_enabled() else ""),
+        ) from exc
+    if not staged_kernel_binary.is_file():
+        raise TlaKernelCompileError(
+            f"hivmc completed but output kernel artifact was not created at {staged_kernel_binary}"
         )
+    kernel_binary_data = staged_kernel_binary.read_bytes()
+    if not kernel_binary_data:
+        raise TlaKernelCompileError(f"hivmc completed but output kernel artifact was empty at {staged_kernel_binary}")
+    artifact_paths = [mlir_path]
+    if lowering_result.pass_ir_dump:
+        artifact_paths.append(pass_dump_path)
+    artifact_sha256 = {kernel_binary_path.name: hashlib.sha256(kernel_binary_data).hexdigest()}
+    for path in artifact_paths:
+        if not path.stat().st_size:
+            raise TlaKernelCompileError(f"Compiled artifact was empty at {path}")
+        artifact_sha256[path.name] = _file_sha256(path)
 
     manifest_data = {
         "cache_key": cache_key,
@@ -597,7 +781,7 @@ def _compile_kernel(
         "lowered_mlir": mlir_path.name,
         "pass_ir_dump": pass_dump_path.name if lowering_result.pass_ir_dump else None,
         "compiler_bridge": (str(compiler_bridge_path) if compiler_bridge_path else None),
-        "hivmc": str(hivmc),
+        "hivmc": "in-process",
         # Historical compile inputs for inspection, not cache validity checks.
         "bc_aggregate_variant": variant,
         "helper_bitcode_files": helper_bitcode_files,
@@ -608,6 +792,8 @@ def _compile_kernel(
         "ub_static_bytes": lowering_result.ub_static_bytes,
         "ub_programmable_bytes": ub_programmable_bytes,
         "ub_dynamic_base": lowering_result.ub_dynamic_base,
+        "uses_dynamic_ub_size": lowering_result.uses_dynamic_ub_size,
+        "artifact_sha256": artifact_sha256,
     }
     if extern_compile_specs:
         _, builtin_include_roots = _ascendc_compiler_inputs()
@@ -615,7 +801,9 @@ def _compile_kernel(
             extern_dependency_groups,
             builtin_include_roots=builtin_include_roots,
         )
-    manifest.write_text(json.dumps(manifest_data, indent=2, sort_keys=True) + "\n")
+    staged_manifest = build_dir / "manifest.json"
+    staged_manifest.write_text(json.dumps(manifest_data, indent=2, sort_keys=True) + "\n")
+    manifest_generation = _manifest_generation(manifest_data)
     compiled = _new_jit_compiled_function(
         cache_key=cache_key,
         cache_dir=artifact_dir,
@@ -623,8 +811,8 @@ def _compile_kernel(
         lowered_llvm=lowered_llvm,
         entrypoint=entrypoint,
         compiler_bridge_path=compiler_bridge_path,
-        hivmc_path=hivmc,
         kernel_binary_path=kernel_binary_path,
+        kernel_binary_data=kernel_binary_data,
         pass_ir_dump=lowering_result.pass_ir_dump,
         compile_option=resolved_option,
         kernel_abi=kernel_abi,
@@ -633,11 +821,34 @@ def _compile_kernel(
         ub_static_bytes=lowering_result.ub_static_bytes,
         ub_programmable_bytes=ub_programmable_bytes,
         ub_dynamic_base=lowering_result.ub_dynamic_base,
+        uses_dynamic_ub_size=lowering_result.uses_dynamic_ub_size,
         argument_trees=lowered_argument_trees,
         original_signature=original_signature,
+        annotation_globals=annotation_globals,
     )
-    if compile_option.cache_enabled:
-        _set_memory_cached_function(compiled)
+    with _cache_artifact_lock(artifact_dir):
+        _drop_memory_cached_function(cache_key)
+        # Invalidate the old generation before changing any artifact. A failed
+        # or interrupted publication must also invalidate peer memory caches.
+        try:
+            manifest.unlink(missing_ok=True)
+        except IsADirectoryError:
+            # This path cannot contain a valid manifest. Keep the completed
+            # binary fallback without removing an unexpected directory.
+            pass
+        # Each compiler owns its intermediates. Replace complete files on the same
+        # filesystem, keeping the published kernel intact until compilation succeeds.
+        for path in artifact_paths:
+            os.replace(path, artifact_dir / path.name)
+        os.replace(staged_kernel_binary, kernel_binary_path)
+        try:
+            os.replace(staged_manifest, manifest)
+        except OSError as exc:
+            _LOG.warning("Cannot publish compilation cache at %s; using completed artifacts: %s", manifest, exc)
+        else:
+            compiled.cache_manifest_generation = manifest_generation
+            if compile_option.cache_enabled:
+                _set_memory_cached_function(compiled)
     _copy_kept_artifacts(compiled)
     return compiled
 
@@ -652,14 +863,16 @@ def compile_and_cache(
     decorator_location: DSLLocation | None = None,
 ) -> "JitCompiledFunction":
     """Compile or load one kernel and return an independent JIT owner."""
-    return _compile_kernel(
-        fn,
-        kind=kind,
-        options=options,
-        compile_option=compile_option,
-        type_args=type_args,
-        decorator_location=decorator_location,
-    )
+    with ExitStack() as cleanup:
+        return _compile_kernel(
+            fn,
+            kind=kind,
+            options=options,
+            compile_option=compile_option,
+            cleanup=cleanup,
+            type_args=type_args,
+            decorator_location=decorator_location,
+        )
 
 
 def _new_jit_compiled_function(
@@ -670,7 +883,6 @@ def _new_jit_compiled_function(
     lowered_llvm: str,
     entrypoint: str,
     compiler_bridge_path: Path | None,
-    hivmc_path: Path | None,
     kernel_binary_path: Path,
     compile_option: TlaCompileOption,
     pass_ir_dump: str,
@@ -680,8 +892,12 @@ def _new_jit_compiled_function(
     ub_static_bytes: int = 0,
     ub_programmable_bytes: int = 0,
     ub_dynamic_base: int = -1,
+    uses_dynamic_ub_size: bool = False,
     argument_trees: Sequence[Any | None] | None = None,
     original_signature: inspect.Signature | None = None,
+    kernel_binary_data: bytes | None = None,
+    cache_manifest_generation: str | None = None,
+    annotation_globals: Mapping[str, Any] | None = None,
 ) -> "JitCompiledFunction":
     """Build a compiled function from validated, device-independent state."""
     from .base_dsl.jit_executor import (
@@ -699,38 +915,43 @@ def _new_jit_compiled_function(
     if runtime_metadata.entrypoint != entrypoint or runtime_metadata.kernel_mode != compile_option.kernel_mode:
         raise TlaUnsupportedAbiError("runtime metadata does not match the launch entrypoint or core type")
     print_metadata = runtime_metadata.tensor_records if runtime_metadata.uses_tensor_print else None
-
-    return JitCompiledFunction(
-        jit_module=JitModule(
-            kernel_binary_path=kernel_binary_path,
-            entrypoint=entrypoint,
-            kernel_mode=compile_option.kernel_mode,
-            execution_args=ExecutionArgs(
-                original_signature=original_signature,
-                kernel_abi=kernel_abi,
-                abi_packer=abi_packer,
-                argument_trees=(None if argument_trees is None else tuple(argument_trees)),
-            ),
-            print_config=_PrintLaunchConfig(
-                uses_scalar_print=runtime_metadata.uses_scalar_print,
-                mixed_core=runtime_metadata.is_mixed,
-                aiv_subblock_count=runtime_metadata.aiv_subblock_count,
-                print_metadata=print_metadata,
-                print_helper_core=runtime_metadata.print_helper_core,
-                print_tensor_position=(
-                    runtime_metadata.local_print_positions[0] if runtime_metadata.local_print_positions else None
-                ),
-                simt_print_formats=(
-                    bytes.fromhex(runtime_metadata.simt_print_formats)
-                    if runtime_metadata.simt_print_formats is not None
-                    else None
-                ),
-                print_argument_layout=runtime_metadata.print_argument_layout,
-            ),
-            ub_static_bytes=ub_static_bytes,
-            ub_programmable_bytes=ub_programmable_bytes,
-            ub_dynamic_base=ub_dynamic_base,
+    jit_module = JitModule(
+        kernel_binary_path=kernel_binary_path,
+        kernel_binary_data=kernel_binary_data,
+        entrypoint=entrypoint,
+        kernel_mode=compile_option.kernel_mode,
+        execution_args=ExecutionArgs(
+            original_signature=original_signature,
+            kernel_abi=kernel_abi,
+            abi_packer=abi_packer,
+            argument_trees=(None if argument_trees is None else tuple(argument_trees)),
         ),
+        print_config=_PrintLaunchConfig(
+            uses_scalar_print=runtime_metadata.uses_scalar_print,
+            mixed_core=runtime_metadata.is_mixed,
+            aiv_subblock_count=runtime_metadata.aiv_subblock_count,
+            print_metadata=print_metadata,
+            print_helper_core=runtime_metadata.print_helper_core,
+            print_tensor_position=(
+                runtime_metadata.local_print_positions[0] if runtime_metadata.local_print_positions else None
+            ),
+            simt_print_formats=(
+                bytes.fromhex(runtime_metadata.simt_print_formats)
+                if runtime_metadata.simt_print_formats is not None
+                else None
+            ),
+            print_argument_layout=runtime_metadata.print_argument_layout,
+            tensor_tags=runtime_metadata.tensor_tags,
+        ),
+        ub_static_bytes=ub_static_bytes,
+        ub_programmable_bytes=ub_programmable_bytes,
+        ub_dynamic_base=ub_dynamic_base,
+        uses_dynamic_ub_size=uses_dynamic_ub_size,
+    )
+    if op_profiling.PROF_INFO_ENABLED:
+        jit_module = jit_module.with_profiling(annotation_globals)
+    return JitCompiledFunction(
+        jit_module=jit_module,
         artifacts=JitFunctionArtifacts(
             MLIR=tlair_mlir,
             LLVM=lowered_llvm,
@@ -739,8 +960,8 @@ def _new_jit_compiled_function(
             cache_key=cache_key,
             cache_dir=cache_dir,
             compiler_bridge_path=compiler_bridge_path,
-            hivmc_path=hivmc_path,
         ),
+        cache_manifest_generation=cache_manifest_generation,
     )
 
 
@@ -749,6 +970,7 @@ def _new_jit_compiled_function_from_cached(
     *,
     argument_trees: Sequence[Any | None],
     original_signature: inspect.Signature,
+    annotation_globals: Mapping[str, Any] | None = None,
 ) -> "JitCompiledFunction":
     """Reuse compiled artifacts while binding the current Python arguments."""
     from .base_dsl.jit_executor import JitCompiledFunction
@@ -759,16 +981,27 @@ def _new_jit_compiled_function_from_cached(
         signature=None,
         argument_trees=tuple(argument_trees),
     )
+    jit_module = replace(cached.jit_module, execution_args=execution_args)
+    if op_profiling.PROF_INFO_ENABLED:
+        jit_module = jit_module.with_profiling(annotation_globals)
     return JitCompiledFunction(
-        jit_module=replace(cached.jit_module, execution_args=execution_args),
+        jit_module=jit_module,
         artifacts=cached.artifacts,
+        cache_manifest_generation=getattr(cached, "cache_manifest_generation", None),
     )
 
 
-def _get_memory_cached_function(cache_key: str) -> "JitCompiledFunction | None":
+def _get_memory_cached_function(
+    cache_key: str,
+    *,
+    manifest_generation: str | None = None,
+) -> "JitCompiledFunction | None":
     with _MEMORY_COMPILE_CACHE_LOCK:
         compiled = _MEMORY_COMPILE_CACHE.get(cache_key)
     if compiled is None:
+        return None
+    if manifest_generation is not None and getattr(compiled, "cache_manifest_generation", None) != manifest_generation:
+        _drop_memory_cached_function(cache_key)
         return None
     if not compiled.kernel_binary_path.exists():
         _drop_memory_cached_function(cache_key)
@@ -1067,16 +1300,64 @@ def _prepare_abi_packer(
                 value_indices=value_indices,
             )
         )
-    return _PreparedAbiPacker(logical_count, host_size, tuple(slots), tuple(memref_runs))
+    pointer_counts: dict[int, int] = {}
+    for slot in slots:
+        if slot.argument.kind is KernelAbiArgumentKind.POINTER:
+            pointer_counts[slot.logical_index] = pointer_counts.get(slot.logical_index, 0) + 1
+    single_pointer_indices = frozenset(logical_index for logical_index, count in pointer_counts.items() if count == 1)
+    return _PreparedAbiPacker(
+        logical_count,
+        host_size,
+        tuple(slots),
+        tuple(memref_runs),
+        single_pointer_indices,
+    )
 
 
-def _pack_launch_args_prepared(args: Sequence[Any], packer: _PreparedAbiPacker) -> bytes:
+def _pack_launch_args_prepared(
+    args: Sequence[Any],
+    packer: _PreparedAbiPacker,
+    *,
+    scratch: "_LaunchScratch | None" = None,
+) -> bytes:
+    """Pack ``args`` into the host launch payload.
+
+    ``scratch`` selects the steady-state incremental path: a persistent buffer
+    is reused, pointer slots are written with ``pack_into``, and scalar slots
+    whose value is unchanged since the last call are skipped.  Without
+    ``scratch`` a fresh ``bytearray`` is built and every slot is re-encoded.
+
+    A re-entrant call on the same scratch (a provider callback launches the
+    same kernel again) gets a private buffer for its own pack, leaving the
+    outer pack's slots intact.
+    """
     if len(args) != packer.logical_count:
         raise TlaUnsupportedAbiError(
             f"kernel launch argument count does not match ABI layout: got {len(args)}, expected {packer.logical_count}"
         )
-    payload = bytearray(packer.host_size)
-    pointer_values: dict[int, list[int]] = {}
+    if scratch is not None and scratch.in_use:
+        # A pointer/descriptor provider resolved while an outer pack is still
+        # writing this buffer re-entered the same executor on this thread.
+        # Pack into a private buffer instead of clobbering the outer slots.
+        scratch = _LaunchScratch(packer.host_size)
+    if scratch is not None:
+        scratch.in_use = True
+    try:
+        return _pack_launch_args_with_scratch(args, packer, scratch)
+    finally:
+        if scratch is not None:
+            scratch.in_use = False
+
+
+def _pack_launch_args_with_scratch(
+    args: Sequence[Any],
+    packer: _PreparedAbiPacker,
+    scratch: "_LaunchScratch | None",
+) -> bytes:
+    scalar_sig = scratch.scalar_sig if scratch is not None else None
+    payload = scratch.buffer if scratch is not None else bytearray(packer.host_size)
+    pointer_values: dict[int, list[int]] | None = None
+    single_pointer_indices = packer.single_pointer_indices
     for slot in packer.slots:
         argument = slot.argument
         logical_index = slot.logical_index
@@ -1084,21 +1365,61 @@ def _pack_launch_args_prepared(args: Sequence[Any], packer: _PreparedAbiPacker) 
         if argument.kind is KernelAbiArgumentKind.POINTER:
             if isinstance(value, Numeric) or type(value) in (bool, int, float):
                 raise TlaUnsupportedAbiError(f"kernel ABI argument {argument.index} requires a pointer")
-            values = pointer_values.get(logical_index)
-            if values is None:
-                values = _runtime_arg_values(value)
-                pointer_values[logical_index] = values
-            if len(values) != 1:
-                raise TlaUnsupportedAbiError("each logical launch argument must provide exactly one host value")
+            if (
+                type(value) is _HostTensor
+                and type(value).__c_pointers__ is _HOST_TENSOR_C_POINTERS
+                and "__c_pointers__" not in value.__dict__
+                and logical_index in single_pointer_indices
+            ):
+                # Built-in Tensor with no per-instance override: read the
+                # address directly instead of building the one-element list
+                # ``__c_pointers__`` returns and copying it again.
+                value._require_bound()
+                try:
+                    pointer = int(value.data_ptr)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise TlaUnsupportedAbiError(
+                        "Launch argument cannot provide exactly one concrete host value."
+                    ) from exc
+            else:
+                if pointer_values is None:
+                    pointer_values = {}
+                values = pointer_values.get(logical_index)
+                if values is None:
+                    values = _runtime_arg_values(value)
+                    pointer_values[logical_index] = values
+                if len(values) != 1:
+                    raise TlaUnsupportedAbiError("each logical launch argument must provide exactly one host value")
+                pointer = int(values[0])
             if argument.storage_size != _POINTER_ABI_SIZE:
                 raise TlaUnsupportedAbiError(f"unsupported pointer storage size {argument.storage_size}")
-            pointer = int(values[0])
             if pointer < 0 or pointer >= (1 << (argument.storage_size * 8)):
                 raise TlaUnsupportedAbiError(f"pointer value does not fit in {argument.storage_size} bytes")
+            if scratch is not None:
+                # Write straight into the persistent buffer; no ``to_bytes`` + slice copy.
+                struct.pack_into("<Q", payload, slot.start, pointer)
+                continue
             encoded = pointer.to_bytes(argument.storage_size, byteorder="little", signed=False)
         elif argument.kind is KernelAbiArgumentKind.SCALAR:
             if argument.scalar is None:
                 raise TlaUnsupportedAbiError(f"kernel ABI scalar argument {argument.index} has no scalar descriptor")
+            if scalar_sig is not None:
+                signature = _scalar_value_signature(value)
+                if signature is not None and scalar_sig.get(slot.start) == signature:
+                    # Buffer already holds the correct bytes for this value.
+                    continue
+                encoded = _pack_scalar_argument(
+                    value,
+                    argument.scalar,
+                    argument.mlir_type,
+                    argument.storage_size,
+                )
+                payload[slot.start : slot.end] = encoded
+                if signature is None:
+                    scalar_sig.pop(slot.start, None)
+                else:
+                    scalar_sig[slot.start] = signature
+                continue
             encoded = _pack_scalar_argument(
                 value,
                 argument.scalar,
@@ -1124,6 +1445,94 @@ def _pack_launch_args_prepared(args: Sequence[Any], packer: _PreparedAbiPacker) 
             values = tuple(values[index] for index in run.value_indices)
         run.packer.pack_into(payload, run.start, *values)
     return bytes(payload)
+
+
+class _LaunchScratch:
+    """Per-thread reusable payload buffer for the steady-state launch path.
+
+    ``_pack_launch_args_prepared`` rebuilds the whole host-args ``bytearray`` on
+    every call and re-encodes every scalar slot.  On a decode loop the scalars
+    (shape/stride tails) are constant across calls while only the pointer slots
+    move, so a persistent buffer that re-encodes a scalar only when its value
+    changes produces byte-identical payloads for a fraction of the work.
+
+    One instance belongs to one ``JitExecutor`` (one ``abi_packer``, one
+    ``host_size``); it lives on a ``threading.local`` so concurrent launches
+    each get their own buffer.  ``in_use`` guards against re-entrant launches
+    on the same thread (e.g. a pointer provider that launches the same kernel):
+    a re-entrant pack falls back to a private buffer instead of reusing this
+    one.
+    """
+
+    __slots__ = ("buffer", "scalar_sig", "in_use")
+
+    def __init__(self, host_size: int) -> None:
+        # Padding between slots stays zero, exactly as a fresh ``bytearray``.
+        self.buffer = bytearray(host_size)
+        # slot.start -> signature of the scalar value last written there.
+        self.scalar_sig: dict[int, tuple] = {}
+        # True while a pack is writing this buffer. A provider callback can
+        # launch the same kernel again on this thread; the re-entrant pack must
+        # not reuse the buffer the outer pack is still filling.
+        self.in_use = False
+
+
+def _scalar_value_signature(value: Any) -> tuple | None:
+    """Cheap, comparable signature of a scalar launch argument.
+
+    Equality of signatures guarantees the same ``_pack_scalar_argument`` output,
+    so a scratch buffer can skip re-encoding an unchanged scalar slot.  The
+    concrete type is part of the signature so a change of declared width still
+    re-encodes.  Floats compare by their bit pattern: ``0.0 == -0.0`` but their
+    encodings differ.
+
+    Signatures follow the conversion the ABI encoding actually performs, on
+    plain values: a Python scalar subclass is reduced with ``int()`` /
+    ``float()`` (never its custom ``__eq__``/``__hash__``), and a ``Numeric``
+    wrapper is reduced per its family, matching ``IntegerMeta``'s
+    ``int(self.value)`` (``bool(self.value)`` for 1-bit) and ``Float``'s
+    ``float(self.value)``.  A custom numeric conversion (e.g. an ``int``
+    subclass with a scaling ``__float__``) therefore yields a distinct
+    signature per encoded value.  Values outside those rules, or whose
+    conversion raises, fall back to uncacheable (``None``) so the next call
+    re-encodes and reports the error.
+    """
+    if isinstance(value, Numeric):
+        value_type = type(value)
+        raw = getattr(value, "value", None)
+        try:
+            if getattr(value_type, "is_float", False):
+                if not isinstance(raw, (bool, int, float)):
+                    return None
+                # ``Float.__c_pointers__`` encodes ``float(self.value)``.
+                raw = struct.pack("<d", float(raw))
+            elif getattr(value_type, "is_integer", False):
+                if not isinstance(raw, (bool, int)):
+                    return None
+                # ``IntegerMeta`` encodes ``int(self.value)`` (or ``bool()``
+                # for 1-bit); the range check also works on ``int()``.
+                if getattr(value_type, "width", 0) == 1:
+                    raw = (int(raw), bool(raw))
+                else:
+                    raw = int(raw)
+            else:
+                return None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        value_type, raw = type(value), value
+        try:
+            if isinstance(raw, bool):
+                raw = bool(raw)
+            elif isinstance(raw, int):
+                raw = int(raw)
+            elif isinstance(raw, float):
+                raw = struct.pack("<d", float(raw))
+            elif type(raw) is not bytes:
+                return None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return (value_type, raw)
 
 
 def _pack_launch_args(args: Sequence[Any], layout: KernelAbiLayout | None = None) -> bytes:
@@ -1244,12 +1653,15 @@ def _parse_native_print_tensor_records(output: str) -> list[_NativePrintTensorRe
     records: list[_NativePrintTensorRecord] = []
     for raw_line in output.splitlines():
         line = raw_line.strip()
-        if not line.startswith("DumpTensor:"):
+        if not line.startswith("tla.print:"):
             continue
         match = _NATIVE_PRINT_TENSOR_RECORD_RE.fullmatch(line)
         if match is None:
             raise _print_tensor_decode_error("malformed native record")
         shape = tuple(int(item.strip()) for item in match.group("shape").split(","))
+        desc = int(match.group("desc")) if match.group("desc") is not None else None
+        if desc is not None and desc >= 2**32:
+            raise _print_tensor_decode_error("malformed native record")
         records.append(
             _NativePrintTensorRecord(
                 native_dtype=match.group("dtype"),
@@ -1260,6 +1672,7 @@ def _parse_native_print_tensor_records(output: str) -> list[_NativePrintTensorRe
                 call=int(match.group("call")),
                 block=int(match.group("block")),
                 subblock=(int(match.group("subblock")) if match.group("subblock") is not None else None),
+                desc=desc,
             )
         )
     return records
@@ -1395,6 +1808,7 @@ def _format_print_tensor_record(
     block: int | None = None,
     position: str | None = None,
     subblock: int | None = None,
+    desc: int | None = None,
 ) -> str:
     spec = _PRINT_TENSOR_DTYPES.get(dtype)
     if spec is None:
@@ -1416,10 +1830,11 @@ def _format_print_tensor_record(
         rendered_values = ", ".join(str(value) for value in values)
     public_dtype = "float32" if dtype == "f32" else dtype
     identity = "" if call is None else f"call={call} block={block} "
+    rendered_desc = f"desc={desc} " if desc is not None else ""
     rendered_position = f"position={position} " if position is not None else ""
     rendered_subblock = f"subblock={subblock} " if subblock is not None else ""
     return (
-        f"tla.print {identity}dtype={public_dtype} "
+        f"tla.print {identity}{rendered_desc}dtype={public_dtype} "
         f"{rendered_position}{rendered_subblock}"
         f"shape=[{rendered_shape}] count={count} "
         f"values=[{rendered_values}]"
@@ -1494,9 +1909,9 @@ def _cache_key(
     entrypoint: str,
     compile_option: TlaCompileOption,
     compiler_bridge_path: Path | None,
-    hivmc: Path | None,
     target: TlaKernelTarget,
     extern_compile_specs: Sequence[ExternCompileSpec] = (),
+    communication_inputs: Sequence[Path] = (),
 ) -> str:
     extern_compile_environment = None if not extern_compile_specs else _ascendc_compile_environment_identity()
     extern_compile_identities = sorted(
@@ -1516,9 +1931,8 @@ def _cache_key(
         "arch_scope": compile_option.arch_scope,
         "cce_arch": target.cce_arch,
         "compiler_bridge": str(compiler_bridge_path) if compiler_bridge_path else None,
-        "hivmc": str(hivmc) if hivmc is not None else None,
+        "hivmc_backend": "in-process",
         "compiler_bridge_fingerprint": _tool_fingerprint(compiler_bridge_path),
-        "hivmc_fingerprint": (_tool_metadata_fingerprint(hivmc) if hivmc is not None else None),
         "mlir": tlair_mlir,
         "print_ir": compile_option.print_ir,
         "cce_disable_asc_reserved_ubuf": compile_option.cce_disable_asc_reserved_ubuf,
@@ -1530,17 +1944,25 @@ def _cache_key(
         "extern_compile_specs": extern_compile_identities,
         "extern_compile_environment": extern_compile_environment,
     }
+    if communication_inputs:
+        key_payload["communication_inputs"] = [(str(path), _tool_fingerprint(path)) for path in communication_inputs]
     if compile_option.debug_info:
         key_payload["debug_info"] = True
     if "tla.arch.get_system_cycle" in tlair_mlir:
         key_payload["system_counter_build"] = _system_counter_build_id()
-    elif re.search(
+    elif "!tla.vector_x2<" in tlair_mlir or re.search(
         r'"tla\.(?:abs|neg|adds?|subs?|muls?|divs?|mins?|bitwise_(?:and|or|xor|not))"'
         r"\([^\n]*!tla\.vector<(?:[0-9]+|\?)xu?i64>"
         r'|"tla\.maxs?"\([^\n]*!tla\.vector<(?:[0-9]+|\?)xui64>',
         tlair_mlir,
     ):
         key_payload["b64_vector_helper_build"] = _system_counter_build_id()
+    elif re.search(
+        r'"tla\.simt_(?:sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|erfc|erfinv|expm1|signbit|log1p|rsqrt|fma|rem|isnan|isinf|isfinite)"'
+        r'|"tla\.arch\.popc"',
+        tlair_mlir,
+    ):
+        key_payload["simt_math_helper_build"] = _system_counter_build_id()
     # The generic TLAIR prints the cast and its operand and result types on one line.
     if "!tla.f8e8m0" in tlair_mlir and any(
         '"tla.cast"' in line and "!tla.f8e8m0" in line for line in tlair_mlir.splitlines()
@@ -1596,16 +2018,6 @@ def _tool_fingerprint(binary: Path | None) -> str:
     return f"{stat.st_size}:{stat.st_mtime_ns}:{digest}"
 
 
-def _tool_metadata_fingerprint(binary: Path) -> str:
-    """Identify a compiler by its resolved path and filesystem change metadata."""
-    try:
-        resolved = binary.resolve()
-        stat = resolved.stat()
-    except (OSError, RuntimeError):  # Missing/inaccessible files or symlink loops.
-        return "missing"
-    return f"stat:{resolved}:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
-
-
 def _default_cache_dir() -> Path:
     cache = os.getenv("CATLASS_DSL_CACHE_DIR")
     if cache:
@@ -1635,7 +2047,7 @@ def _parse_keep_tokens(raw: str) -> frozenset[str]:
       tla-passes    — the TLA pass pipeline, before/after each pass
                       (``*.tla-passes.mlir``); turns the pipeline's IR printing
                       on, which is the one token that costs compile work
-      hivmc-input   — the MLIR handed to hivmc-a5 (``*.mlir``)
+      hivmc-input   — the MLIR handed to hivmc (``*.mlir``)
       kernel        — device object (``*.o``)
       all           — expand to every token above
 
@@ -1746,8 +2158,12 @@ def _copy_kept_artifacts(compiled: "JitCompiledFunction") -> None:
         (dump_dir / f"{stem}.tlair.mlir").write_text(artifacts.MLIR)
     if "tla-passes" in tokens and artifacts.PASS_IR_DUMP:
         (dump_dir / f"{stem}.tla-passes.mlir").write_text(artifacts.PASS_IR_DUMP)
-    if "kernel" in tokens and artifacts.BINARY.exists():
-        shutil.copy2(artifacts.BINARY, dump_dir / f"{stem}.o")
+    if "kernel" in tokens:
+        kernel_binary_data = getattr(compiled.jit_module, "kernel_binary_data", None)
+        if kernel_binary_data is not None:
+            (dump_dir / f"{stem}.o").write_bytes(kernel_binary_data)
+        elif artifacts.BINARY.exists():
+            shutil.copy2(artifacts.BINARY, dump_dir / f"{stem}.o")
 
 
 def _parse_arch_scope(arch_scope: str) -> tuple[str, str]:
@@ -1778,34 +2194,6 @@ def _resolve_kernel_target(compile_option: TlaCompileOption) -> TlaKernelTarget:
         )
     except ValueError as exc:
         raise TlaExecutionError(str(exc)) from exc
-
-
-def _find_hivmc_a5() -> Path | None:
-    """Locate ``hivmc-a5`` on PATH / under ``ASCEND_HOME_PATH``, or return ``None``.
-
-    Only the final device-code step needs ``hivmc-a5``; everything before it --
-    the frontend lowering and the whole TLA pass pipeline -- runs without a CANN
-    installation.  Resolving it without raising lets those stages complete and
-    flush their IR, so a missing toolkit reports at the step that truly needs it
-    instead of refusing to start.
-    """
-
-    which = shutil.which("hivmc-a5")
-    if which:
-        return Path(which).resolve()
-    ascend_home = os.getenv("ASCEND_HOME_PATH")
-    if ascend_home:
-        candidate = Path(ascend_home).expanduser().resolve() / "bin" / "hivmc-a5"
-        if candidate.exists():
-            return candidate
-    return None
-
-
-def _hivmc_a5_not_found_error() -> TlaBackendCompilerNotFoundError:
-    return TlaBackendCompilerNotFoundError(
-        "hivmc-a5 not found on PATH. Source the CANN toolkit "
-        "(`source .../ascend-toolkit/set_env.sh`) so `hivmc-a5` is available."
-    )
 
 
 def _resolve_ccec() -> Path:
@@ -2093,22 +2481,8 @@ def _compile_ascendc_extern_source(
     )
 
 
-def _build_hivmc_a5_command(
-    *,
-    compiler: Path,
-    mlir_path: Path,
-    kernel_binary_path: Path,
-    compile_option: TlaCompileOption,
-    bitcodes: str,
-) -> list[str]:
-    command = [
-        str(compiler),
-        str(mlir_path),
-        "--target=Ascend950PR_9589",
-        "--mlir-print-op-on-diagnostic",
-    ]
-    if compile_option.debug_info:
-        command.append("--enable-debug-info")
+def _append_bisheng_options(compile_option: TlaCompileOption) -> str:
+    """Build the ``--append-bisheng-options`` value forwarded to bisheng."""
     reserve_flags = []
     if compile_option.cce_disable_asc_reserved_ubuf:
         reserve_flags.append("--cce-disable-asc-reserved-ubuf")
@@ -2117,51 +2491,29 @@ def _build_hivmc_a5_command(
     # VF auto-sync (whole-kernel; later ``-mllvm`` overrides HIVMC's injected
     # ``global``). Always force ``fused``; no developer override knob.
     reserve_flags.extend(["-mllvm", "--cce-vf-auto-sync=fused"])
-    # Dynamic scheduling (whole-kernel). Kept in the same
-    # ``--append-bisheng-options`` so a single occurrence reaches bisheng.
+    # Dynamic scheduling (whole-kernel). Kept in the same options string so a
+    # single occurrence reaches bisheng.
     reserve_flags.extend(["-mllvm", "-cce-enable-dynamic-misched=true"])
     # Work around the `ccec` cross-iteration alias analysis crash, which is
     # set to `true` by default in hivmc-a5, will cause the ccec compilation to
     # fail in some cases. So we force it to `false` here.
     reserve_flags.extend(["-mllvm", "-cce-vf-aa-between-iters=false"])
-    if reserve_flags:
-        # hivmc has no option of its own for these; it forwards whatever this
-        # carries on to bisheng, which is where they are understood.
-        command.append("--append-bisheng-options=" + " ".join(reserve_flags))
-    if compile_option.kernel_mode == "mix":
-        command.extend(
-            [
-                "--disable-ffts",
-                f"--link-aicore-bitcode={bitcodes}",
-                "-o",
-                str(kernel_binary_path),
-            ]
-        )
-    else:
-        command.extend(
-            [
-                "--disable-ffts",
-                "--enable-hivm-compile=False",
-                f"--link-aicore-bitcode={bitcodes}",
-                "-o",
-                str(kernel_binary_path),
-            ]
-        )
-    return command
+    # hivmc has no option of its own for these; it forwards whatever this
+    # carries on to bisheng, which is where they are understood.
+    return " ".join(reserve_flags)
 
 
-def _create_stamped_hivmc_input(
-    mlir_path: Path,
-    module: Any,
-    metadata: KernelRuntimeMetadata,
-    *,
-    bitcodes: str,
-) -> tuple[Path, str | None]:
-    """Set print BC attributes on the live module; retain the unstamped artifact."""
+def _hivmc_stamp_attrs(metadata: KernelRuntimeMetadata, bitcodes: str) -> list[tuple[str, str]]:
+    """Validate print-bitcode ABI and return ``(attr-name, raw-path)`` pairs.
+
+    The C++ side builds the HIVM bitcode attribute from the raw path, so no
+    MLIR/JSON string escaping is involved and paths with non-ASCII characters
+    work unchanged.
+    """
     if _select_bc_aggregate_variant(metadata) == "normal" and not any(
         ".icache." in Path(path).name for path in bitcodes.split(",")
     ):
-        return mlir_path, None
+        return []
     if metadata.uses_tensor_print:
         helper_core = metadata.print_helper_core
         for core in ("aic", "aiv") if helper_core == "both" else (helper_core,):
@@ -2180,34 +2532,16 @@ def _create_stamped_hivmc_input(
                 raise TlaRuntimeUnavailableError(
                     "C310 aggregate print tensor bitcode does not provide the required ABI marker"
                 )
-    _stamp_hivm_template_bitcode_attrs(module, bitcodes)
-    compiler_input = mlir_path.with_name(f"{mlir_path.stem}.hivmc-input.mlir")
-    compiler_input.write_text(module.operation.get_asm(enable_debug_info=True) + "\n")
-    return compiler_input, bitcodes
-
-
-def _stamp_hivm_template_bitcode_attrs(module: Any, bitcodes: str) -> None:
-    from catlass._mlir import ir as mlir_ir
-
-    with module.context:
-        for raw_path in bitcodes.split(","):
-            path = Path(raw_path)
-            attr = _HIVM_TEMPLATE_BITCODE_ATTRS.get(path.name)
-            if attr is None or attr[0] in module.operation.attributes:
-                continue
-            # Parse only the typed attribute value, with MLIR's string escaping.
-            # The module and its user strings are never searched or rewritten.
-            value = mlir_ir.StringAttr.get(str(path))
-            module.operation.attributes[attr[0]] = mlir_ir.Attribute.parse(f"#{attr[1]}<{value}>")
-
-
-def _mlir_build_dirs() -> list[Path]:
-    # dev: CMake build tree; release wheels fall back to the packaged lib dir.
-    dsl_root = Path(__file__).resolve().parents[1]
-    nested = dsl_root / "csrc" / "mlir" / "build"
-    legacy = Path(__file__).resolve().parents[2] / "mlir" / "build"
-    packaged = Path(__file__).resolve().parent / "lib"
-    return [nested, legacy, packaged]
+    attrs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_path in bitcodes.split(","):
+        path = Path(raw_path)
+        attr = _HIVM_TEMPLATE_BITCODE_ATTRS.get(path.name)
+        if attr is None or attr[0] in seen:
+            continue
+        seen.add(attr[0])
+        attrs.append((attr[0], str(path)))
+    return attrs
 
 
 def _select_bc_aggregate_variant(
@@ -2235,175 +2569,12 @@ def _resolve_hivm_template_bitcode(
     return _get_bc_paths(compile_option.kernel_mode, variant=variant)
 
 
-_HIVMC_DIAGNOSTIC_RE = re.compile(
-    r"^(?P<prefix>.*?)(?P<severity>error|warning|remark|note):\s*(?P<message>.+)$",
-    re.MULTILINE,
-)
-_HIVMC_LOCATION_RE = re.compile(
-    r'(?:loc\()?(?:"(?P<quoted_filename>[^"\n]+)"|(?P<anonymous>-)):'
-    r"(?P<line>[1-9]\d*):(?P<column>\d+)"
-)
-
-
-_MLIR_DEBUG_FILE_LOCATION_RE = re.compile(r'loc\("(?P<filename>[^"\n]+)":(?P<line>[1-9]\d*):(?P<column>\d+)\)')
-_MLIR_DEBUG_LOCATION_ALIAS_RE = re.compile(
-    r'^(?P<alias>#loc\d+) = loc\("(?P<filename>[^"\n]+)":'
-    r"(?P<line>[1-9]\d*):(?P<column>\d+)\)$",
-    re.MULTILINE,
-)
-_MLIR_DEBUG_LOCATION_ALIAS_REFERENCE_RE = re.compile(
-    r'^\s*(?P<alias>#loc\d+) = loc\("[^"\n]+"\((?P<target>#loc\d+)\)\)$',
-    re.MULTILINE,
-)
-_MLIR_DEBUG_LOCATION_REFERENCE_RE = re.compile(r"loc\((?P<alias>#loc\d+)\)")
-
-
-def _hivmc_input_python_provenance(input_mlir: str, *, line: int) -> BridgeSourceLocation | None:
-    """Resolve a Hivmc input-file coordinate to its inline Python location.
-
-    The bridge prints Hivmc input with MLIR debug information, which places
-    the operation's ``loc(\"...py\":line:column)`` on the same physical line as
-    the operation.  A parse error points at that physical line, so it can be
-    mapped without guessing from compiler text or a separate artifact.
-    """
-
-    lines = input_mlir.splitlines()
-    if line <= 0 or line > len(lines):
-        return None
-    locations = _MLIR_DEBUG_FILE_LOCATION_RE.finditer(lines[line - 1])
-    for match in locations:
-        filename = match.group("filename")
-        if not filename.endswith(".py"):
-            continue
-        return BridgeSourceLocation(
-            filename=filename,
-            line=int(match.group("line")),
-            column=int(match.group("column")),
-        )
-    alias_match = _MLIR_DEBUG_LOCATION_REFERENCE_RE.search(lines[line - 1])
-    if alias_match is None:
-        return None
-    aliases = {
-        match.group("alias"): BridgeSourceLocation(
-            filename=match.group("filename"),
-            line=int(match.group("line")),
-            column=int(match.group("column")),
-        )
-        for match in _MLIR_DEBUG_LOCATION_ALIAS_RE.finditer(input_mlir)
-    }
-    references = {
-        match.group("alias"): match.group("target")
-        for match in _MLIR_DEBUG_LOCATION_ALIAS_REFERENCE_RE.finditer(input_mlir)
-    }
-    alias = alias_match.group("alias")
-    seen: set[str] = set()
-    while alias not in seen:
-        seen.add(alias)
-        location = aliases.get(alias)
-        if location is not None and location.filename.endswith(".py"):
-            return location
-        alias = references.get(alias, "")
-        if not alias:
-            break
-    return None
-
-
-def _same_path(left: str, right: Path) -> bool:
-    """Compare diagnostic and input paths without requiring either to exist."""
-
-    try:
-        return Path(left).resolve(strict=False) == right.resolve(strict=False)
-    except (OSError, ValueError):
-        return left == str(right)
-
-
-def _hivmc_diagnostics(
-    compiler_output: Sequence[str],
-    *,
-    diagnostic_input_mlir: str = "",
-    diagnostic_input_path: Path | None = None,
-) -> tuple[BridgeDiagnostic, ...]:
-    """Decode Hivmc's MLIR diagnostics and their attached operation locations."""
-
-    output = "\n".join(compiler_output)
-    matches = tuple(_HIVMC_DIAGNOSTIC_RE.finditer(output))
-    records: list[dict[str, Any]] = []
-    for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(output)
-        locations: list[Any] = []
-        for location_match in _HIVMC_LOCATION_RE.finditer(output[match.start() : end]):
-            filename = location_match.group("quoted_filename") or location_match.group("anonymous")
-            location = (
-                filename,
-                int(location_match.group("line")),
-                int(location_match.group("column")),
-            )
-            if location not in locations:
-                locations.append(location)
-        records.append(
-            {
-                "severity": match.group("severity"),
-                "message": match.group("message").strip(),
-                "locations": locations,
-                "rendered": match.group(0).strip(),
-            }
-        )
-
-    # Hivmc emits the failing operation as the following note when the primary
-    # diagnostic itself has no location.  Associate that exact operation
-    # provenance with the error so the default output points at user code.
-    for index, record in enumerate(records[:-1]):
-        next_record = records[index + 1]
-        if (
-            record["severity"] == "error"
-            and not record["locations"]
-            and next_record["severity"] == "note"
-            and "see current operation" in next_record["message"]
-        ):
-            record["locations"] = next_record["locations"]
-
-    # Hivmc parse diagnostics identify only the generated input file.  When
-    # that file is the exact debug-location-preserving MLIR emitted by the
-    # bridge, promote its inline Python location while retaining the generated
-    # coordinate as secondary context.
-    if diagnostic_input_mlir and diagnostic_input_path is not None:
-        for record in records:
-            provenance: list[tuple[str, int, int]] = []
-            for filename, line, _column in record["locations"]:
-                if not _same_path(filename, diagnostic_input_path):
-                    continue
-                source = _hivmc_input_python_provenance(
-                    diagnostic_input_mlir,
-                    line=line,
-                )
-                if source is not None:
-                    source_record = (source.filename, source.line, source.column)
-                    if source_record not in provenance:
-                        provenance.append(source_record)
-            if provenance:
-                record["locations"] = [
-                    *(location for location in provenance),
-                    *(location for location in record["locations"] if location not in provenance),
-                ]
-
-    return tuple(
-        BridgeDiagnostic(
-            severity=record["severity"],
-            message=record["message"],
-            locations=tuple(BridgeSourceLocation(*location) for location in record["locations"]),
-            rendered=record["rendered"],
-        )
-        for record in records
-    )
-
-
 def _run_checked(
     command: list[str],
     *,
     label: str,
     cwd: Path,
     stdin_text: str | None = None,
-    diagnostic_input_mlir: str = "",
 ) -> None:
     try:
         subprocess.run(
@@ -2416,18 +2587,8 @@ def _run_checked(
         )
     except subprocess.CalledProcessError as exc:
         compiler_output = tuple(output for output in (exc.stderr or "", exc.stdout or "") if output.strip())
-        diagnostics = (
-            _hivmc_diagnostics(
-                compiler_output,
-                diagnostic_input_mlir=diagnostic_input_mlir,
-                diagnostic_input_path=Path(command[1]),
-            )
-            if label == "hivmc-a5" and len(command) > 1
-            else ()
-        )
         raise TlaKernelCompileError(
             f"{label} failed with exit code {exc.returncode}",
-            diagnostics=diagnostics,
             compiler_output=compiler_output,
             verbose_detail=(
                 f"{label} failed with exit code {exc.returncode}\n"
@@ -2435,33 +2596,22 @@ def _run_checked(
                 f"stdout:\n{exc.stdout or ''}\n"
                 f"stderr:\n{exc.stderr or ''}"
             ),
-            diagnostic_input_mlir=diagnostic_input_mlir,
         ) from None
 
 
 def _run_tla_lowering_to_mlir(
     *,
     lowered_module: Any | None,
-    tlair_mlir: str,
     mlir_path: Path,
     compile_option: TlaCompileOption | None = None,
+    pipeline_extension: Any = None,
 ) -> Any:
-    try:
-        return _run_typed_bridge_to_mlir(
-            lowered_module=lowered_module,
-            mlir_path=mlir_path,
-            compile_option=compile_option,
-        )
-    except TlaCompilerBridgeUnavailableError:
-        tla_compile = _resolve_tla_compile()
-        if tla_compile is None:
-            raise
-        return _run_tla_compile_cli_to_mlir(
-            tla_compile=tla_compile,
-            tlair_mlir=tlair_mlir,
-            mlir_path=mlir_path,
-            compile_option=compile_option,
-        )
+    return _run_typed_bridge_to_mlir(
+        lowered_module=lowered_module,
+        mlir_path=mlir_path,
+        compile_option=compile_option,
+        pipeline_extension=pipeline_extension,
+    )
 
 
 def _validate_vf_debug_environment(lowered_module: Any, compile_option: "TlaCompileOption | None") -> None:
@@ -2563,90 +2713,41 @@ def _run_typed_bridge_to_mlir(
     return result
 
 
-def _resolve_tla_compile() -> Path | None:
-    candidates: list[Path] = []
-    for build_dir in _mlir_build_dirs():
-        candidates.extend(
-            [
-                build_dir / "TlaCompile",
-                build_dir / "tools" / "tla-compile" / "TlaCompile",
-            ]
-        )
-    which = shutil.which("TlaCompile")
-    if which:
-        candidates.append(Path(which).resolve())
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    return None
-
-
-def _tla_compile_env() -> dict[str, str]:
-    return os.environ.copy()
-
-
-def _run_tla_compile_cli_to_mlir(
-    *,
-    tla_compile: Path,
-    tlair_mlir: str,
-    mlir_path: Path,
-    compile_option: TlaCompileOption | None = None,
-) -> Any:
-    input_path = mlir_path.with_suffix(".tlair.mlir")
-    input_path.write_text(tlair_mlir)
-    cmd = [str(tla_compile), str(input_path), "-o", str(mlir_path)]
-    print_requested = bool(compile_option is not None and compile_option.print_ir)
-    if print_requested:
-        cmd.append("--mlir-print-ir-before-all")
-        cmd.append("--mlir-print-ir-after-all")
+def _load_manifest(path: Path) -> dict[str, Any] | None:
     try:
-        completed = subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            text=True,
-            env=_tla_compile_env(),
-        )
-    except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr or ""
-        compiler_output = tuple(
-            output
-            for output in (
-                "<captured in pass IR dump>" if print_requested else stderr,
-                exc.stdout or "",
-            )
-            if output.strip()
-        )
-        raise TlaKernelCompileError(
-            f"TlaCompile CLI fallback failed with exit code {exc.returncode}",
-            pass_ir_dump=stderr if print_requested else "",
-            compiler_output=compiler_output,
-            verbose_detail=(
-                f"TlaCompile CLI fallback failed with exit code {exc.returncode}\n"
-                f"cmd: {' '.join(cmd)}\n"
-                f"stdout:\n{exc.stdout or ''}\n"
-                f"stderr:\n{stderr}"
-            ),
-        ) from None
-    if not mlir_path.exists():
-        raise TlaKernelCompileError(
-            f"TlaCompile CLI fallback completed but did not produce lowered MLIR at {mlir_path}"
-        )
-    return type(
-        "TlaLoweringResult",
-        (),
-        {
-            "lowered_mlir": mlir_path.read_text(),
-            "pass_ir_dump": completed.stderr if print_requested else "",
-        },
-    )()
+        manifest = json.loads(path.read_text())
+        if not isinstance(manifest, dict):
+            raise ValueError("cache manifest must be an object")
+        return manifest
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        _LOG.warning("Cannot read compilation cache at %s; rebuilding: %s", path, exc)
+        return None
 
 
-def _load_manifest(path: Path) -> dict[str, Any]:
-    try:
-        return json.loads(path.read_text())
-    except Exception as exc:
-        raise TlaExecutionError(f"Invalid cache manifest at {path}: {exc}") from exc
+def _manifest_generation(manifest: Mapping[str, Any]) -> str:
+    """Stable identity for one published manifest generation."""
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _read_verified_manifest_artifact(path: Path, manifest: Mapping[str, Any], field: str) -> bytes:
+    name = manifest.get(field)
+    artifact_sha256 = manifest.get("artifact_sha256")
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"cache manifest has no {field} artifact name")
+    if not isinstance(artifact_sha256, dict):
+        raise ValueError("cache manifest has no artifact_sha256 map")
+    expected = artifact_sha256.get(name)
+    if not isinstance(expected, str) or not expected:
+        raise ValueError(f"cache manifest has no artifact_sha256 for {name}")
+    content = path.read_bytes()
+    if not content:
+        raise ValueError(f"cached artifact {name} is empty")
+    if hashlib.sha256(content).hexdigest() != expected:
+        raise ValueError(f"cached artifact {name} does not match manifest sha256")
+    return content
 
 
 def _manifest_extern_dependency_groups_match_current_files(
@@ -2688,31 +2789,37 @@ def _manifest_extern_dependency_groups_match_current_files(
         return False
 
 
+def _scan_extern_dependency_groups(
+    extern_compile_specs: Sequence[ExternCompileSpec], target_arch: str
+) -> dict[tuple[str, str], frozenset[Path]]:
+    # Re-resolve every source/target so a newly shadowing header changes its
+    # dependency group even when the previously selected file is intact.
+    groups: dict[tuple[str, str], frozenset[Path]] = {}
+    for source_index, spec in enumerate(extern_compile_specs):
+        dependencies_by_target = _scan_ascendc_extern_source_dependencies(
+            spec.source,
+            source_index=source_index,
+            targets=_resolve_extern_targets(core_types=spec.core_types, target_arch=target_arch),
+            user_include_dirs=spec.include_dirs,
+        )
+        source_sha256 = _extern_source_sha256(spec.source)
+        for target_name, dependencies in dependencies_by_target.items():
+            groups[(source_sha256, target_name)] = dependencies
+    return groups
+
+
 def _load_current_extern_cache_manifest(
     path: Path,
     *,
     cache_key: str,
     target_arch: str,
     extern_compile_specs: Sequence[ExternCompileSpec],
+    current_dependency_groups: Mapping[tuple[str, str], frozenset[Path]] | None = None,
 ) -> dict[str, Any] | None:
-    manifest = _load_manifest(path) if path.exists() else None
+    manifest = _load_manifest(path)
     if manifest is not None and isinstance(manifest.get("extern_dependency_groups"), list):
-        # Re-resolve every compiled source/target so a newly shadowing header changes
-        # its dependency group even when the previously selected file is intact.
-        current_dependency_groups: dict[tuple[str, str], frozenset[Path]] = {}
-        for source_index, spec in enumerate(extern_compile_specs):
-            dependencies_by_target = _scan_ascendc_extern_source_dependencies(
-                spec.source,
-                source_index=source_index,
-                targets=_resolve_extern_targets(
-                    core_types=spec.core_types,
-                    target_arch=target_arch,
-                ),
-                user_include_dirs=spec.include_dirs,
-            )
-            source_sha256 = _extern_source_sha256(spec.source)
-            for target_name, dependencies in dependencies_by_target.items():
-                current_dependency_groups[(source_sha256, target_name)] = dependencies
+        if current_dependency_groups is None:
+            current_dependency_groups = _scan_extern_dependency_groups(extern_compile_specs, target_arch)
         if _manifest_extern_dependency_groups_match_current_files(
             manifest,
             current_dependency_groups=current_dependency_groups,
@@ -2787,11 +2894,6 @@ def _kernel_abi_from_manifest(
 ) -> KernelAbiLayout:
     layout, _ = _prepared_kernel_abi_from_manifest(manifest, expected_entrypoint=expected_entrypoint)
     return layout
-
-
-def _env_truthy(name: str, *, default: str) -> bool:
-    value = os.getenv(name, default).strip().lower()
-    return value in {"1", "true", "yes", "on", "y"}
 
 
 from .base_dsl.runtime.ascend import (  # noqa: E402

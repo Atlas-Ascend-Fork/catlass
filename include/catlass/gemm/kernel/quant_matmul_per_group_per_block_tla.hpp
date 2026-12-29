@@ -38,10 +38,10 @@ public:
         if ASCEND_IS_AIC {
             AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(AIV_SYNC_AIC_FLAG);     // ping
             AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(AIV_SYNC_AIC_FLAG + 1); // pong
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 9201 && __NPU_ARCH__ != 9202)
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 3511 && __NPU_ARCH__ != 3512)
             AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(AIV_SYNC_AIC_FLAG + FLAG_ID_MAX);
 #endif
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 9201 && __NPU_ARCH__ != 9202)
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 3511 && __NPU_ARCH__ != 3512)
             AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(AIV_SYNC_AIC_FLAG + FLAG_ID_MAX + 1);
 #endif
         }
@@ -123,7 +123,9 @@ public:
 
     static bool CanImplement(const Arguments& args)
     {
-        return true;
+        // Input shapes must be positive; unaligned M/N/K tail tiles are handled by the block scheduler and epilogue.
+        auto const& shape = args.problemShape;
+        return shape.m() > 0 && shape.n() > 0 && shape.k() > 0;
     }
 
     static size_t GetWorkspaceSize(const Arguments& args)
@@ -153,7 +155,7 @@ public:
     CATLASS_DEVICE void Init(const Params& params)
     {
         isPergroup_ = params.epilogueParams.groupSizeM == 1;
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3511 || __NPU_ARCH__ == 3512)
         constexpr uint32_t elems = UB_TWO_BANK_ELEMS_B32 * PER_BLOCK_SIZE * 2;
 #else
         constexpr uint32_t elems = UB_TWO_BANK_ELEMS_B32 * PER_BLOCK_SIZE;

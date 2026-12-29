@@ -14,6 +14,23 @@ Do not edit manually. Update docstrings/Examples in catlass/core_api.py
 
 Construction and views for front-end structured values such as Shape / Coord / Stride / Layout / Tensor, plus pointer helpers.
 
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.make_shape`](#tlamake_shape) | Build a shape; components may be nested tuples. |
+| [`tla.make_coord`](#tlamake_coord) | Build a coordinate tree. |
+| [`tla.make_stride`](#tlamake_stride) | Build a stride (same nesting rules as `make_shape`). |
+| [`tla.make_layout`](#tlamake_layout) | Compose a layout from shape / stride. |
+| [`tla.make_layout_with_tag`](#tlamake_layout_with_tag) | Build an on-chip `!tla.layout` from a flat matrix or batched-matrix shape, element type, and layout tag. |
+| [`tla.tile_view`](#tlatile_view) | Create a tile view on a `!tla.tensor` source at tile-coordinate granularity. |
+| [`tla.get_tile`](#tlaget_tile) | Extract a flat 2-D or 3-D sub-tile of a tensor (shares the source buffer). |
+| [`tla.make_tensor`](#tlamake_tensor) | Build a tensor from an explicit pointer, layout, and optional coord. |
+| [`tla.make_rmem_tensor`](#tlamake_rmem_tensor) | Allocate a tensor in `rmem` with the specified element type and either a layout or a shape. |
+| [`tla.make_tensor_like`](#tlamake_tensor_like) | Build a same-shaped tensor on the given pointer using structured metadata from a reference tile. |
+| [`tla.make_ptr`](#tlamake_ptr) | Build a pointer from an address value. |
+| [`tla.recast_ptr`](#tlarecast_ptr) | Reinterpret a `!tla.ptr` element type only (no swizzle). |
+
 ## `tla.make_shape`
 
 **Source:** [`catlass.core_api.make_shape`](../../../../catlass/core_api.py)
@@ -22,9 +39,9 @@ Description:
 
 Build a shape; components may be nested tuples.
 
-Inside ``@tla.kernel``: builds packed `!tla.shape`. Outside a kernel:
-same ``_Shape`` type with Host int-tree components for
-``tla.make_layout`` / Host ``tla.make_tensor``.
+Inside `@tla.kernel`: builds packed `!tla.shape`. Outside a kernel:
+same `_Shape` type with Host int-tree components for
+`tla.make_layout` / Host `tla.make_tensor`.
 
 Prototype:
 
@@ -43,7 +60,7 @@ Constraints:
 - Kernel path: must be inside `@tla.kernel`.
 - Host path: no frontend; int trees only.
 - Provide at least one shape component.
-- RowMajor / ColumnMajor: use a 2D shape `(M, N)`.
+- A linear shape may be 1-D `(N,)`, 2-D `(M, N)`, or 3-D `(B, M, N)`.
 - `zN` / `nZ` / `L0Clayout` / `zNUnAlign`: for `make_layout` /
   `make_tensor`, use a nested physical shape `((m0, m1), (n0, n1))`.
   A plain 2D `(M, N)` is **not** valid for those tags; either nest it, or
@@ -53,6 +70,9 @@ Constraints:
 Example:
 
 ```python
+# Linear 1-D:
+shape_1d = tla.make_shape(32)
+
 # RowMajor / ColumnMajor (logical 2D):
 shape = tla.make_shape(256, 128)
 
@@ -71,8 +91,8 @@ Description:
 
 Build a coordinate tree.
 
-Inside ``@tla.kernel``: builds packed `!tla.coord`. Outside a kernel:
-same ``_Coord`` type with Host int-tree components.
+Inside `@tla.kernel`: builds packed `!tla.coord`. Outside a kernel:
+same `_Coord` type with Host int-tree components.
 
 Prototype:
 
@@ -107,8 +127,8 @@ Description:
 
 Build a stride (same nesting rules as `make_shape`).
 
-Inside ``@tla.kernel``: builds packed `!tla.stride`. Outside a kernel:
-same ``_Stride`` type with Host int-tree components.
+Inside `@tla.kernel`: builds packed `!tla.stride`. Outside a kernel:
+same `_Stride` type with Host int-tree components.
 
 Prototype:
 
@@ -125,14 +145,16 @@ Parameters:
 
   | Layout | Typical `make_stride(...)` | Meaning |
   | --- | --- | --- |
+  | RowMajor / ColumnMajor / VectorLayout 1-D `(N,)` | `(1,)` | Unit stride along the single axis |
   | RowMajor 2D `(M, N)` | `(N, 1)` | Row step is `N` elements; column step is 1 |
   | ColumnMajor 2D `(M, N)` | `(1, M)` | Row step is 1; column step is `M` |
   | `zN` / `nZ` / … | nested `((s00, s01), (s10, s11))` | Same nesting as physical `shape`; values must match the layout tag |
 
-  For `zN` / `nZ` / `L0Clayout` / `zNUnAlign`, C0 is 32 bytes and
-  the M-side block size is 16. Let
-  `elems_per_c0 = 32 // sizeof(dtype)` (f16→16, f32→8) and
-  `elems_per_block = elems_per_c0 * 16`.
+  For `zN` / `nZ` / `zNUnAlign`, C0 is 32 bytes and the M-side block
+  size is 16. Let `elems_per_c0 = 32 // sizeof(dtype)` (f16→16, f32→8)
+  and `elems_per_block = elems_per_c0 * 16`.
+
+  `L0Clayout` uses 16×16 fractals with 256 elements per fractal.
 
 Constraints:
 
@@ -146,6 +168,9 @@ Constraints:
 Example:
 
 ```python
+# Linear 1-D:
+stride_1d = tla.make_stride(1)
+
 # RowMajor 2D (logical 256x128, tightly packed):
 stride = tla.make_stride(128, 1)
 
@@ -174,12 +199,12 @@ Description:
 
 Compose a layout from shape / stride.
 
-Inside ``@tla.kernel``: builds `!tla.layout` (maps to `tla.make_layout`);
-``shape`` / ``stride`` must come from ``make_shape`` / ``make_stride``.
+Inside `@tla.kernel`: builds `!tla.layout` (maps to `tla.make_layout`);
+`shape` / `stride` must come from `make_shape` / `make_stride`.
 
-Outside a kernel: same ``_Layout`` type; ``shape`` / ``stride`` from Host
-``make_shape`` / ``make_stride`` (or equivalent int trees) for
-Host ``tla.make_tensor``.
+Outside a kernel: same `_Layout` type; `shape` / `stride` from Host
+`make_shape` / `make_stride` (or equivalent int trees) for
+Host `tla.make_tensor`.
 
 Prototype:
 
@@ -190,9 +215,11 @@ tla.make_layout(shape: Any, stride: Any, *, origin_shape: Any | None = None, lay
 Parameters:
 
 - `shape` (`_Shape` | int tree): From `tla.make_shape`. Host also accepts a
-  Python int tree. RowMajor / ColumnMajor: `(M, N)` or `(B, M, N)`.
-  NZ-family layouts use `((m0, m1), (n0, n1))`, optionally preceded by
-  a scalar batch mode `(B, (m0, m1), (n0, n1))`.
+  Python int tree. RowMajor / ColumnMajor: `(N,)`, `(M, N)`, or
+  `(B, M, N)`. `make_tensor` checks whether a linear layout can
+  become a tensor. NZ-family layouts use
+  `((m0, m1), (n0, n1))`, optionally preceded by a scalar batch mode
+  `(B, (m0, m1), (n0, n1))`.
 - `stride` (`_Stride` | int tree): From `tla.make_stride`. Host also accepts
   a Python int tree with the same nesting as `shape`.
 - `origin_shape` (`_Shape` | int tree | None): Logical working shape.
@@ -218,6 +245,12 @@ Constraints:
 Example:
 
 ```python
+layout_1d = tla.make_layout(
+    tla.make_shape(32),
+    tla.make_stride(1),
+    layoutTag=tla.arch.RowMajor,
+)
+
 layout = tla.make_layout(
     tla.make_shape(256, 128),
     tla.make_stride(128, 1),
@@ -341,6 +374,8 @@ Parameters:
 Constraints:
 
 - Must be called inside a `@tla.kernel`-decorated kernel function.
+- `coord` and `shape` must be flat 2-D or 3-D. A 1-D `coord` and
+  `shape` are rejected.
 - Result `coord` is `coord + source.coord`; `origin_shape` is `shape`
   cropped to the source extent; physical `shape` is regenerated from
   that crop; `stride` is unchanged.
@@ -367,9 +402,9 @@ Description:
 
 Build a tensor from an explicit pointer, layout, and optional coord.
 
-Inside ``@tla.kernel``: builds packed `!tla.tensor` IR.
+Inside `@tla.kernel`: builds packed `!tla.tensor` IR.
 Outside a kernel: same entry binds a Host tensor from Host
-``tla.make_ptr`` / ``tla.make_layout`` (no DLPack).
+`tla.make_ptr` / `tla.make_layout` (no DLPack).
 
 Prototype:
 
@@ -380,7 +415,7 @@ tla.make_tensor(ptr: Pointer, layout: TlaLayout, coord: CoordLike | None = None)
 Parameters:
 
 - `ptr` (`Pointer`): Underlying data pointer (`!tla.ptr` in Kernel, or
-  Host ``make_ptr``). Required.
+  Host `make_ptr`). Required.
 - `layout` (`TlaLayout`): Tensor layout from `tla.make_layout`. Required.
 - `coord` (`CoordLike | None`): Optional start coordinate; treated as zeros when omitted. Optional, default `None`.
 
@@ -388,14 +423,22 @@ Constraints:
 
 - Kernel path: must be inside `@tla.kernel`; pointer, layout, and coord
   must match the target address space and dtype.
-- Host path: no frontend; Host ``make_ptr`` / ``make_layout`` only.
+- Host path: no frontend; Host `make_ptr` / `make_layout` only.
   Nested NZFamily 2x2 trees must satisfy layout traits and have a flat
   logical origin `(M, N)`. Trait-valid partial views are allowed. For a
-  full-tile remap and buffer validation, use ``from_dlpack``. ``loc`` is ignored.
+  full-tile remap and buffer validation, use `from_dlpack`. `loc` is ignored.
 - `coord` defaults to a zero coord matching the layout's rank (rank-2 ->
   `make_coord(0, 0)`, rank-1 -> `make_coord(0)`). Element type and address
   space come from `ptr`; layout tag, shape, stride, and origin
   come from the layout (origin defaults to `shape`).
+- Kernel `make_tensor` accepts a 1-D, 2-D, or 3-D linear layout.
+  When the stride of a 1-D linear tensor constructed in the kernel is static, it must be `1`.
+  A 1-D `RowMajor` or 1-D `ColumnMajor` tensor may use a dynamic stride; a dynamic stride on a 1-D `VectorLayout` tensor is rejected.
+- Host `make_tensor` can bind a 1-D `RowMajor`, `ColumnMajor`, or
+  `VectorLayout` tensor. The conditions for passing that Host tensor
+  as a GM kernel argument are listed in the
+  [`tla.kernel`](../runtime/kernel_entry.md#tlakernel) table
+  "GM tensor arguments".
 - Kernel lowering supports `RowMajor`, `ColumnMajor`, `VectorLayout`, `zN`, `nZ`,
   `L0Clayout`, `zNUnAlign`, on-chip MX scale tags `zZMxScale` and `nNMxScale`,
   and GM MX scale tags `RowMajorMxScaleA`, `ColMajorMxScaleA`, `RowMajorMxScaleB`,
@@ -432,6 +475,70 @@ host = tla.make_tensor(
 
 ---
 
+## `tla.make_rmem_tensor`
+
+**Source:** [`catlass.core_api.make_rmem_tensor`](../../../../catlass/core_api.py)
+
+Description:
+
+Allocate a tensor in `rmem` with the specified element type and either a layout or a shape. The elements are uninitialized. Use constant or runtime integer indices to access individual elements.
+
+The compiler usually allocates the tensor on the stack.
+
+Prototype:
+
+```python
+tla.make_rmem_tensor(layout_or_shape: _Layout | _Shape | int | tuple, dtype: type[Numeric]) -> Tensor
+```
+
+Parameters:
+
+- `layout_or_shape` (`_Layout | _Shape | int | tuple`): Static layout
+  from `tla.make_layout`, static shape from `tla.make_shape`, positive
+  integer, or nonempty tuple of positive integers.
+- `dtype` (`type[Numeric]`): Element type. Supports `Bool`, 8-, 16-,
+  32-, and 64-bit signed and unsigned integers, `Float16`, `BFloat16`,
+  `Float32`, and `Float64`.
+
+Returns:
+
+- `Tensor`: A tensor in `AddressSpace.rmem` for scalar element access.
+
+Constraints:
+
+- Call inside `@tla.kernel`.
+- Use `RowMajor`, `ColumnMajor`, or `VectorLayout` for a custom layout. Dimension sizes must be positive and strides must be zero or positive. If you set `origin_shape`, give it the same value as `shape`.
+- Write each element before reading it.
+
+Additional notes:
+
+When you access an RMEM tensor with compile-time constant indices, the compiler can keep its elements in registers. If it puts an array on the stack, the core or thread that runs the `tla.make_rmem_tensor` call determines which stack holds it.
+
+- A call on a Cube Core, including a call in `tla.cube()`, uses the AI Core stack of that core.
+- A call on a Vector Core outside a SIMT vector function uses the AI Core stack of that core. This includes the outer scalar code in `tla.vector()`.
+- A call inside `tla.vec.func` with `mode="simt"` uses the stack of the executing SIMT thread.
+
+Each core and each SIMT thread has its own stack space. An array uses only space on the stack that holds it.
+
+> Stack overflow warning
+>
+> Avoid allocating large RMEM arrays. An array on the stack shares space with other local data on that stack. The stack can overflow if the total stack use exceeds its limit.
+>
+> - If the kernel needs more AI Core stack space than `aicore_stack_size`, loading can fail with `acl.rt.binary_load_from_data failed with ret=107000`. To identify a stack size issue, look for `min stack size is ... bytes, larger than current process configured stack size ... bytes` in the CANN log.
+> - If the device detects a SIMT stack overflow, CANN can report `VEC_ERR_DC_STACK_ADDR_OVFL_T0` (`The VEC SIMT stack overflows.`).
+
+Example:
+
+```python
+@tla.kernel
+def local_table(out: tla.Tensor, i: tla.Int32, value: tla.Int32) -> None:
+    table = tla.make_rmem_tensor((4, 8), tla.Int32)
+    table[i, 2] = value
+    out[0] = table[i, 2]
+```
+
+---
+
 ## `tla.make_tensor_like`
 
 **Source:** [`catlass.core_api.make_tensor_like`](../../../../catlass/core_api.py)
@@ -457,6 +564,7 @@ Constraints:
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - The reference tile must provide usable structured tensor metadata.
 - Element type comes from `ptr`'s `!tla.ptr` pointee; only on-chip destination pointers are accepted.
+- For a static 2D GM matrix, select `tla.arch.zNSmallC0` for `RowMajor` or `tla.arch.nZSmallC0` for `ColumnMajor` to pack each L1 row or column into four transfer units. Each unit holds one element or two packed FP4 elements.
 
 Example:
 
@@ -474,9 +582,9 @@ Description:
 
 Build a pointer from an address value.
 
-Inside ``@tla.kernel``: builds `!tla.ptr`. Outside a kernel: same
-``Pointer`` type holding a Host address for Host ``tla.make_tensor``
-(no MLIR); ``value`` must be a Python ``int`` address.
+Inside `@tla.kernel`: builds `!tla.ptr`. Outside a kernel: same
+`Pointer` type holding a Host address for Host `tla.make_tensor`
+(no MLIR); `value` must be a Python `int` address.
 
 Prototype:
 
@@ -489,7 +597,7 @@ Parameters:
 - `dtype` (`type[Numeric] | None`): Pointee element type; `None` means
   `Int8`. Required.
 - `value` (`int | Numeric | address SSA`): Address value. Required.
-  Host path requires ``int``.
+  Host path requires `int`.
 - `mem_space` (`AddressSpace`): Address space of the pointer. Optional, default `AddressSpace.gm`.
 - `assumed_align` (`int | None`): Assumed alignment in bytes. Optional, default `None`.
 

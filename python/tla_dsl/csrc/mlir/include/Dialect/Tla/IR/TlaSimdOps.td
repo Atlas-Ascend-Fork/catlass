@@ -1,3 +1,13 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 //===----------------------------------------------------------------------===//
 // SIMD-mode vector-unit (AVE) ops: masks, register init, arithmetic, casts and
 // UB <-> register movement. The per-thread counterparts live in TlaSimtOps.td.
@@ -35,9 +45,9 @@ def Tla_UpdateMaskOp : Tla_Op<"update_mask", [Pure]> {
     to process (``true_shape``), produce a mask (lane ``i`` is active
     iff ``i < true_shape``, saturating to all-true once ``true_shape`` reaches
     the lane count) together with the remaining count after this iteration,
-    ``new_true_shape = true_shape - lanes`` where ``lanes`` comes from the
+    ``new_true_shape = max(true_shape - lanes, 0)`` where ``lanes`` comes from the
     result mask width (RegTraitNumOne: ``256 / sizeof(dtype)``; RegTraitNumTwo
-    b64: ``512 / sizeof(dtype)``). Thread ``new_true_shape`` back through the
+    complex32/b64: ``512 / sizeof(dtype)``). Thread ``new_true_shape`` back through the
     loop's carried values to mask successive chunks, including the partial tail.
 
     ``dtype`` plus the result ``!tla.mask<N>`` fix the lane count / decrement;
@@ -83,16 +93,17 @@ def Tla_GenerateMaskOp : Tla_Op<"generate_mask", [Pure]> {
 // Register initializers: neither takes a tensor -- they fill the vector
 // helper register that every op below operates on.
 
-def Tla_FullOp : Tla_Op<"full", [Pure]> {
-  let summary = "Fill vector lanes with a scalar or one-lane fragment";
+def Tla_FullOp : Tla_Op<"full", [Pure, AttrSizedOperandSegments]> {
+  let summary = "Fill vector lanes with a scalar or lane 0 of a register";
   let description = [{
     Broadcast a value into the vector helper register type selected by the
     enclosing vector lowering context. ``value`` is either a plain scalar
-    (lowered via AVE ``broadcast``, a mask-capable scalar splat) or a one-lane
-    vector fragment (a ``tla.reduce`` result, lowered via AVE
-    ``vector_broadcast``, which broadcasts lane 0 across the register). The
-    latter avoids materializing a scalar register, which the SIMD backend cannot
-    read from a vector lane.
+    (lowered via AVE ``broadcast``, a mask-capable scalar splat) or a vector
+    source, lowered via AVE ``vector_broadcast``, which broadcasts lane 0
+    across the register and ignores the other lanes. The vector source may be
+    a one-lane fragment (a ``tla.reduce`` result) or a full-width register
+    (a 64-bit source must hold all 32 lanes); either form avoids materializing
+    a scalar register, which the SIMD backend cannot read from a vector lane.
 
     Element types follow AscendC ``Duplicate``: Bool, the 8/16/32/64-bit
     integers, f16/bf16/f32, fp8 e4m3fn/e5m2, and the TLA byte-carried formats
@@ -102,6 +113,10 @@ def Tla_FullOp : Tla_Op<"full", [Pure]> {
     source must be that carrier type. The packed fp4 formats take one
     pre-encoded pair byte, not two independent 4-bit values.
 
+    A complex scalar supplies two floating-point operands, real then imaginary.
+    A single register interleaves the components and a register pair stores
+    them separately.
+
     An optional ``mask`` predicates the broadcast: masked-out lanes are not
     written. It is passed through to the AVE broadcast op's lane mask; when
     absent an all-true mask is used.
@@ -110,28 +125,32 @@ def Tla_FullOp : Tla_Op<"full", [Pure]> {
                                   F8E4M3FN, F8E5M2,
                                   Tla_HiFloat8Type, Tla_Float8E8M0Type,
                                   Tla_Float4E2M1x2Type, Tla_Float4E1M2x2Type,
-                                  Tla_VectorSSAType]>:$value,
+                                  Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$value,
+                       Optional<AnyTypeOf<[F16, F32]>>:$imag,
                        Optional<Tla_MaskSSAType>:$mask);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let assemblyFormat = [{
-    $value (`mask` $mask^)? attr-dict `:` type($value)
-    (`mask` qualified(type($mask))^)? `->` qualified(type($result))
+    $value (`,` $imag^)? (`mask` $mask^)? attr-dict `:`
+    qualified(type($value)) (`,` type($imag)^)? (`mask` qualified(type($mask))^)?
+    `->` qualified(type($result))
   }];
   let hasVerifier = 1;
 }
 
 def Tla_ArangeOp : Tla_Op<"arange", [Pure]> {
-  let summary = "Create monotonic lane indices in a vector register";
+  let summary = "Create monotonic lane indices in one or two vector registers";
   let description = [{
-    Fill the vector helper register with a monotonic sequence.
-
-    With ``order = increase``(default), lane ``i`` holds ``base + i`` (i.e. ``start``, ``start + 1``, ...).
-    With ``order = decrease``, lane ``i`` holds ``base + VL - 1 - i`` (i.e. ``start + VL - 1``, ``start + VL - 2``, ..., ``start``).
+    Fill the result with a monotonic sequence. Let ``N`` be the number of
+    lanes in the result. With ``order = increase`` (default), lane ``i``
+    holds ``start + i``. With ``order = decrease``, lane ``i`` holds
+    ``start + N - 1 - i``.
 
     8-, 16-, and 32-bit integer results lower to AVE ``vci`` with
-    ``INCREASE`` / ``DECREASE`` mode. 64-bit integer results use AIV bitcode
-    and occupy a single register. For descending i64, the bitcode widens
-    32-bit offsets and adds the 64-bit base.
+    ``INCREASE`` / ``DECREASE`` mode. Both i64 result forms use AIV bitcode.
+    A single-VL i64 result occupies one register with 32 lanes and descends
+    from ``start + 31`` to ``start``. A double-VL i64 result occupies two
+    registers with 64 lanes in total and descends from ``start + 63`` to
+    ``start``.
 
     ``start`` is the integral lane base. For a floating-point result it keeps the
     matching integer width (``f16`` -> ``i16``, ``f32`` -> ``i32``) and must be a
@@ -141,7 +160,7 @@ def Tla_ArangeOp : Tla_Op<"arange", [Pure]> {
   }];
   let arguments = (ins AnyTypeOf<[I8, I16, I32, I64, F16, F32]>:$start,
                        StrAttr:$order);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let assemblyFormat = [{
     $start attr-dict `:` type($start) `->` qualified(type($result))
   }];
@@ -156,9 +175,9 @@ class Tla_BitwiseUnaryOp<string mnemonic, string opSummary, string opDescription
     The ``mask`` operand predicates which lanes are computed; masked-out lanes
     are undefined/zeroed. When omitted, all lanes are active.
   }];
-  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$operand,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$operand,
                        Optional<Tla_MaskSSAType>:$mask);
-  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result);
   let assemblyFormat = [{
     $operand (`mask` $mask^)? attr-dict `:`
     qualified(type($operand)) (`mask` qualified(type($mask))^)?
@@ -175,10 +194,10 @@ class Tla_BitwiseBinaryOp<string mnemonic, string opSummary, string opDescriptio
     The ``mask`` operand predicates which lanes are computed; masked-out lanes
     are undefined/zeroed. When omitted, all lanes are active.
   }];
-  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$lhs,
-                       AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$rhs,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$lhs,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$rhs,
                        Optional<Tla_MaskSSAType>:$mask);
-  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs (`mask` $mask^)? attr-dict `:`
     qualified(type($lhs)) `,` qualified(type($rhs))
@@ -212,8 +231,8 @@ def Tla_CmpOp : Tla_Op<"cmp", [Pure]> {
     ``lt``, ``le``, ``gt``, ``ge``, ``eq``, ``ne``. An optional mask controls
     which lanes participate in the compare.
   }];
-  let arguments = (ins Tla_VectorSSAType:$lhs,
-                       AnyTypeOf<[Tla_VectorSSAType, Tla_ScalarValueType]>:$rhs,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$lhs,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_ScalarValueType]>:$rhs,
                        StrAttr:$mode,
                        Optional<Tla_MaskSSAType>:$mask);
   let results = (outs Tla_MaskSSAType:$result);
@@ -224,7 +243,8 @@ def Tla_CmpOp : Tla_Op<"cmp", [Pure]> {
   }];
 }
 
-class Tla_VectorBinaryOp<string mnemonic, string opSummary, string opDescription>
+class Tla_VectorBinaryOp<string mnemonic, string opSummary, string opDescription,
+    Type vectorType = Tla_VectorSSAType>
     : Tla_Op<mnemonic, [Pure]> {
   let summary = opSummary;
   let description = opDescription # [{
@@ -232,9 +252,9 @@ class Tla_VectorBinaryOp<string mnemonic, string opSummary, string opDescription
     An optional mask controls which lanes are computed; masked-out lanes are
     undefined/zeroed.
   }];
-  let arguments = (ins Tla_VectorSSAType:$lhs, Tla_VectorSSAType:$rhs,
+  let arguments = (ins vectorType:$lhs, vectorType:$rhs,
                        Optional<Tla_MaskSSAType>:$mask);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs vectorType:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs (`mask` $mask^)? attr-dict `:`
     qualified(type($lhs)) `,` qualified(type($rhs)) (`mask` qualified(type($mask))^)? `->` qualified(type($result))
@@ -251,9 +271,9 @@ class Tla_VectorShiftOp<string mnemonic, string opSummary, string opDescription>
     required mask controls which lanes are computed; masked-out lanes are
     zeroed.
   }];
-  let arguments = (ins Tla_VectorSSAType:$lhs, Tla_VectorSSAType:$rhs,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$lhs, Tla_VectorSSAType:$rhs,
                        Tla_MaskSSAType:$mask);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs `mask` $mask attr-dict `:`
     qualified(type($lhs)) `,` qualified(type($rhs)) `mask`
@@ -268,7 +288,8 @@ def Tla_AddOp : Tla_VectorBinaryOp<"add",
 
 def Tla_SubOp : Tla_VectorBinaryOp<"sub",
     "Vector subtract on VectorSSA values",
-    "Element-wise subtract on VectorSSA values.">;
+    "Element-wise subtract on VectorSSA values.",
+    AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>>;
 
 def Tla_InplaceMulAddOp : Tla_Op<"inplace_mul_add",
     [Pure, AllTypesMatch<["dst", "multiplier", "addend", "result"]>]> {
@@ -308,7 +329,8 @@ def Tla_ExpSubOp : Tla_Op<"exp_sub", [Pure]> {
 
 def Tla_MulOp : Tla_VectorBinaryOp<"mul",
     "Vector multiply on VectorSSA values",
-    "Element-wise multiply on VectorSSA values.">;
+    "Element-wise multiply on VectorSSA values.",
+    AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>>;
 
 def Tla_AxpyOp : Tla_Op<"axpy", [Pure]> {
   let summary = "Compute alpha * x + y in SIMD registers";
@@ -354,10 +376,11 @@ def Tla_MulInplaceAddOp : Tla_Op<"mul_inplace_add", [Pure]> {
     Inputs and result have the same type and valid lane count. Masked-out
     result lanes are zero. The accumulator is an SSA input, not mutated storage.
   }];
-  let arguments = (ins Tla_VectorSSAType:$accumulator,
-                       Tla_VectorSSAType:$lhs, Tla_VectorSSAType:$rhs,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$accumulator,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$lhs,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$rhs,
                        Optional<Tla_MaskSSAType>:$mask);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let hasVerifier = 1;
   let assemblyFormat = [{
     $accumulator `,` $lhs `,` $rhs (`mask` $mask^)? attr-dict `:`
@@ -368,7 +391,8 @@ def Tla_MulInplaceAddOp : Tla_Op<"mul_inplace_add", [Pure]> {
 
 def Tla_DivOp : Tla_VectorBinaryOp<"div",
     "Vector divide on VectorSSA values",
-    "Element-wise divide on VectorSSA values.">;
+    "Element-wise divide on VectorSSA values.",
+    AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>>;
 
 def Tla_MaxOp : Tla_VectorBinaryOp<"max",
     "Vector maximum on VectorSSA values",
@@ -390,7 +414,8 @@ def Tla_ShiftRightOp : Tla_VectorShiftOp<"shift_right",
     "Vector-vector right shift on VectorSSA values",
     "Element-wise right shift by the signed amounts in the rhs VectorSSA value.">;
 
-def Tla_GatherOp : Tla_Op<"gather", [Pure]> {
+def Tla_GatherOp : Tla_Op<"gather", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+    DeclareOpInterfaceMethods<ConditionallySpeculatable>]> {
   let summary = "Vector gather from UB tile or register";
   let description = [{
     Gathers elements from ``x`` into ``result`` according to the indices in ``y``.
@@ -398,7 +423,9 @@ def Tla_GatherOp : Tla_Op<"gather", [Pure]> {
     Two source forms are supported:
 
     * **UB→Reg** (``x`` is a UB ``!tla.tensor``): per-lane indexed load.
-      ``y`` must be ``i32``. Optional ``mask`` predicates lanes.
+      ``y`` contains i32 or u16 element indices. With ``block``, the first
+      eight u32 byte offsets each select 32 bytes. The first eight b32
+      predicates enable the corresponding blocks. Disabled blocks are zero.
     * **Reg→Reg** (``x`` is ``!tla.vector``): register permute
       ``result[i] = x[y[i] % VL]``. ``y`` must be an integer with the same
       element bit-width as ``x`` (``i8``/``u8``, ``i16``/``u16``, or
@@ -408,10 +435,11 @@ def Tla_GatherOp : Tla_Op<"gather", [Pure]> {
   }];
   let arguments = (ins
     AnyTypeOf<[Tla_TensorType, Tla_VectorSSAType]>:$x,
-    Tla_VectorSSAType:$y,
-    Optional<Tla_MaskSSAType>:$mask
+    AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$y,
+    Optional<Tla_MaskSSAType>:$mask,
+    OptionalAttr<UnitAttr>:$block
   );
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let assemblyFormat = [{
     $x `,` $y (`mask` $mask^)? attr-dict `:`
     type($x) `,` qualified(type($y)) (`mask` qualified(type($mask))^)? `->` qualified(type($result))
@@ -420,20 +448,33 @@ def Tla_GatherOp : Tla_Op<"gather", [Pure]> {
 }
 
 def Tla_ScatterOp : Tla_Op<"scatter", []> {
-  let summary = "Scatter a register into UB by element indices";
+  let summary = "Scatter source registers into UB by element indices";
   let description = [{
-    Ascend C Reg::Scatter for a single 256-byte source register. The UB
-    destination and source element types must match. Indices are unsigned:
-    u16 for b8/b16 data, u32 for b32, and u32 or u64 for b64.
+    The UB destination and source element types must match.
+
+    For a single-VL source (one 256-byte register), use single-VL unsigned
+    indices: u16 for b8/b16 data, u32 for b32, and u32 or u64 for b64.
+    Single-VL b64 data also accepts a double-VL u64 index register pair.
     For b8 only src[2*i] participates, using index[i] and a b16 predicate.
-    For b64 with u32 indices only the first 32 indices participate.
+    Single-VL b64 data uses at most the first 32 indices.
     The optional mask has 128/128/64/32 lanes for b8/b16/b32/b64 respectively.
+
+    For a double-VL b64 source (64 lanes), use a full 64-lane u32 register
+    or a double-VL u64 index. The destination is a rank-1 UB tensor with
+    unit stride, and an explicit mask has 64 lanes.
+
+    Only the low 32 bits of each u64 index are used. Omitting the mask
+    enables all lanes. Each enabled source lane uses its corresponding
+    index, subject to the lane rules above.
     Disabled lanes leave UB untouched. Indices are element offsets relative
-    to the 32-byte-aligned destination base and must be unique and in bounds.
+    to the 32-byte-aligned destination base. Enabled indices must be unique
+    and in bounds.
     Lowering uses AIV bitcode because HIVMAVE scatter lowering is unavailable.
   }];
-  let arguments = (ins Tla_TensorType:$dst, Tla_VectorSSAType:$src,
-                       Tla_VectorSSAType:$indices, Optional<Tla_MaskSSAType>:$mask);
+  let arguments = (ins Tla_TensorType:$dst,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$src,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$indices,
+                       Optional<Tla_MaskSSAType>:$mask);
   let assemblyFormat = [{
     $dst `,` $src `,` $indices (`mask` $mask^)? attr-dict `:`
     type($dst) `,` qualified(type($src)) `,` qualified(type($indices))
@@ -535,9 +576,9 @@ def Tla_CastOp : Tla_Op<"cast", [Pure]> {
     predicates which source lanes are converted. Unselected destination lanes
     are zeroed.
   }];
-  let arguments = (ins Tla_VectorSSAType:$source, DenseI32ArrayAttr:$trait,
-                       Optional<Tla_MaskSSAType>:$mask);
-  let results = (outs Tla_VectorSSAType:$result);
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$source,
+                       DenseI32ArrayAttr:$trait, Optional<Tla_MaskSSAType>:$mask);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let assemblyFormat = [{
     $source `,` $trait (`mask` $mask^)? attr-dict `:`
     qualified(type($source)) (`mask` qualified(type($mask))^)? `->` qualified(type($result))
@@ -578,10 +619,10 @@ def Tla_WhereOp : Tla_Op<"where", [Pure]> {
   }];
   let arguments = (ins
       Tla_MaskSSAType:$mask,
-      AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$x,
-      AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$y);
+      AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$x,
+      AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$y);
   let results = (outs
-      AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$result);
+      AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result);
   let assemblyFormat = [{
     $mask `,` $x `,` $y attr-dict `:`
     qualified(type($mask)) `,` qualified(type($x)) `,` qualified(type($y)) `->` qualified(type($result))
@@ -589,7 +630,8 @@ def Tla_WhereOp : Tla_Op<"where", [Pure]> {
   let hasVerifier = 1;
 }
 
-class Tla_VectorScalarBinaryOp<string mnemonic, string opSummary, string opDescription>
+class Tla_VectorScalarBinaryOp<string mnemonic, string opSummary, string opDescription,
+    Type vectorType = Tla_VectorSSAType>
     : Tla_Op<mnemonic, [Pure]> {
   let summary = opSummary;
   let description = opDescription # [{
@@ -597,9 +639,9 @@ class Tla_VectorScalarBinaryOp<string mnemonic, string opSummary, string opDescr
     The right-hand side is a scalar SSA value. An optional mask controls which
     lanes are computed; masked-out lanes are undefined/zeroed.
   }];
-  let arguments = (ins Tla_VectorSSAType:$lhs, Tla_ScalarValueType:$rhs,
+  let arguments = (ins vectorType:$lhs, Tla_ScalarValueType:$rhs,
                        Optional<Tla_MaskSSAType>:$mask);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs vectorType:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs (`mask` $mask^)? attr-dict `:`
     qualified(type($lhs)) `,` type($rhs) (`mask` qualified(type($mask))^)? `->` qualified(type($result))
@@ -615,9 +657,9 @@ class Tla_VectorScalarShiftOp<string mnemonic, string opSummary, string opDescri
     The rhs is a signed i16 scalar shift amount. The required mask controls
     which lanes are computed; masked-out lanes are zeroed.
   }];
-  let arguments = (ins Tla_VectorSSAType:$lhs, I16:$rhs,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$lhs, I16:$rhs,
                        Tla_MaskSSAType:$mask);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let assemblyFormat = [{
     $lhs `,` $rhs `mask` $mask attr-dict `:`
     qualified(type($lhs)) `,` type($rhs) `mask`
@@ -628,7 +670,8 @@ class Tla_VectorScalarShiftOp<string mnemonic, string opSummary, string opDescri
 
 def Tla_AddsOp : Tla_VectorScalarBinaryOp<"adds",
     "Vector-scalar add on VectorSSA values",
-    "Element-wise add of a scalar to VectorSSA values.">;
+    "Element-wise add of a scalar to VectorSSA values.",
+    AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>>;
 
 def Tla_SubsOp : Tla_VectorScalarBinaryOp<"subs",
     "Vector-scalar subtract on VectorSSA values",
@@ -636,7 +679,22 @@ def Tla_SubsOp : Tla_VectorScalarBinaryOp<"subs",
 
 def Tla_MulsOp : Tla_VectorScalarBinaryOp<"muls",
     "Vector-scalar multiply on VectorSSA values",
-    "Element-wise multiply of VectorSSA values by a scalar.">;
+    "Element-wise multiply of VectorSSA values by a scalar.",
+    AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>>;
+
+def Tla_ComplexMulsOp : Tla_Op<"complex_muls", [Pure]> {
+  let summary = "Multiply a complex vector by a complex scalar";
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$src,
+                       AnyTypeOf<[F16, F32]>:$real, AnyTypeOf<[F16, F32]>:$imag,
+                       Optional<Tla_MaskSSAType>:$mask);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
+  let assemblyFormat = [{
+    $src `,` $real `,` $imag (`mask` $mask^)? attr-dict `:`
+    qualified(type($src)) `,` type($real) `,` type($imag)
+    (`mask` qualified(type($mask))^)? `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
 
 def Tla_MaxsOp : Tla_VectorScalarBinaryOp<"maxs",
     "Vector-scalar maximum on VectorSSA values",
@@ -665,11 +723,14 @@ def Tla_ShiftRightsOp : Tla_VectorScalarShiftOp<"shift_rights",
 def Tla_ReduceOp : Tla_Op<"reduce", [Pure]> {
   let summary = "Vector reduction on VectorSSA values";
   let description = [{
-    Reduce a register-resident VectorSSA value to a one-lane VectorSSA value.
+    Reduce a register-resident VectorSSA value across all lanes. A single-VL
+    operand produces a one-lane VectorSSA value. A double-VL operand supports
+    add and max and produces a double-VL VectorSSA value of the same type,
+    with the reduction result in lane 0.
   }];
-  let arguments = (ins Tla_VectorSSAType:$operand, Optional<Tla_MaskSSAType>:$mask,
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$operand, Optional<Tla_MaskSSAType>:$mask,
                        StrAttr:$kind);
-  let results = (outs Tla_VectorSSAType:$result);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
   let assemblyFormat = [{
     $operand (`mask` $mask^)? attr-dict `:`
     qualified(type($operand)) (`mask` qualified(type($mask))^)? `->` qualified(type($result))
@@ -740,10 +801,10 @@ def Tla_MullOp : Tla_Op<"mull", [Pure]> {
 
 def Tla_InterleaveOp : Tla_Op<"interleave", [Pure]> {
   let summary = "Interleave on VectorSSA or MaskSSA values";
-  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$src0,
-                       AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$src1);
-  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$dst0,
-                      AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$dst1);
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$src0,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$src1);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$dst0,
+                      AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$dst1);
   let assemblyFormat = [{
     $src0 `,` $src1 attr-dict `:`
     qualified(type($src0)) `,` qualified(type($src1)) `->` qualified(type($dst0)) `,` qualified(type($dst1))
@@ -753,10 +814,10 @@ def Tla_InterleaveOp : Tla_Op<"interleave", [Pure]> {
 
 def Tla_DeInterleaveOp : Tla_Op<"deinterleave", [Pure]> {
   let summary = "Deinterleave on VectorSSA or MaskSSA values";
-  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$src0,
-                       AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$src1);
-  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$dst0,
-                      AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$dst1);
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$src0,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$src1);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$dst0,
+                      AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$dst1);
   let assemblyFormat = [{
     $src0 `,` $src1 attr-dict `:`
     qualified(type($src0)) `,` qualified(type($src1)) `->` qualified(type($dst0)) `,` qualified(type($dst1))
@@ -813,13 +874,27 @@ def Tla_LogOp : Tla_VectorUnaryOp<"log",
   }];
 }
 
+class Tla_BasedLogOp<string mnemonic, string summary>
+    : Tla_VectorUnaryOp<mnemonic, summary,
+                       "Computes the logarithm with an optional execution mask."> {
+  let arguments = (ins Tla_VectorSSAType:$operand,
+                       Optional<Tla_MaskSSAType>:$mask,
+                       OptionalAttr<Tla_LogAlgoAttr>:$log_algo);
+}
+
+def Tla_Log2Op : Tla_BasedLogOp<"log2", "Vector base-2 logarithm">;
+def Tla_Log10Op : Tla_BasedLogOp<"log10", "Vector base-10 logarithm">;
+
 def Tla_SqrtOp : Tla_VectorUnaryOp<"sqrt",
     "Vector square root on VectorSSA values",
     "Element-wise square root on VectorSSA values.">;
 
 def Tla_AbsOp : Tla_VectorUnaryOp<"abs",
     "Vector absolute value on VectorSSA values",
-    "Element-wise absolute value on VectorSSA values.">;
+    "Element-wise absolute value or complex magnitude on VectorSSA values."> {
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$operand,
+                       Optional<Tla_MaskSSAType>:$mask);
+}
 
 def Tla_ReluOp : Tla_VectorUnaryOp<"relu",
     "ReLU on VectorSSA values",
@@ -833,15 +908,16 @@ def Tla_NegOp : Tla_VectorUnaryOp<"neg",
 // which is why they live here and not in TlaMemoryOps.td.
 
 def Tla_LoadX2Op : Tla_Op<"load_x2", []> {
-  let summary = "Load a full b64 register pair from a contiguous UB tile.";
-  let arguments = (ins Tla_TensorType:$source);
+  let summary = "Load a full register pair from a contiguous UB tile.";
+  let arguments = (ins Tla_TensorType:$source, Optional<AnyType>:$stride, UnitAttr:$unaligned,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let results = (outs Tla_VectorSSAx2Type:$result);
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` qualified(type($result))";
+  let assemblyFormat = "$source (`stride` $stride^ `:` type($stride))? attr-dict `:` type($source) `->` qualified(type($result))";
   let hasVerifier = 1;
 }
 
 def Tla_AddX2Op : Tla_Op<"add_x2", [Pure]> {
-  let summary = "Add two b64 register pairs.";
+  let summary = "Add two matching integer or complex register pairs.";
   let arguments = (ins Tla_VectorSSAx2Type:$lhs, Tla_VectorSSAx2Type:$rhs,
                        Optional<Tla_MaskSSAType>:$mask);
   let results = (outs Tla_VectorSSAx2Type:$result);
@@ -854,10 +930,12 @@ def Tla_AddX2Op : Tla_Op<"add_x2", [Pure]> {
 }
 
 def Tla_StoreX2Op : Tla_Op<"store_x2", []> {
-  let summary = "Store an explicitly masked b64 register pair to a contiguous UB tile.";
-  let arguments = (ins Tla_TensorType:$dest, Tla_VectorSSAx2Type:$source, Tla_MaskSSAType:$mask);
+  let summary = "Store a masked register pair to a contiguous UB tile.";
+  let arguments = (ins Tla_TensorType:$dest, Tla_VectorSSAx2Type:$source, Tla_MaskSSAType:$mask,
+                       Optional<AnyType>:$stride, UnitAttr:$packed, UnitAttr:$unaligned,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let assemblyFormat = [{
-    $dest `,` $source `mask` $mask attr-dict `:`
+    $dest `,` $source `mask` $mask (`stride` $stride^ `:` type($stride))? attr-dict `:`
     type($dest) `,` qualified(type($source)) `mask` qualified(type($mask))
   }];
   let hasVerifier = 1;
@@ -909,14 +987,16 @@ def Tla_LoadOp : Tla_Op<"load", []> {
 
     Must be nested inside a ``tla.vec.func`` region.
   }];
+  // Unaligned b64 transfers also accept a !tla.vector_x2 register pair.
   let arguments = (ins Tla_TensorType:$source,
                        Optional<Tla_MaskSSAType>:$mask,
                        OptionalAttr<I32Attr>:$block_stride,
                        OptionalAttr<I32Attr>:$repeat_stride,
                        OptionalAttr<Tla_LoadDistAttr>:$load_dist,
-                       OptionalAttr<UnitAttr>:$unaligned_ub_access);
+                       OptionalAttr<UnitAttr>:$unaligned_ub_access,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   // Second result: dintlv even/odd vector only.
-  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$result,
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result,
                       Optional<Tla_VectorSSAType>:$result2);
   let assemblyFormat = [{
     $source (`mask` $mask^)? attr-dict `:`
@@ -950,13 +1030,15 @@ def Tla_StoreOp : Tla_Op<"store", [AttrSizedOperandSegments]> {
 
     Destination must be UB. Must be nested inside a ``tla.vec.func`` region.
   }];
+  // Unaligned b64 transfers also accept a !tla.vector_x2 register pair.
   let arguments = (ins Tla_TensorType:$dest,
-                       AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$source,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$source,
                        Optional<Tla_VectorSSAType>:$source2,
                        Optional<Tla_MaskSSAType>:$mask,
                        Optional<Tla_IntegerOrIndexType>:$block_stride,
                        OptionalAttr<Tla_StoreDistAttr>:$store_dist,
-                       OptionalAttr<UnitAttr>:$unaligned_ub_access);
+                       OptionalAttr<UnitAttr>:$unaligned_ub_access,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let results = (outs);
   let assemblyFormat = [{
     $dest `,` $source (`,` $source2^)? (`mask` $mask^)? (`stride` $block_stride^)?
@@ -973,11 +1055,13 @@ def Tla_PackOp : Tla_Op<"pack", [Pure]> {
   let description = [{
     For vectors, truncates integer elements to their low half of bits and
     places them in the selected destination half. For masks, compacts the
-    source into the selected half of a wider predicate domain.
+    source into the selected half of a predicate with twice as many lanes.
+    A mask<256> source keeps 256 lanes instead: lane i of the selected half
+    takes source lane 2 * i, and the other half is zero.
     The destination element type is determined by the result type.
   }];
   let arguments = (ins
-      AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$src,
+      AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$src,
       Tla_RegPartAttr:$part);
   let results = (outs
       AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$result);
@@ -1001,7 +1085,7 @@ def Tla_UnpackOp : Tla_Op<"unpack", [Pure]> {
       AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$src,
       Tla_RegPartAttr:$part);
   let results = (outs
-      AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$result);
+      AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result);
   let assemblyFormat = [{
     $src `,` $part attr-dict `:`
     qualified(type($src)) `->` qualified(type($result))
@@ -1017,7 +1101,9 @@ def Tla_LoadUpdateOp : Tla_Op<"load_update", [AttrSizedOperandSegments]> {
 
     * Without ``block_stride``: continuous aligned load. ``post_update_stride``
       is an **element** count. DINTLV distributions return even and odd
-      vectors through HIVM ``vldsx2.post``; NORM uses ``vldsx1.post``.
+      vectors through HIVM ``vldsx2.post``. NORM uses ``vldsx1.post`` for
+      single-VL loads. A double-VL NORM load returns one ``!tla.vector_x2``
+      and advances the pointer by the element stride.
     * With ``block_stride``: AscendC ``LoadAlign<T, DATA_BLOCK_COPY,
       POST_MODE_UPDATE>`` (``vsldb`` POST). Both ``block_stride`` and
       ``post_update_stride`` are 32B DataBlock counts. There is no HIVMC
@@ -1025,14 +1111,16 @@ def Tla_LoadUpdateOp : Tla_Op<"load_update", [AttrSizedOperandSegments]> {
       the hardware pointer.
 
     The frontend builds a coord-0 tile from the pointer and yields the tile.
-    UnAlign UPDATE is not this op.
+    For a complex register pair, ``unaligned`` uses a self-contained
+    unaligned transfer and returns the next window pointer.
   }];
   let arguments = (ins Tla_TensorType:$source,
                        Tla_IntegerOrIndexType:$post_update_stride,
                        Optional<Tla_IntegerOrIndexType>:$block_stride,
                        Optional<Tla_MaskSSAType>:$mask,
-                       OptionalAttr<Tla_LoadDistAttr>:$load_dist);
-  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$result,
+                       OptionalAttr<Tla_LoadDistAttr>:$load_dist,
+                       UnitAttr:$unaligned);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result,
                       Optional<Tla_VectorSSAType>:$result2,
                       Tla_PtrType:$next_ptr);
   let assemblyFormat = [{
@@ -1054,8 +1142,10 @@ def Tla_StoreUpdateOp : Tla_Op<"store_update", [AttrSizedOperandSegments]> {
     ``!tla.ptr``. Optional predicate ``mask``.
 
     * Without ``block_stride``: continuous aligned store. ``post_update_stride``
-      is an **element** count. NORM uses HIVM ``vstsx1.post``. INTLV
-      stores two vectors through ``vstsx2`` and advances the pointer after
+      is an **element** count. NORM uses HIVM ``vstsx1.post`` for single-VL
+      stores. A double-VL NORM store takes a register pair and a 64-lane mask
+      and advances the pointer by the element stride. INTLV stores two
+      vectors through ``vstsx2`` and advances the pointer after
       the write. INTLV writes two full vectors and requires no predicate.
     * With ``block_stride``: AscendC ``StoreAlign<T, DATA_BLOCK_COPY,
       POST_MODE_UPDATE>`` (``vsstb`` POST). Both strides are 32B DataBlock
@@ -1063,15 +1153,17 @@ def Tla_StoreUpdateOp : Tla_Op<"store_update", [AttrSizedOperandSegments]> {
       an AIV bc that returns the hardware pointer.
 
     The frontend builds a coord-0 tile from the pointer and yields the tile.
-    UnAlign UPDATE is not this op.
+    For a complex register pair, ``unaligned`` uses a self-contained
+    unaligned transfer and returns the next window pointer.
   }];
   let arguments = (ins Tla_TensorType:$dest,
-                       AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$source,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$source,
                        Tla_IntegerOrIndexType:$post_update_stride,
                        Optional<Tla_MaskSSAType>:$mask,
                        Optional<Tla_IntegerOrIndexType>:$block_stride,
                        Optional<Tla_VectorSSAType>:$source2,
-                       OptionalAttr<Tla_StoreDistAttr>:$store_dist);
+                       OptionalAttr<Tla_StoreDistAttr>:$store_dist,
+                       UnitAttr:$unaligned);
   let results = (outs Tla_PtrType:$next_ptr);
   let assemblyFormat = [{
     $dest `,` $source (`,` $source2^)? `post_update_stride` $post_update_stride
@@ -1136,20 +1228,22 @@ def Tla_LoadUnalignUpdateOp : Tla_Op<"load_unalign_update", []> {
   let summary = "LoadUnAlign POST_MODE_UPDATE (vldus.post + ureg SSA; HW next_ptr)";
   let description = [{
     Loads one unaligned window. ``post_update_stride`` is an element count
-    (AscendC ``postUpdateStride``). Python default ``0`` uses window
-    ``origin_shape``. A single result accepts an effective stride in
-    ``(0, VL]``. Lowering passes ``stride×sizeof(T)`` as HIVM ``$cceVL`` and
+    (AscendC ``postUpdateStride``). Python default ``None`` uses window
+    ``origin_shape``. A single-register load accepts an effective stride in
+    ``[0, VL]``. Lowering passes ``stride×sizeof(T)`` as HIVM ``$cceVL`` and
     returns the HW ``newPtr``. Python omits ``ureg_in``; ``tla-unalign-ureg``
     inserts ``load_unalign_pre`` and fills ``ureg_in`` from the prior UPDATE's
     ``ureg_out`` when the next window Tensor is that prior ``next_ptr``.
     With a second result, two transfers share one ureg and accept a stride in
-    ``(0, 2 * VL]``.
+    ``[0, 2 * VL]``.
     The results are deinterleaved at the storage width, or at b32 for b64.
   }];
+  // !tla.vector_x2 uses the same UPDATE state with one register-pair value.
   let arguments = (ins Tla_TensorType:$source,
                        Tla_IntegerOrIndexType:$post_update_stride,
-                       Optional<Tla_UregType>:$ureg_in);
-  let results = (outs Tla_VectorSSAType:$result,
+                       Optional<Tla_UregType>:$ureg_in,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result,
                       Optional<Tla_VectorSSAType>:$result2,
                       Tla_PtrType:$next_ptr,
                       Tla_UregType:$ureg_out);
@@ -1189,12 +1283,14 @@ def Tla_StoreUnalignUpdateOp : Tla_Op<"store_unalign_update",
     width (b32 for b64) and stored in two transfers that share one ureg.
     Dual UPDATE accepts a stride in ``[0, 2 * VL]``.
   }];
+  // !tla.vector_x2 uses the same UPDATE state with one register-pair value.
   let arguments = (ins Tla_TensorType:$dest,
-                       AnyTypeOf<[Tla_VectorSSAType, Tla_MaskSSAType]>:$source,
+                       AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$source,
                        Tla_IntegerOrIndexType:$post_update_stride,
                        Optional<Tla_UregType>:$ureg_in,
                        Optional<Tla_VectorSSAType>:$source2,
-                       DefaultValuedAttr<BoolAttr, "false">:$compressed);
+                       DefaultValuedAttr<BoolAttr, "false">:$compressed,
+                       OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let results = (outs Tla_PtrType:$next_ptr,
                       Tla_UregType:$ureg_out);
   let assemblyFormat = [{
@@ -1207,61 +1303,4 @@ def Tla_StoreUnalignUpdateOp : Tla_Op<"store_unalign_update",
     `->` qualified(type($next_ptr)) `,` qualified(type($ureg_out))
   }];
   let hasVerifier = 1;
-}
-
-// Global-memory scalar atomics on an element address.
-//
-// SIMD regions have no per-lane address state: one dynamic execution updates
-// one address. The pointer carries the element type and address space, exactly
-// as the SIMT counterpart does, so the caller computes the element address and
-// the operation performs no coordinate folding. Both ops return the value the
-// instruction replaced (the fetching form).
-
-def Tla_SimdAtomicAddOp : Tla_Op<"simd_atomic_add", [MemoryEffects<[MemRead, MemWrite]>]> {
-  let summary = "SIMD scalar atomic add on a global-memory element address";
-  let description = [{
-    Atomically add one scalar to the global-memory element ``ptr`` addresses,
-    from the scalar part of a ``tla.vector`` or ``tla.cube`` region: called
-    directly in either region, never inside a ``tla.vec.func``. No coordinate
-    is folded: the pointer is the element address, usually
-    ``t.ptr_with_coord`` for the first element of a view, or another pointer
-    built inside the region.
-
-    The pointee fixes the element type: ``i32``, ``ui32``, ``i64``, ``ui64``
-    or ``f32``, and the address space must be ``gm``. The operation returns the
-    value it replaced; a returned ``ui32``/``ui64`` value can be written
-    straight back to a tensor of the same type.
-
-    The arch-op lowering pass (``tla-lower-block-idx``) rewrites the operation
-    into ``llvm.inttoptr`` + ``llvm.call_intrinsic
-    "llvm.hivm.atom.ADD.G.<type>"``; ``tla-lower-ptr`` only turns its
-    ``!tla.ptr`` operand into an i64 byte address.
-  }];
-  let arguments = (ins Tla_PtrType:$ptr, Tla_ScalarValueType:$value);
-  let results = (outs Tla_ScalarValueType:$result);
-  let hasVerifier = 1;
-  let assemblyFormat = [{
-    $ptr `,` $value attr-dict `:` qualified(type($ptr)) `,` type($value) `->` type($result)
-  }];
-}
-
-def Tla_SimdAtomicExchOp : Tla_Op<"simd_atomic_exch", [MemoryEffects<[MemRead, MemWrite]>]> {
-  let summary = "SIMD scalar atomic exchange on a global-memory element address";
-  let description = [{
-    Atomically replace the global-memory element ``ptr`` addresses with
-    ``value`` and return the replaced value, from a ``tla.vector`` or
-    ``tla.cube`` region. Address semantics match ``tla.simd_atomic_add``: the
-    pointer is the element address and no coordinate is folded.
-
-    The pointee must be ``ui32`` or ``ui64`` and in ``gm``; these are the forms
-    the hardware exchange instruction provides. The arch-op lowering pass
-    (``tla-lower-block-idx``) rewrites the operation into
-    ``llvm.hivm.atom.EXCH.G.<u32|u64>``.
-  }];
-  let arguments = (ins Tla_PtrType:$ptr, Tla_ScalarValueType:$value);
-  let results = (outs Tla_ScalarValueType:$result);
-  let hasVerifier = 1;
-  let assemblyFormat = [{
-    $ptr `,` $value attr-dict `:` qualified(type($ptr)) `,` type($value) `->` type($result)
-  }];
 }

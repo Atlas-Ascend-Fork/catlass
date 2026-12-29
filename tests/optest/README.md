@@ -85,6 +85,7 @@ Python API (`torch_catlass.ops.*`)
 - [x] 78_ascend950_dual_matmul_silu_mul (Ascend 950)
 - [x] 74_ascend950_weight_quant_a8w4_grouped_mx_matmul (Ascend 950)
 - [x] 78_x_attention
+
 - [x] 79_ascend950_matmul_gather_scatter (Ascend950)
 - [x] 82_ascend950_basic_syrk (Ascend950)
 - [x] 84_ascend950_syrk (Ascend950)
@@ -94,12 +95,24 @@ Python API (`torch_catlass.ops.*`)
 - [x] 88_ascend950_bmm_broadcast (Ascend950)
 - [x] 89_ascend950_hif8_quant_batch_matmul (Ascend950)
 
+- [x] 104_ascend950_hstu_backward (Ascend 950)
+- [x] 105_ascend950_fmha_backward (Ascend 950)
+- [x] 106_ascend950_conv3d
+- [x] 107_ascend950_mla (Ascend 950)
+- [x] 108_ascend950_mamba_ssd
+- [x] 109_ascend950_conv3d_wgrad
+- [x] 110_ascend950_conv2d_wgrad
+- [x] 111_ascend950_conv3d_dgrad
+- [x] 112_ascend950_conv2d_dgrad
+- [x] 90_matmul_layer_norm_matmul (Ascend950)
+
+- [x] 24_conv_bias
+- [x] 33_basic_conv2d
+- [x] 56_ascend950_basic_conv2d_tla
+- [x] 70_ascend950_flash_attention_chunk_prefill (Ascend 950)
+
 ### 暂未接入
 
-- [ ] 24_conv_bias
-- [ ] 33_basic_conv2d
-- [ ] 56_ascend950_basic_conv2d_tla
-- [ ] 70_ascend950_flash_attention_chunk_prefill (Ascend 950)
 - [ ] 81_ascend950_rain_fusion_attention (Ascend 950)
 - [ ] 102_dynamic_optimized_matmul
 - [ ] 103_dynamic_optimized_quant_matmul_per_token_basic
@@ -181,6 +194,25 @@ bash build.sh --disable-ascend950
 ```bash
 pytest tests/ -v
 ```
+
+### Ascend 950 MLA
+
+安装 `torch_catlass` 后，在 Ascend 950（3510）上从仓库根目录运行测试。
+
+```bash
+pytest tests/optest/tests/test_107_ascend950_mla.py -v
+```
+
+4 组用例覆盖 FP16 混合 KV 分片、BF16 多分片、最大批量 374 和页号越界。两组分片用例在 CPU 上以 FP64 计算参考结果，再转为 FP32，使用独立样例的逐元素容差，并检查重复执行后的显存回收。 [optest 用例](tests/test_107_ascend950_mla.py) · [样例参数与容差](../../examples/107_ascend950_mla/README.md)
+
+```python
+output = torch_catlass.ascend950_mla(
+    query_nope, query_rope, key_cache, key_rope_cache,
+    q_seqlens, kv_seqlens, block_table,
+)
+```
+
+四个浮点输入和 `block_table` 须连续且位于同一 NPU，输出位于同一设备。`q_seqlens` 和 `kv_seqlens` 支持 CPU 或输入所在 NPU 上的 `int32`、`int64` 张量。 [预编译 Kernel 入口](kernels/107_ascend950_mla/ascend950_mla.cpp)
 
 ## 环境变量
 

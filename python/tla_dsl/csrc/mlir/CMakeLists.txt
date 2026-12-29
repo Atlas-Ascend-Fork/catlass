@@ -1,3 +1,13 @@
+# -----------------------------------------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
 cmake_minimum_required(VERSION 3.20)
 # Use the host sysroot by default (conda glibc 2.28 lacks LLVM symbols); keep explicit overrides.
 if(NOT DEFINED CMAKE_SYSROOT OR "${CMAKE_SYSROOT}" STREQUAL "")
@@ -6,13 +16,15 @@ endif()
 project(tla LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 
-# Embedded mode: CATLASS is configured as a subdirectory of CATCCOS. Keep
-# project(tla) even when embedded: lib/CAPI, lib/Passes, lib/Tools and
-# tools/tla-compile rely on PROJECT_SOURCE_DIR / PROJECT_BINARY_DIR pointing at
-# this csrc/mlir tree.
-option(CATLASS_EMBEDDED_IN_CATCCOS
-       "Build CATLASS as a subproject of CATCCOS" OFF)
-message("-- CATLASS_EMBEDDED_IN_CATCCOS Value: ${CATLASS_EMBEDDED_IN_CATCCOS}")
+# Resolve the shared C++ runtime for the Python extension. The link options are
+# applied to CatlassAggregateCAPI only; TlaCompile keeps its existing linker
+# driver selection for conda toolchains.
+if("stdc++" IN_LIST CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+  find_library(CATLASS_SHARED_CXX_RUNTIME
+    NAMES "${CMAKE_SHARED_LIBRARY_PREFIX}stdc++${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    PATHS ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES}
+    NO_DEFAULT_PATH REQUIRED)
+endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   add_compile_options(-fstack-protector-strong)
@@ -22,6 +34,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
 endif()
 
 option(ENABLE_CPU_TRACE_INTRINSIC "If enable debug, use cpu compile." OFF)
+option(CATLASS_DSL_ENABLE_DIST "Build distributed support for CATLASS Python" OFF)
 message("-- ENABLE_CPU_TRACE_INTRINSIC Value: ${ENABLE_CPU_TRACE_INTRINSIC}")
 
 if(DEFINED ENV{ASCEND_HOME_PATH})
@@ -106,6 +119,10 @@ foreach(tla_dsl_hivm_lib IN LISTS CATLASS_DSL_HIVM_REQUIRED_LIBS)
   list(APPEND CATLASS_DSL_HIVM_REQUIRED_LIB_FILES
        "${tla_dsl_hivm_archive}")
 endforeach()
+
+# The resolved static link closure of the in-process hivmc entry point is
+# kept in its own file: it is generated data, not CMake logic.
+include("${CMAKE_CURRENT_LIST_DIR}/hivmc_deps.cmake")
 
 set(MLIR_DIR ${_catlass_dsl_ascendnpu_ir_install_dir}/lib/cmake/mlir)
 set(LLVM_DIR ${_catlass_dsl_ascendnpu_ir_install_dir}/lib/cmake/llvm)
@@ -271,13 +288,18 @@ add_subdirectory(tools/tla-compile)
 add_subdirectory(python)
 
 # Convenience target: build all compiler tools.
-add_custom_target(tla-compiler DEPENDS TlaCompile _tla_type_bridge_native)
+add_custom_target(tla-compiler DEPENDS TlaCompile _tla_type_bridge_native _tla_op_profiling)
 
-# Lit regression tests for compiler tools. CATCCOS owns the lit suite when
-# CATLASS is built as a subproject.
+if(CATLASS_DSL_ENABLE_DIST)
+  add_subdirectory(tla_dist)
+  target_link_libraries(TlaCompile PRIVATE TlaDistPasses)
+  target_compile_definitions(TlaCompile PRIVATE CATLASS_DSL_ENABLE_DIST)
+  add_dependencies(tla-compiler _pipeline)
+endif()
+
+# Lit regression tests for compiler tools.
 set(CATLASS_DSL_TLA_COMPILE_TOOL
     "${CMAKE_CURRENT_BINARY_DIR}/tools/tla-compile/TlaCompile")
-if (NOT CATLASS_EMBEDDED_IN_CATCCOS AND
-    EXISTS "${TLA_REPO_ROOT}/tests/lit/CMakeLists.txt")
+if (EXISTS "${TLA_REPO_ROOT}/tests/lit/CMakeLists.txt")
   add_subdirectory(${TLA_REPO_ROOT}/tests/lit ${CMAKE_CURRENT_BINARY_DIR}/tests/lit)
 endif()

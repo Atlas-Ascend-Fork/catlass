@@ -8,7 +8,7 @@ nav_order: 10
 
 ## 快速准备构建环境
 
-可选择下列两种快速准备方式，
+可选择下列两种快速准备方式：
 
 - [Conda 安装](conda.md)：使用仓库的 `environment.yml` 创建开发环境
   - 需手动安装 CANN 和[构建 AscendNPU-IR](ascend_npu_ir.md)
@@ -29,10 +29,12 @@ CATLASS Python 仅支持 Ascend 950PR&950DT系列产品。
 | Ninja | `>=1.12` |
 | clang/lld | `>=10`(推荐 `19.1.7`) |
 | AscendNPU-IR | `stable@693abf31f3d88d13d30d9578fcf6513b90c0ee33` |
+| cann-shmem | `1.9.0.post20261224` |
 | numpy | `>=1.24,<3` |
 | pybind11 | `2.13.6` |
 
 - 若需执行纯Host测试用例，还需安装`pytest`
+- 若需执行lit测试，还需`lit`和与LLVM配套的`FileCheck`。使用Conda时，`environment.yml`会安装`lit`。`FileCheck`随构建AscendNPU-IR所用的LLVM提供。
 - 若需执行端到端测试用例，还需安装`torch`和配套的`torch_npu`，参考[PyTorch Ascend安装部署](https://www.hiascend.com/developer/software/ai-frameworks/pytorch/download)
 
 ## 环境检查

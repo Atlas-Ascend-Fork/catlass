@@ -19,6 +19,15 @@ nav_order: 2
 executor。缓存 / 架构 / IR dump 等非函数参数见
 [环境变量](../../kernel_development/core_concepts/env_vars.md)。
 
+## 本页符号
+
+| 符号 | 说明 |
+|------|------|
+| [`tla.compile`](#tlacompile) | 编译 `@tla.kernel` 函数，返回可调用的 `JitCompiledFunction`。 |
+| [`tla.TlaJitFunction.compile`](#tlatlajitfunctioncompile) | 编译当前 `@tla.kernel` 函数并返回 `JitCompiledFunction`。 |
+| [`tla.JitCompiledFunction.__call__`](#tlajitcompiledfunction__call__) | 在 NPU 上启动已编译 kernel，传入运行时入参与 `block_num`、`stream` 等启动参数。 |
+| [`tla.TlaJitFunction.dump_mlir`](#tlatlajitfunctiondump_mlir) | 返回该 kernel 的 TLA IR（`tlair`）MLIR 文本。 |
+
 ## 编译
 
 生成设备二进制。日常入口是 `tla.compile`；
@@ -48,7 +57,7 @@ tla.compile(func: Any, *args: Any, **kwargs: Any) -> JitCompiledFunction
 
 约束说明：
 
-- 不支持多进程并发调用该接口，该接口仅支持由单个进程调用。多个进程共享缓存目录并并发编译同一 kernel 时，可能破坏编译产物并导致编译失败。
+- 当文件系统支持 `flock` 和文件原子替换时，多个进程可以共享缓存目录并发编译同一 kernel。多个进程同时未命中同一缓存项时，可能各自编译一次。
 - `func` 必须是 `@tla.kernel` 得到的 `TlaJitFunction`，或由 `@tla.jit __call__` 指出其 kernel 的类实例。
 - 从实例读到的 kernel 方法（`实例.kernel`）自带该实例作为 receiver，该实例排在编译类型样本的第 0 位，落进 kernel 的 `self` 参数。
 - 传入类实例时编译其 `@tla.jit __call__` 转发到的 kernel，因此类必须声明该 `__call__`。转发必须是 `self.<kernel>(...)` 形式的纯调用，并按自身参数顺序传参；其它形式的 `@tla.jit __call__` 函数体不支持。
@@ -107,7 +116,7 @@ TlaJitFunction.compile(*, type_args: Sequence[Any] | None = None, **kwargs: Any)
 
 约束说明：
 
-- 不支持多进程并发调用该接口，该接口仅支持由单个进程调用。多个进程共享缓存目录并并发编译同一 kernel 时，可能破坏编译产物并导致编译失败。
+- 当文件系统支持 `flock` 和文件原子替换时，多个进程可以共享缓存目录并发编译同一 kernel。多个进程同时未命中同一缓存项时，可能各自编译一次。
 - `type_args` 只作编译期类型样本，不必绑定 NPU 缓冲（`make_fake_tensor` 合法）。
 - 用 `options="--npu-arch 3510"` 指定芯片名；不支持的取值在编译时报错。
 

@@ -14,6 +14,13 @@ Do not edit manually. Update docstrings/Examples in catlass/core_api.py
 
 Vector compares that produce masks, and masked select.
 
+## Symbols on this page
+
+| Symbol | Description |
+|--------|-------------|
+| [`tla.where`](#tlawhere) | Select between two vectors or predicate masks under a mask, or between two per-thread scalars inside a SIMT region. |
+| [`tla.cmp`](#tlacmp) | Compare operands element by element and return a `MaskSSA`. |
+
 ## `tla.where`
 
 **Source:** [`catlass.core_api.where`](../../../../../catlass/core_api.py)
@@ -37,6 +44,7 @@ Parameters:
 
 Constraints:
 
+- In SIMD mode, two matching 64-lane double-VL `Int64` or `UInt64` vectors can be selected with a 64-lane `MaskSSA`. True lanes take values from `x` and false lanes from `y`.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`; SIMD arms must belong to the same category.
 - MaskSSA arms and their selector must have exactly the same type.
@@ -63,7 +71,7 @@ with tla.vec.func(mode="simd"):
 
 Description:
 
-Element-wise compare; returns a MaskSSA.
+Compare operands element by element and return a `MaskSSA`.
 
 Prototype:
 
@@ -86,18 +94,23 @@ Parameters:
   | `eq` | Equal |
   | `ne` | Not equal |
 
-- `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
+- `mask` (`MaskSSA | None`): Execution mask. Enabled lanes are compared and disabled lanes return false.
+  Optional, default `None`, which enables all lanes.
 
 Constraints:
 
-- Must be called inside a `@tla.kernel`-decorated kernel function.
-- Must be called inside `tla.vec.func()`; `mode` must be a supported compare mnemonic.
-- Element type must be one of f16/bf16/f32, i8/i16/i32/i64, or u8/u16/u32/u64.
-  Vector-vector and vector-scalar compares use the same element-type set.
+- Call inside a SIMD vector region of a `@tla.kernel`-decorated function.
+- Single-VL vector-vector and vector-scalar comparisons support f16/bf16/f32,
+  i8/i16/i32/i64, and u8/u16/u32/u64.
+- For double-VL comparison, the left operand is a `VectorSSA[dtype, 2]` with
+  element type `tla.Int64` or `tla.UInt64`. The right operand can be a matching
+  double-VL vector, a scalar of the same element type, or an integer literal
+  within that type's range. The result and any explicit execution mask have 64 lanes.
 
 Example:
 
 ```python
-with tla.vec.func(mode="simd"):
+with tla.vec.func():
     m = tla.cmp(x_reg, y_reg, mode="lt")
+    matches = tla.cmp(lhs_vlx2, rhs_vlx2, mode="lt", mask=active)
 ```

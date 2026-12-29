@@ -106,6 +106,7 @@ macro(add_kernel)
 
                 set(_JIT_INCLUDE_DIRS
                     "${CATLASS_INCLUDE_DIR}"
+                    "${CATLASS_DIR}"
                     "${CMAKE_CURRENT_SOURCE_DIR}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/.."
                     "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
@@ -335,11 +336,19 @@ add_subdirectory(81_ascend950_rain_fusion_attention)
 add_subdirectory(82_ascend950_basic_syrk)
 add_subdirectory(83_ascend950_hstu_infer)
 add_subdirectory(84_ascend950_syrk)
+add_subdirectory(90_matmul_layer_norm_matmul)
 add_subdirectory(87_fag_tla)
+add_subdirectory(106_ascend950_conv3d)
+
 add_subdirectory(88_ascend950_bmm_broadcast)
 add_subdirectory(88_ascend950_matmul_permute)
 add_subdirectory(89_ascend950_hif8_quant_batch_matmul)
-
+add_subdirectory(109_ascend950_conv3d_wgrad)
+add_subdirectory(110_ascend950_conv2d_wgrad)
+add_subdirectory(104_ascend950_hstu_backward)
+add_subdirectory(105_ascend950_fmha_backward)
+add_subdirectory(107_ascend950_mla)
+add_subdirectory(108_ascend950_mamba_ssd)
 # Dgrad reuses the Conv3D components introduced by PR #1649.
 # Requires the Conv3D device components from PR #1878.
 add_subdirectory(111_ascend950_conv3d_dgrad)

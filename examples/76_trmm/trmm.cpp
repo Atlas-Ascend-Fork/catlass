@@ -32,10 +32,39 @@
 #include "helper.hpp"
 
 #include <vector>
+#include <cerrno>
+#include <cstdlib>
+#include <cmath>
 
 using namespace Catlass;
 
-using Options = TrmmOptions;
+struct Options : TrmmOptions {
+    int Parse(int argc, const char** argv)
+    {
+        if (TrmmOptions::Parse(argc, argv) != 0) {
+            return -1;
+        }
+        for (int i = 1; i <= 6; ++i) {
+            char* end = nullptr;
+            errno = 0;
+            long long value = std::strtoll(argv[i], &end, 10);
+            long long maximum = i <= 2 ? 4294967295LL : (i == 6 ? 0 : 1);
+            long long minimum = i <= 2 ? 1 : 0;
+            if (errno != 0 || end == argv[i] || *end != '\0' || value < minimum || value > maximum) {
+                std::cerr << "Invalid TRMM dimension or enum at argument " << i << std::endl;
+                return -1;
+            }
+        }
+        char* end = nullptr;
+        errno = 0;
+        alpha = std::strtof(argv[7], &end);
+        if (errno != 0 || end == argv[7] || *end != '\0' || !std::isfinite(alpha)) {
+            std::cerr << "alpha must be a finite float." << std::endl;
+            return -1;
+        }
+        return 0;
+    }
+};
 
 // Tile/Swizzle configurations matching TRMM delivery package
 using TrmmDefaultL1 = tla::tuple<tla::C<128>, tla::C<128>, tla::C<256>>;
@@ -106,7 +135,7 @@ static TileVariant SelectTileVariant(uint32_t side, uint32_t uplo, uint32_t tran
 template <class LayoutTagA, class LayoutTagB, class L1TileShape, class L0TileShape, class BlockScheduler>
 static bool RunTrmmDispatch(
     GemmCoord problemShape, uint8_t* deviceA, uint8_t* deviceB, uint8_t* deviceC, uint32_t side, uint32_t uplo,
-    uint32_t trans, float alpha, aclrtStream stream, uint32_t aicCoreNum)
+    uint32_t trans, float alpha, aclrtStream stream, uint32_t aicCoreNum, uint64_t hardwareSyncAddr)
 {
     using ElementA = float;
     using ElementB = float;
@@ -149,7 +178,7 @@ static bool RunTrmmDispatch(
         }
         return false;
     }
-    trmmOp(stream, aicCoreNum);
+    trmmOp(stream, aicCoreNum, hardwareSyncAddr);
     ACL_CHECK(aclrtSynchronizeStream(stream));
 
     if (sizeWorkspace > 0) {
@@ -160,9 +189,9 @@ static bool RunTrmmDispatch(
 
 #define TRMM_DISPATCH(LayoutA_t, LayoutB_t, L1_t, L0_t, Swizzle_t)                    \
     dispatchSucceeded = RunTrmmDispatch<LayoutA_t, LayoutB_t, L1_t, L0_t, Swizzle_t>( \
-        problemShape, deviceA, deviceB, deviceC, side, uplo, trans, kernelAlpha, stream, aicCoreNum)
+        problemShape, deviceA, deviceB, deviceC, side, uplo, trans, kernelAlpha, stream, aicCoreNum, hardwareSyncAddr)
 
-static void Run(const Options& options)
+static bool Run(const Options& options)
 {
     aclrtStream stream{nullptr};
 
@@ -178,28 +207,6 @@ static void Run(const Options& options)
     uint32_t trans = options.trans;
     uint32_t diag = options.diag;
     float alpha = options.alpha;
-
-    if (m == 0 || n == 0) {
-        std::cerr << "[ERROR] Dimensions M and N must be greater than 0." << std::endl;
-        return;
-    }
-    if (side > 1) {
-        std::cerr << "[ERROR] Invalid side: " << side << ". Must be 0 (left) or 1 (right)." << std::endl;
-        return;
-    }
-    if (uplo > 1) {
-        std::cerr << "[ERROR] Invalid uplo: " << uplo << ". Must be 0 (lower) or 1 (upper)." << std::endl;
-        return;
-    }
-    if (trans > 1) {
-        std::cerr << "[ERROR] Invalid trans: " << trans << ". Must be 0 (non-transpose) or 1 (transpose)." << std::endl;
-        return;
-    }
-    if (diag != 0) {
-        std::cerr << "[ERROR] Invalid diag: " << diag << ". This example currently supports only 0 (non-unit)."
-                  << std::endl;
-        return;
-    }
 
     size_t lenA = static_cast<size_t>(m) * k;
     size_t lenB = static_cast<size_t>(k) * n;
@@ -248,13 +255,18 @@ static void Run(const Options& options)
     ACL_CHECK(aclrtMalloc(reinterpret_cast<void**>(&deviceC), sizeC, ACL_MEM_MALLOC_HUGE_FIRST));
 
     auto aicCoreNum = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    void* syncBasePtr = nullptr;
+    aclError syncErr = aclrtGetHardwareSyncAddr(&syncBasePtr);
+    uint64_t hardwareSyncAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(syncBasePtr));
 
     GemmCoord problemShape{m, n, k};
     TileVariant tileVariant = SelectTileVariant(side, uplo, trans, m, n);
     bool dispatchSucceeded = false;
 
     // Dispatch matching TRMM TilingKey logic
-    if (trans == 0) {
+    if (syncErr != ACL_ERROR_NONE) {
+        std::cerr << "aclrtGetHardwareSyncAddr failed with ACL error " << syncErr << std::endl;
+    } else if (trans == 0) {
         // === layout = Row/Row (trans=0) ===
         switch (tileVariant) {
             case TileVariant::TILE_DEFAULT:
@@ -335,7 +347,7 @@ static void Run(const Options& options)
         ACL_CHECK(aclrtDestroyStream(stream));
         ACL_CHECK(aclrtResetDevice(options.deviceId));
         ACL_CHECK(aclFinalize());
-        return;
+        return false;
     }
 
     std::vector<float> hostC(lenC);
@@ -374,6 +386,7 @@ static void Run(const Options& options)
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(options.deviceId));
     ACL_CHECK(aclFinalize());
+    return errorIndices.empty();
 }
 
 int main(int argc, const char** argv)
@@ -382,6 +395,5 @@ int main(int argc, const char** argv)
     if (options.Parse(argc, argv) != 0) {
         return -1;
     }
-    Run(options);
-    return 0;
+    return Run(options) ? 0 : -1;
 }

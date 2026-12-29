@@ -36,6 +36,23 @@ Do not regenerate this file from a glossary.
   （由 `as_numeric` 或具体类型如 `tla.Int32(...)` 得到）。普通 Python
   `int` / `float` / `bool` 无法作为运行时状态跨过上述控制流。
 
+## 本页符号
+
+| 符号 | 说明 |
+|------|------|
+| [`tla.cast`](#tlacast) | 由 `obj` 构造类型为 `type_` 的具体 `Numeric`。 |
+| [`tla.Numeric.to`](#tlanumericto) | 将 CATLASS Python 的 `Numeric` 转换为 `dtype` 指定的类型。 |
+| [`tla.Numeric.bitcast`](#tlanumericbitcast) | 将标量 `Numeric` 的位型重新解释为**相同位宽**的另一种具体类型（不做数值转换）。 |
+| [`tla.as_numeric`](#tlaas_numeric) | 将 Python 标量转换为 CATLASS Python 的 `Numeric`。 |
+| [`tla.Integer.__invert__`](#tlainteger__invert__) | 整数 `Numeric` 的按位取反：写 `~Integer`。 |
+| [`tla.Float.sqrt`](#tlafloatsqrt) | 标量浮点的平方根。 |
+| [`tla.Float.floor`](#tlafloatfloor) | 标量浮点向负无穷取整。 |
+| [`tla.Float.trunc`](#tlafloattrunc) | 标量浮点向零取整。 |
+| [`tla.Float.roundeven`](#tlafloatroundeven) | 标量浮点就近取整到最近整数，中点取偶。 |
+| [`tla.Float.round`](#tlafloatround) | 标量浮点就近取整到最近整数，中点远离零。 |
+| [`tla.ceil_div`](#tlaceil_div) | 将两个整数相除并向上取整。 |
+| [`tla.fast_div_get_divisor`](#tlafast_div_get_divisor) | 为固定除数 `divisor` 预计算无符号快速除法所需的 `FastDivDivisor`。 |
+
 ## `tla.cast`
 
 **源码：** [`catlass.base_dsl.typing.cast`](../../../../catlass/base_dsl/typing.py)
@@ -264,6 +281,183 @@ tla.Float.sqrt() -> 'Float'
 def kernel() -> None:
     r = tla.Float32(4.0).sqrt()
     tla.make_coord(r.to(tla.Int32), 0)
+```
+
+---
+
+## `tla.Float.floor`
+
+**源码：** [`catlass.base_dsl.typing.Float.floor`](../../../../catlass/base_dsl/typing.py)
+
+功能说明：
+
+标量浮点向负无穷取整。
+
+函数原型：
+
+```python
+tla.Float.floor() -> 'Float'
+```
+
+参数说明：
+
+- （除 `self` 外无额外参数）
+
+约束说明：
+
+- 须在 `@tla.kernel` 函数体内调用。
+- 运行时标量仅支持在 `tla.vec.func(mode="simt")` 内调用（f16/f32/bf16）；
+  在该区域外调用抛 `TypeError`。
+- f16/f32/bf16 浮点常量先转换为声明的元素类型，再用 Python `math.floor()` 取整；
+  NaN 与 ±Inf 原样返回，`-0.0` 返回 `+0.0`。
+- 其他浮点类型（如 `Float64`）无论运行时标量还是常量都抛 `TypeError`。
+
+调用示例：
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=64):
+    tid, _, _ = tla.arch.thread_idx()
+    out[tid] = tla.Float32(-1.5).floor()
+```
+
+---
+
+## `tla.Float.trunc`
+
+**源码：** [`catlass.base_dsl.typing.Float.trunc`](../../../../catlass/base_dsl/typing.py)
+
+功能说明：
+
+标量浮点向零取整。
+
+与 `tla.math.trunc` 为同一操作（也可通过 `tla.trunc` 调用；两者是同一个函数对象），作用于标量值。
+
+函数原型：
+
+```python
+tla.Float.trunc() -> 'Float'
+```
+
+参数说明：
+
+- （除 `self` 外无额外参数）
+
+约束说明：
+
+- 运行时值须在 `@tla.kernel` 函数体内调用。
+- 仅支持 `Float16`、`Float32` 和 `BFloat16`；其他浮点类型抛 `TypeError`。
+- 运行时形态仅支持在 `tla.vec.func(mode="simt")` 内调用；SIMT 区域外调用会被拒绝：
+  直接调用抛 `TypeError`，编译 kernel 时报告为 `UnsupportedExecutionLowering`。
+- 浮点常量在编译期折叠：先按声明类型的精度物化（`BFloat16(1.999)`
+  视为 `2.0`），再向零取整；`1.7` 折叠为 `1.0`，`-1.3` 为 `-1.0`，
+  `0.25` 与 `-0.25` 为 `0.0`。结果为零时为 `+0.0`，因此 `-0.0` 与 `-0.5`
+  折叠为 `+0.0`。NaN 返回 NaN，`+Inf` 返回 `+Inf`，`-Inf` 返回 `-Inf`。
+  常量折叠按默认非饱和口径处理特殊值，不模拟运行时全局浮点饱和设置；
+  全局浮点饱和仅作用于运行时值。
+- 对运行时值，取整结果为零时为 `+0.0`。f32 的 NaN、`+Inf`、`-Inf` 保持不变；
+  f16/bf16 跟随全局浮点饱和设置：启用饱和时 NaN 返回 `0`，`+Inf` 返回最大有限值，
+  `-Inf` 返回绝对值最大的负有限值；未启用饱和（默认）时 NaN 返回 NaN，
+  `+Inf` 返回 `+Inf`，`-Inf` 返回 `-Inf`。
+
+调用示例：
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=64):
+    tid, _, _ = tla.arch.thread_idx()
+    out[tid] = tla.Float32(1.7).trunc()
+```
+
+---
+
+## `tla.Float.roundeven`
+
+**源码：** [`catlass.base_dsl.typing.Float.roundeven`](../../../../catlass/base_dsl/typing.py)
+
+功能说明：
+
+标量浮点就近取整到最近整数，中点取偶。
+
+与 `tla.math.roundeven` 为同一操作（也可通过 `tla.roundeven` 调用；两者是同一个函数对象），作用于标量值。
+
+函数原型：
+
+```python
+tla.Float.roundeven() -> 'Float'
+```
+
+参数说明：
+
+- （除 `self` 外无额外参数）
+
+约束说明：
+
+- 运行时值须在 `@tla.kernel` 函数体内调用。
+- 仅支持 `Float16`、`Float32` 和 `BFloat16`；其他浮点类型抛 `TypeError`。
+- 运行时形态仅支持在 `tla.vec.func(mode="simt")` 内调用；SIMT 区域外调用会被拒绝：
+  直接调用抛 `TypeError`，编译 kernel 时报告为 `UnsupportedExecutionLowering`。
+- 浮点常量在编译期折叠：先按声明类型的精度物化（`Float16(1.4999)`
+  视为 `1.5`），再按中点取偶取整；结果为零时为 `+0.0`，因此
+  `-0.0` 与 `-0.5` 折叠为 `+0.0`；NaN 返回 NaN，`+Inf` 返回 `+Inf`，
+  `-Inf` 返回 `-Inf`。常量折叠按默认非饱和口径处理特殊值，不模拟运行时
+  全局浮点饱和设置；全局浮点饱和仅作用于运行时值。
+- 对运行时值，取整结果为零时为 `+0.0`。f32 的 NaN、`+Inf`、`-Inf` 保持不变；
+  f16/bf16 跟随全局浮点饱和设置：启用饱和时 NaN 返回 `0`，`+Inf` 返回最大有限值，
+  `-Inf` 返回绝对值最大的负有限值；未启用饱和（默认）时 NaN 返回 NaN，
+  `+Inf` 返回 `+Inf`，`-Inf` 返回 `-Inf`。
+
+调用示例：
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=64):
+    tid, _, _ = tla.arch.thread_idx()
+    out[tid] = tla.Float32(1.5).roundeven()
+```
+
+---
+
+## `tla.Float.round`
+
+**源码：** [`catlass.base_dsl.typing.Float.round`](../../../../catlass/base_dsl/typing.py)
+
+功能说明：
+
+标量浮点就近取整到最近整数，中点远离零。
+
+与 `tla.math.round` 为同一操作（也可通过 `tla.round` 调用；两者是同一个函数对象），作用于标量值。
+
+函数原型：
+
+```python
+tla.Float.round() -> 'Float'
+```
+
+参数说明：
+
+- （除 `self` 外无额外参数）
+
+约束说明：
+
+- 运行时值须在 `@tla.kernel` 函数体内调用。
+- 仅支持 `Float16`、`Float32` 和 `BFloat16`；其他浮点类型抛 `TypeError`。
+- 运行时形态仅支持在 `tla.vec.func(mode="simt")` 内调用；SIMT 区域外调用会被拒绝：
+  直接调用抛 `TypeError`，编译 kernel 时报告为 `UnsupportedExecutionLowering`。
+- 浮点常量在编译期折叠：先按声明类型的精度物化（`Float16(0.4999)`
+  视为 `0.5`），再按中点远离零取整（`0.5` 得 `1`，`-0.5` 得 `-1`，
+  `2.5` 得 `3`，`-2.5` 得 `-3`）；结果为零时为 `+0.0`，因此
+  `-0.0` 与 `-0.4` 折叠为 `+0.0`；NaN 返回 NaN，`+Inf` 返回 `+Inf`，
+  `-Inf` 返回 `-Inf`。常量折叠按默认非饱和口径处理特殊值，不模拟运行时全局浮点饱和设置；
+  全局浮点饱和仅作用于运行时值。
+- 对运行时值，取整结果为零时为 `+0.0`。f32 的 NaN、`+Inf`、`-Inf` 保持不变；
+  f16/bf16 跟随全局浮点饱和设置：启用饱和时 NaN 返回 `0`，
+  `+Inf` 返回最大有限值，`-Inf` 返回绝对值最大的负有限值；未启用饱和（默认）时
+  NaN 返回 NaN，`+Inf` 返回 `+Inf`，`-Inf` 返回 `-Inf`。
+
+调用示例：
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=64):
+    tid, _, _ = tla.arch.thread_idx()
+    out[tid] = tla.Float32(0.5).round()
 ```
 
 ---

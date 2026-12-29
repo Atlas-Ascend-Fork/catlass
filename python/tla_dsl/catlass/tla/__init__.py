@@ -39,6 +39,13 @@ from .tensor import (
     normalize_tile_view_coord as normalize_tile_view_coord,
     scale_tile_coord_by_shape as scale_tile_coord_by_shape,
 )
+from .tensor_direction import (
+    InOut as InOut,
+    Input as Input,
+    Output as Output,
+    TlaTensorDirection as TlaTensorDirection,
+    Workspace as Workspace,
+)
 from .typing import Tensor as Tensor, TypedTensor as TypedTensor
 
 sys.modules[f"{__name__}.params"] = params
@@ -48,10 +55,16 @@ _EXPLICIT_EXPORTS = (
     "ceil_div",
     "Tensor",
     "TypedTensor",
+    "TlaTensorDirection",
+    "Input",
+    "Output",
+    "InOut",
+    "Workspace",
     "DlpackBridgeError",
     "export_dlpack_capsule",
     "from_dlpack",
     "make_fake_tensor",
+    "make_rmem_tensor",
     "lower_copy",
     "normalize_tile_view_coord",
     "scale_tile_coord_by_shape",
@@ -107,6 +120,8 @@ _PARENT_EXPORTS = (
     "UInt64",
     "Float32",
     "Float64",
+    "ComplexFloat16",
+    "ComplexFloat32",
     "Float16",
     "BFloat16",
     "Float8E4M3FN",
@@ -120,6 +135,7 @@ _PARENT_EXPORTS = (
     "utils",
     "pipes",
     "arch",
+    "math",
     "fp16",
     "bf16",
     "fp32",
@@ -127,6 +143,7 @@ _PARENT_EXPORTS = (
     "types",
     "core",
     "ReductionOp",
+    "GatherMode",
     "ReduceMode",
     "PASSES",
     "__version__",
@@ -199,6 +216,8 @@ def __getattr__(name: str) -> Any:
         "UInt64",
         "Float32",
         "Float64",
+        "ComplexFloat16",
+        "ComplexFloat32",
         "Float16",
         "BFloat16",
         "Float8E4M3FN",
@@ -229,6 +248,10 @@ def __getattr__(name: str) -> Any:
         from ..core_api import ReductionOp
 
         value = ReductionOp
+    elif name == "GatherMode":
+        from ..params import GatherMode
+
+        value = GatherMode
     elif name == "ReduceMode":
         from ..params import ReduceMode
 

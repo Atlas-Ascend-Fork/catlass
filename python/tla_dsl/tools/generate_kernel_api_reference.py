@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 
@@ -32,6 +33,7 @@ from common import (
     PACKAGE_ROOT,
     ParamInfo,
     const_str,
+    MissingAPIDocError,
     directory_path,
     function_entry,
     has_dsl_user_op,
@@ -131,7 +133,10 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
     ),
     (
         "Data Movement",
-        "Tensor copies between on-chip and global memory, and UB register load/store.",
+        "Tensor copies between on-chip and global memory, and UB register "
+        "load/store. The route reference is maintained by hand under "
+        "[Data Movement](language/data_movement/index.md), in Chinese and English. "
+        "Do not treat the `Directory: Data Movement` docstring as that reference.",
     ),
     ("Matrix Compute", "Cube-side matrix multiply-accumulate (`tla.mmad`)."),
     (
@@ -139,15 +144,19 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
         "The default vector execution mode, entered with "
         '`tla.vec.func(mode="simd")`. The body operates on whole vector '
         "registers: data is staged into UB, viewed as tiles, loaded into "
-        "`VectorSSA` values, and every op covers a full register under an "
-        "optional lane mask. This is the path for regular, dense work, and the "
-        "one every op below belongs to.\n"
+        "`VectorSSA` values, and operated on under an optional lane mask. "
+        "This is the path for regular, dense work, and the one every op below belongs to. "
+        "See [RegTensor](../kernel_development/core_concepts/reg_tensor.md) for the register layout.\n"
         "\n"
         "Several entries here also have a per-thread form, used when the "
         'enclosing region is `tla.vec.func(mode="simt")`; each says so under '
         "`Constraints:`, and **SIMT Vector Compute** documents that mode.",
     ),
-    ("SIMD Vector Compute / Mask Compute", "Mask creation and tail-mask updates."),
+    (
+        "SIMD Vector Compute / Mask Compute",
+        "Mask creation and tail-mask updates. A complex mask lane applies to both components of one complex element. "
+        "[Complex register layout](../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)",
+    ),
     (
         "SIMD Vector Compute / Basic Arithmetic",
         "Element-wise arithmetic and unary math ops. `VectorSSA` overloads "
@@ -232,8 +241,13 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
         "- Tensor pointers `tensor.ptr` (raw storage base) and "
         "`tensor.ptr_with_coord` (view-start address), with element offset "
         "arithmetic -- see **Pointer Access** below.\n"
-        "- Atomic add on a `gm` or `ub` element "
-        "(`tla.arch.atomic_add(ptr, value)`) -- see "
+        "- Atomic add, subtract, maximum, compare-and-swap, bitwise-or and "
+        "exchange on a `gm` or `ub` element (`tla.arch.atomic_add(ptr, value)`, "
+        "`tla.arch.atomic_sub(ptr, value)`, "
+        "`tla.arch.atomic_max(ptr, value)`, "
+        "`tla.arch.atomic_cas(ptr, compare, value)`, "
+        "`tla.arch.atomic_or(ptr, value)`, "
+        "`tla.arch.atomic_exch(ptr, value)`) -- see "
         "**System Variable Access**.\n"
         "- Scalar arithmetic, comparison, selection and conversion on "
         "`Numeric` values, each emitting its per-thread op -- see **Basic "
@@ -263,7 +277,12 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
         "capture only scalar runtime values and tensor pointers. Stage "
         "data before the region, or "
         "let each thread address global memory directly.\n"
-        "- `tla.local_mem_bar`, `tla.data_sync_barrier` and `tla.pipe_barrier`.\n"
+        "- `tla.local_mem_bar`, `tla.data_sync_barrier`, `tla.pipe_barrier` and `tla.nop`.\n"
+        "- `tla.arch.atomic_min`: scalar PIPE_S atomic. "
+        "Use `tla.vector()` or `tla.cube()` in MIX kernels. Only non-MIX kernels "
+        "allow top-level calls. Calls inside `tla.vec.func` are rejected, "
+        "including `mode=\"simt\"`. "
+        "See **System Variable Access**.\n"
         "- `while` loops, in any `tla.vec.func`; carry the iteration through "
         "`tla.range` instead.\n"
         "- A nested `tla.vec.func`.",
@@ -274,9 +293,11 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
         "`value = tensor[i]` and `tensor[i] = value`, which emit the "
         "per-thread `tla.simt_load` / `tla.simt_store`. The layout must be "
         "`RowMajor`, `ColumnMajor` or `VectorLayout`, the logical rank 1 or 2, and sub-byte "
-        "element types other than `Bool` are not supported. Both are "
-        "documented as `tensor[i]` / `tensor[i] = value` under "
-        "**Data Movement**.\n"
+        "element types other than `Bool` are not supported. `rmem` tensors "
+        "use the same element access. Both are documented as `tensor[i]` / "
+        "`tensor[i] = value` in "
+        "[scalar read](language/data_movement/scalar_get.md) and "
+        "[scalar write](language/data_movement/scalar_set.md).\n"
         "\n"
         "```python\n"
         'with tla.vec.func(mode="simt", thread_block_dim=256):\n'
@@ -337,14 +358,41 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
         "Arithmetic and unary math on `Numeric` values keep their SIMD "
         "spelling inside a SIMT region but emit the per-thread op: `+` / `-` / "
         "`*` / `/` become `tla.simt_add` / `simt_sub` / `simt_mul` / "
-        "`simt_div`, and `tla.exp` / `log` / `abs` / `sqrt` / `max` / `min` "
-        "become their `simt_` forms. The entries are shared with **SIMD "
+        "`simt_div`, and `tla.exp` / `log` / `abs` / `sqrt` / `floor` / "
+        "`tla.math.trunc` / `tla.math.roundeven` / `tla.math.round` / `max` / `min` become their `simt_` forms. "
+        "`tla.math.ceil` and its alias `tla.ceil` both emit `tla.simt_ceil`. "
+        "`tla.math.round` and its alias `tla.round` both emit `tla.simt_round`. "
+        "The entries are shared with **SIMD "
         "Vector Compute / Basic Arithmetic**, where each one states its SIMT "
         "form under `Constraints:`.\n"
         "\n"
-        "`tla.exp` and `tla.log` are available *only* in this mode: the "
-        "core's own scalar unit has neither, so the scalar form is rejected "
-        "outside a SIMT region.\n"
+        "The scalar forms of `tla.exp`, `tla.log`, `tla.math.floor` (alias "
+        "`tla.floor`), `tla.math.ceil` (alias `tla.ceil`), `tla.math.trunc` "
+        "(alias `tla.trunc`), `tla.math.roundeven` (alias `tla.roundeven`), "
+        "`tla.math.round` (alias `tla.round`), `tla.math.log1p`, and "
+        "`tla.math.rsqrt` are only supported inside "
+        "`tla.vec.func(mode=\"simt\")`. "
+        "`tla.math.sin`, `tla.math.cos`, `tla.math.tan`, `tla.math.asin`, "
+        "`tla.math.acos`, `tla.math.atan`, `tla.math.sinh`, `tla.math.cosh`, "
+        "and `tla.math.tanh` also require a SIMT region.\n"
+        "\n"
+        "`tla.math.erfc`, `tla.math.erfinv`, and `tla.math.expm1` require a SIMT region "
+        "and take and return a `Float32` scalar per thread.\n"
+        "\n"
+        "`tla.math.signbit` (compatibility alias `tla.signbit`) requires a SIMT region, "
+        "takes a `Float32` scalar per thread, and returns an `Int32` sign bit.\n"
+        "\n"
+        "[`tla.math.fma`](language/simd/arithmetic.md#tlamathfma) computes a fused multiply-add "
+        "on three scalars of the same type (f16, bf16 or f32) and returns that type. "
+        "[`tla.math.rem`](language/simd/arithmetic.md#tlamathrem) computes an f32 remainder with the sign "
+        "of the dividend. Both require a SIMT region. "
+        "Their top-level aliases are `tla.fma` and `tla.rem`, respectively.\n"
+        "\n"
+        "The scalar forms of [`tla.math.log2`](language/simd/arithmetic.md#tlamathlog2) and "
+        "[`tla.math.log10`](language/simd/arithmetic.md#tlamathlog10) require a SIMT region. "
+        "They accept f16, bf16 or f32 and return the same type. "
+        "Omit `mask` and use the default `mode`. "
+        "The compatibility aliases are `tla.log2` and `tla.log10`, respectively.\n"
         "\n"
         "```python\n"
         'with tla.vec.func(mode="simt", thread_block_dim=256):\n'
@@ -355,10 +403,12 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
     ),
     (
         "SIMT Vector Compute / Compare and Select",
-        "The comparisons emit `tla.simt_cmp` and produce a `Bool`, not a "
-        "`MaskSSA`; `tla.where` on a `Bool` condition emits the per-thread "
-        "`tla.simt_where`. The entries are shared with **SIMD Vector Compute "
-        "/ Compare and Select**.\n"
+        "Scalar comparisons emit `tla.simt_cmp` and return a `Bool`. Passing that "
+        "`Bool` to `tla.where` emits `tla.simt_where`. See **SIMD Vector Compute "
+        "/ Compare and Select** for the shared selection API.\n"
+        "\n"
+        "`tla.math.isnan`, `tla.math.isinf` and `tla.math.isfinite` each test a "
+        "floating-point scalar and return a `Bool` for each thread.\n"
         "\n"
         "```python\n"
         'with tla.vec.func(mode="simt", thread_block_dim=256):\n'
@@ -405,6 +455,8 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
         "| `tla.arch.VectorLayout` | Rank-1 contiguous run |\n"
         "| `tla.arch.zN` | Fractal zN (Cube A/B staging) |\n"
         "| `tla.arch.nZ` | Fractal nZ |\n"
+        "| `tla.arch.zNSmallC0` | Compact L1 rows for a row-major GM source |\n"
+        "| `tla.arch.nZSmallC0` | Compact L1 columns for a column-major GM source |\n"
         "| `tla.arch.L0Clayout` | L0C accumulator layout |\n"
         "| `tla.arch.zNUnAlign` | zN without M-axis fractal blocking |\n"
         "| `tla.arch.zZMxScale` | On-chip MX scale for L0A |\n"
@@ -428,14 +480,14 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
     (
         "System Variable Access / Vector Length",
         "Pass `tla.arch.VLx2` as `length=` to select two vector lengths "
-        "(`RegTraitNumTwo`) for `Int64` or `UInt64` in SIMD. "
+        "(`RegTraitNumTwo`) for `Int64`, `UInt64`, `ComplexFloat16`, or `ComplexFloat32` in SIMD. "
         "`tla.params.NormalLoadParams` uses it to load a `VectorSSA[dtype, 2]`. "
-        "`tla.create_mask` and `tla.update_mask` "
-        "use it to produce a 64-lane `MaskSSA`.\n"
+        "`tla.create_mask` and `tla.update_mask` produce a 128-lane `MaskSSA` for `ComplexFloat16` "
+        "and a 64-lane `MaskSSA` for `Int64`, `UInt64`, or `ComplexFloat32`. "
+        "[Complex register layout](../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)\n"
         "\n"
-        "Double-VL SIMD is not recommended with CANN toolkit 9.2.0. Use `length=None` "
-        "and single-VL `VectorSSA` values. A SIMD loop that performs two "
-        "aligned double-VL loads before a runtime conditional can fail on "
+        "Use `length=None` and single-VL `VectorSSA` values for integer SIMD with CANN toolkit 9.2.0. "
+        "A SIMD loop that performs two aligned double-VL integer loads before a runtime conditional can fail on "
         "BiSheng build `20261015_201912253` when the branches select between "
         "the loaded values or store them separately. The device compiler "
         "reports `Unsupported Inst must be hoisted`. The `timestamp` field "
@@ -500,6 +552,8 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
         "| `tla.AddressSpace.ub` | UB |\n"
         "| `tla.AddressSpace.biasbuf` | Bias table (C2) for `mmad` / `mmad_mx` "
         "`bias` |\n"
+        "| `tla.AddressSpace.ssbuf` | "
+        "[Scalar handoff storage for Ascend 950 C1V2 MIX kernels](language/resources.md#tlaallocate) |\n"
         "\n"
         "Constraints:\n"
         "\n"
@@ -556,7 +610,7 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
     ("Resource Management", "On-chip scratch allocation via `allocate`."),
     (
         "Debug APIs",
-        "In-kernel scalar / tensor debug printing and exception termination.",
+        "Print scalars and tensors, terminate a kernel with an exception, collect profiling data, or trace intervals on a pipeline.",
     ),
     (
         "Scopes and Control Flow",
@@ -582,7 +636,7 @@ KERNEL_DISPLAY_NAMES: dict[str, str] = {
 }
 
 
-_MAKE_UNARY_HELPERS = frozenset({"_make_unary_op", "_make_scalar_aware_unary_op"})
+_MAKE_UNARY_HELPERS = frozenset({"_make_unary_op", "_make_scalar_aware_unary_op", "_make_simt_helper_unary_op"})
 
 
 def _unary_op_template(tree: ast.Module) -> APIEntry | None:
@@ -693,6 +747,10 @@ def _collect_unary_aliases(tree: ast.Module, exported: set[str], template: APIEn
                 ParamInfo("mask", "MaskSSA | None", "keyword_only", "None"),
             ]
             returns = "VectorSSA | Numeric"
+        elif value.func.id == "_make_simt_helper_unary_op":
+            # SIMT-only scalar operations accept a single operand.
+            params = [ParamInfo("operand", "Numeric", "positional", None)]
+            returns = "Numeric"
         entries[name] = APIEntry(
             name=name,
             qualified_name=f"catlass.core_api.{name}",
@@ -748,8 +806,8 @@ def _collect_scalar_aware_binary_aliases(tree: ast.Module, exported: set[str]) -
 # same source of truth the runtime uses.
 
 
-def _arch_set_bindings(tree: ast.Module) -> dict[str, str]:
-    """Map ``arch._set("public", func)`` to ``{func_name: "arch.public"}``."""
+def _namespace_set_bindings(tree: ast.Module, variable: str, public_prefix: str) -> dict[str, str]:
+    """Map ``<variable>._set("public", func)`` to ``{func_name: "<public_prefix>.public"}``."""
     bindings: dict[str, str] = {}
     for node in tree.body:
         if not isinstance(node, ast.Expr):
@@ -760,7 +818,7 @@ def _arch_set_bindings(tree: ast.Module) -> dict[str, str]:
             and isinstance(call.func, ast.Attribute)
             and call.func.attr == "_set"
             and isinstance(call.func.value, ast.Name)
-            and call.func.value.id == "arch"
+            and call.func.value.id == variable
             and len(call.args) == 2
         ):
             continue
@@ -768,8 +826,13 @@ def _arch_set_bindings(tree: ast.Module) -> dict[str, str]:
         public_name = const_str(public)
         if public_name is None or not isinstance(target, ast.Name):
             continue
-        bindings[target.id] = f"arch.{public_name}"
+        bindings[target.id] = f"{public_prefix}.{public_name}"
     return bindings
+
+
+def _arch_set_bindings(tree: ast.Module) -> dict[str, str]:
+    """Map ``arch._set("public", func)`` to ``{func_name: "arch.public"}``."""
+    return _namespace_set_bindings(tree, "arch", "arch")
 
 
 def _collect_arch_documented_functions(tree: ast.Module) -> dict[str, APIEntry]:
@@ -793,6 +856,36 @@ def _collect_arch_documented_functions(tree: ast.Module) -> dict[str, APIEntry]:
             qualified_name=f"{CORE_API_QUALNAME_PREFIX}{node.name}",
         )
     return entries
+
+
+def _apply_math_namespace_bindings(tree: ast.Module, entries: dict[str, APIEntry]) -> None:
+    """Document ``_math_namespace._set`` aliases (e.g. ``math.floor``) once.
+
+    The bound target is a core API entry that already carries the full
+    ``Directory:`` docstring, so reuse its signature and docstring and change
+    only the public spelling. The namespace spelling replaces the legacy
+    top-level entry in place: both names refer to the same function at
+    runtime, so they share one API reference section. The namespace binding is
+    the source of truth, which also keeps the generator from treating ``math``
+    itself as a callable.
+    """
+    bindings = _namespace_set_bindings(tree, "_math_namespace", "math")
+    replacements: dict[str, tuple[str, APIEntry]] = {}
+    for target, public in bindings.items():
+        entry = entries.get(target)
+        if entry is not None:
+            replacements[target] = (public, replace(entry, name=public))
+    if not replacements:
+        return
+    rebuilt: dict[str, APIEntry] = {}
+    for name, entry in entries.items():
+        if name in replacements:
+            public, public_entry = replacements[name]
+            rebuilt[public] = public_entry
+        else:
+            rebuilt[name] = entry
+    entries.clear()
+    entries.update(rebuilt)
 
 
 def _collect_class_methods(
@@ -851,6 +944,13 @@ def _import_core_api() -> ModuleType:
     return core_api
 
 
+HANDWRITTEN_DIRECTORIES = frozenset({"Data Movement"})
+
+
+def _is_handwritten_directory(entry: APIEntry) -> bool:
+    return directory_path(entry.docstring) in HANDWRITTEN_DIRECTORIES
+
+
 def _apply_doc_hooks(entries: dict[str, APIEntry]) -> None:
     """Let ops that declare one extend their own docstring for the reference.
 
@@ -863,6 +963,8 @@ def _apply_doc_hooks(entries: dict[str, APIEntry]) -> None:
     module = _import_core_api()
     for entry in entries.values():
         if not entry.qualified_name.startswith(CORE_API_QUALNAME_PREFIX):
+            continue
+        if _is_handwritten_directory(entry):
             continue
         attr = entry.qualified_name[len(CORE_API_QUALNAME_PREFIX) :]
         op = getattr(module, attr, None)
@@ -892,6 +994,7 @@ def parse_core_api(path: Path) -> dict[str, APIEntry]:
         )
     )
     entries.update(_collect_arch_documented_functions(tree))
+    _apply_math_namespace_bindings(tree, entries)
     entries.update(
         _collect_class_methods(
             TENSOR_API_PATH,
@@ -922,13 +1025,32 @@ def parse_core_api(path: Path) -> dict[str, APIEntry]:
     return remapped
 
 
+def _rendered_entries(entries: dict[str, APIEntry]) -> dict[str, APIEntry]:
+    """Drop Data Movement symbols. Their reference is hand-maintained."""
+    rendered: dict[str, APIEntry] = {}
+    missing: list[str] = []
+    for name, entry in entries.items():
+        if not _is_handwritten_directory(entry):
+            rendered[name] = entry
+            continue
+        text = entry.docstring or ""
+        if "docs/zh/api/language/data_movement/" not in text or "docs/en/api/language/data_movement/" not in text:
+            missing.append(entry.qualified_name)
+    if missing:
+        raise MissingAPIDocError(
+            "Data Movement docstrings must point at the hand-maintained "
+            "zh/en data_movement/ trees:\n" + "\n".join(f"- {name}" for name in missing)
+        )
+    return rendered
+
+
 def generate(*, docs_dir: Path | None = None) -> str:
     if not CORE_API_PATH.is_file():
         raise FileNotFoundError(f"core_api not found: {CORE_API_PATH}")
 
     docs_dir = docs_dir or OUTPUT_PATH.parent.parent
     markdown = render_reference(
-        parse_core_api(CORE_API_PATH),
+        _rendered_entries(parse_core_api(CORE_API_PATH)),
         docs_dir=docs_dir,
         title="CATLASS Python Language Reference",
         intro=[
@@ -941,7 +1063,9 @@ def generate(*, docs_dir: Path | None = None) -> str:
             "environment variables are in "
             "[Environment Variables](../kernel_development/core_concepts/env_vars.md).",
             "Interface descriptions and examples come from each op's source docstring "
-            "(`Directory:` plus `Description:` / `Parameters:` / `Constraints:` / `Example:`).",
+            "(`Directory:` plus `Description:` / `Parameters:` / `Constraints:` / `Example:`). "
+            "Data Movement is the exception: those pages are hand-maintained, and the "
+            "docstring only points at them.",
             "Unless an entry explicitly allows Host use, these APIs must be called inside "
             "a `@tla.kernel`-decorated kernel function body. For example, "
             "`tla.arch.get_capacity_in_bytes` is also available on the Host.",
@@ -974,7 +1098,7 @@ def generate_pages(*, docs_dir: Path | None = None) -> dict[Path, str]:
     """Return the split English kernel reference keyed by relative path."""
     docs_dir = docs_dir or OUTPUT_PATH.parent.parent
     markdown = generate(docs_dir=docs_dir)
-    return split_reference_document(
+    pages = split_reference_document(
         markdown,
         index_path="language/index.md",
         page_files=KERNEL_PAGE_FILES,
@@ -982,6 +1106,13 @@ def generate_pages(*, docs_dir: Path | None = None) -> dict[Path, str]:
         reference_label="Language Reference",
         quick_label="API Quick Reference",
     )
+    # The Data Movement chapter stays in the generated outline so later
+    # section numbers do not shift, but its body is not written: the
+    # hand-maintained tree under language/data_movement/ is the reference.
+    pages.pop(Path("language/data_movement.md"), None)
+    index_key = Path("language/index.md")
+    pages[index_key] = pages[index_key].replace("(data_movement.md)", "(data_movement/index.md)")
+    return pages
 
 
 def main() -> int:

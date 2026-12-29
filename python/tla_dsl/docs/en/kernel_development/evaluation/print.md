@@ -16,7 +16,7 @@ Scalars, Tensors and registers support `f16`, `f32`, `i8`, `i16`, `i32`, `u8`, `
 
 `tla.print` accepts positional arguments only, and `length` must be an integer element count. For a Tensor, omit `length` only when its shape is static and all its elements fit one call; otherwise specify the length explicitly.
 
-Here, "outer" means code inside `tla.cube()` or `tla.vector()` but outside `tla.vec.func`.
+Here, "outer" means code inside `tla.cube()` or `tla.vector()` but outside `tla.vec.func`. Outer Cube and outer Vector Tensor printing also supports Bool, BF16, Int64, UInt64 and the FP8 E4M3FN, E5M2, E8M0 and HiFloat8 formats.
 
 ## Usage Examples
 
@@ -84,15 +84,15 @@ Tensor printing is suitable for inspecting data in GM or UB.
 
 | Call location | Printable data | Per-call range |
 | --- | --- | --- |
-| Outer `tla.cube()` | GM Tensor | Rank-1/rank-2 Tensor, at most 262112 elements |
-| Outer `tla.vector()` | GM or UB Tensor | Rank-1/rank-2 Tensor, at most 262112 elements |
+| Outer `tla.cube()` | GM Tensor | Rank-1/rank-2 Tensor. Int64 and UInt64 accept at most 131056 elements; other dtypes accept at most 262112 elements |
+| Outer `tla.vector()` | GM or UB Tensor | Rank-1/rank-2 Tensor. Int64 and UInt64 accept at most 131056 elements; other dtypes accept at most 262112 elements |
 | SIMD `tla.vec.func` | Register | One 256-byte register: at most 64 FP32 or 128 FP16 elements |
 | SIMD `tla.vec.func` | UB Tensor | Rank-1/rank-2 Tensor, at most 1952 data bytes: 488 FP32 or 976 FP16 elements |
 | SIMT `tla.vec.func` | GM or UB Tensor | Statically shaped rank-1/rank-2 Tensor, at most 262112 elements |
 
 The limits above have different sources. A vector register on the current Ascend 950 target holds 256 bytes. In CANN 9.2, `asc_debug_types.h` reserves 2048 UB bytes for VF debugging. The 24-byte control header leaves 2024 bytes for a complete record; subtracting the 72-byte Tensor record header leaves 1952 bytes for data.
 
-The 262112-element GM/UB limit follows the uniform safety limit used by outer printing: subtract the 48-byte shape record header and 72-byte Tensor record header from a 1 MiB FIFO, round the data area down to a 32-byte boundary, and count FP32 elements. The same element limit applies to other supported dtypes and SIMT.
+The outer GM/UB element limit depends on dtype: subtract the 48-byte shape record header and 72-byte Tensor record header from a 1 MiB FIFO, and round the data area down to a 32-byte boundary. Counting FP32 elements gives at most 262112 elements, and other non-64-bit dtypes use the same cap; Int64 and UInt64 use the same data-area capacity and accept at most 131056 elements. SIMT still accepts at most 262112 elements.
 
 Rank-1/rank-2 support and the unsigned 32-bit encoding of SIMT shape dimensions are software conventions of the current frontend and log protocol.
 
@@ -175,18 +175,24 @@ TLA printf: block=(0, 0, 0) thread=(0, 0, 0) tid=0 x=0.000000
 
 ### Tensor Printing Output
 
-Outer and SIMD Tensor output uses the `DumpTensor:` prefix. The following shows the format for `tla.print(gm_a, 256)`, with some values omitted:
+A tensor-only launch that prints from one core type uses the Python renderer. For example, `tla.print(gm_a, 256, desc=317)` produces the following line, with some values omitted:
 
 ```text
-DumpTensor: call=0, block=0, data_type=float16, position=GM, shape=[256,1024] dump_size=256 [-1.66015625, -2.26953125, 3.0703125, 0.9375, ...]
+tla.print desc=317 dtype=f16 shape=[256,1024] count=256 values=[-1.66015625, -2.26953125, ...]
+```
+
+The `desc` field appears only for calls that supply a tag. A launch that shares the FIFO across core types or with scalar or SIMD printing uses the `tla.print:` format:
+
+```text
+tla.print: call=0, block=0, data_type=float16, position=GM, shape=[256,1024] dump_size=256 [-1.66015625, -2.26953125, 3.0703125, 0.9375, ...]
 ```
 
 `shape` is the input Tensor view's shape, and `dump_size` counts the elements printed by this call. For a prefix, these element counts may differ. SIMD register output uses position `REG`; Vector records in a MIX kernel also include `subblock` to distinguish Vector subblocks of the same logical block.
 
-SIMT Tensor output also uses `DumpTensor:`, with block/thread coordinates. For example, the first eight shared-UB elements in `simt_print.py` are:
+SIMT Tensor output also uses `tla.print:`, with block/thread coordinates. For example, the first eight shared-UB elements in `simt_print.py` are:
 
 ```text
-DumpTensor: block=(0, 0, 0) thread=(0, 0, 0) dtype=float32 shape=(64,) [0, 2, 4, 6, 8, 10, 12, 14]
+tla.print: block=(0, 0, 0) thread=(0, 0, 0) dtype=float32 shape=(64,) [0, 2, 4, 6, 8, 10, 12, 14]
 ```
 
 Actual values and artifact paths depend on the input and runtime environment. Output order across threads, cores, and print channels is unspecified.
@@ -195,7 +201,13 @@ Actual values and artifact paths depend on the input and runtime environment. Ou
 
 - Printing is for debugging and adds log buffers, data transfers, and synchronization. The host synchronizes the launch stream before reading output. Remove print calls before production runs or performance measurements; skipping them through a runtime condition can retain these costs.
 - SIMD printing requires CANN VF debug support and the default reserved UB configuration.
-- Tensor printing supports GM, UB, and L1/L0C Tensors in outer `tla.cube()` regions on C310. For L1, only a 32-byte-aligned zN/nZ dense prefix is supported, the C0 dimension must occupy 32 bytes, and at most 8 elements can be printed; for L0C, only a 32-byte-aligned L0Clayout 16x16 complete fractal (256 elements) is supported. Both support `f16`, `f32`, `i8`, `i16`, `i32`, `u8`, `u16`, and `u32`. This local-buffer path depends on CANN's private DebugTunnel ABI and has been validated with CANN 9.2.0. A CANN upgrade requires checking that ABI and validating L1/L0C printing again. L1 additionally requires the driver to provide `halGetMaxResMapType`, `halResMap`, and `halResUnmap`. A kernel cannot combine L1 and L0C printing. L0A/L0B are not currently supported.
+- Tensor printing supports GM and UB. On Ascend 950, outer `tla.cube()` regions also support printing L1 and L0C Tensors.
+- A kernel cannot combine L1 and L0C Tensor printing. L0A and L0B printing are not currently supported.
+- L1 Tensors support `VectorLayout` and `zN`/`nZ` layouts. The starting address of the Tensor to print must be 32-byte aligned. Printing reads at most 64 elements consecutively in physical memory order from that address. For `zN`/`nZ`, the `C0` dimension must occupy 32 bytes.
+- L0C Tensors support only a complete 16 × 16 `L0Clayout` fractal (256 elements), with a 32-byte-aligned starting address.
+- L1 and L0C Tensors both support `f16`, `f32`, `i8`, `i16`, `i32`, `u8`, `u16`, and `u32`.
+- L1 and L0C printing depends on CANN's private DebugTunnel ABI and has been validated with CANN 9.2.0. After a CANN upgrade, check the ABI and validate L1 and L0C printing again.
+- L1 printing also requires the driver to provide `halGetMaxResMapType`, `halResMap`, and `halResUnmap`.
 - If an error or interruption leaves it unknown whether the device has finished accessing print buffers, the runtime retains them to avoid freeing memory still in use. Continue debugging in a new process to avoid accumulating device allocations through repeated launches. Confirmed completion allows normal release.
 - Logs store complete records. If the remaining space cannot hold one record, existing complete records are kept and kernel computation continues, as follows.
 

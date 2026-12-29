@@ -16,7 +16,7 @@ CATLASS Python 提供 `tla.print` 接口，用于在 kernel 内部进行调试�
 
 `tla.print` 只接受位置参数，`length` 须为整数，单位为元素。打印 Tensor 时，只有静态形状且全部元素不超过单次上限，才可以省略 `length`；其他情况须显式指定长度。
 
-下文“外层”指 `tla.cube()` 或 `tla.vector()` 内、`tla.vec.func` 之外的代码。
+下文“外层”指 `tla.cube()` 或 `tla.vector()` 内、`tla.vec.func` 之外的代码。外层 Cube 和外层 Vector 打印 Tensor 时，还支持 Bool、BF16、Int64、UInt64，以及 FP8 E4M3FN、E5M2、E8M0 和 HiFloat8。
 
 ## 使用示例
 
@@ -84,15 +84,15 @@ Tensor 打印适合查看 GM 或 UB 中的数据。
 
 | 调用位置 | 可打印的数据 | 单次打印范围 |
 | --- | --- | --- |
-| 外层 `tla.cube()` | GM Tensor | 一维／二维 Tensor，最多 262112 个元素 |
-| 外层 `tla.vector()` | GM、UB Tensor | 一维／二维 Tensor，最多 262112 个元素 |
+| 外层 `tla.cube()` | GM Tensor | 一维／二维 Tensor。Int64、UInt64 最多 131056 个元素，其他 dtype 最多 262112 个元素 |
+| 外层 `tla.vector()` | GM、UB Tensor | 一维／二维 Tensor。Int64、UInt64 最多 131056 个元素，其他 dtype 最多 262112 个元素 |
 | SIMD `tla.vec.func` | 寄存器 | 最多一个 256 字节寄存器；FP32 最多 64 个元素，FP16 最多 128 个元素 |
 | SIMD `tla.vec.func` | UB Tensor | 一维／二维 Tensor，数据最多 1952 字节；FP32 最多 488 个元素，FP16 最多 976 个元素 |
 | SIMT `tla.vec.func` | GM、UB Tensor | 静态形状的一维／二维 Tensor，最多 262112 个元素 |
 
 上表中的限制来源不同。当前 Ascend 950 目标的向量寄存器容量为 256 字节。CANN 9.2 的 `asc_debug_types.h` 为 VF 调试预留 2048 字节 UB，扣除 24 字节控制头后，一条完整记录最多占 2024 字节；Tensor 记录再扣除 72 字节记录头，剩余 1952 字节用于数据。
 
-GM／UB 的 262112 个元素沿用外层打印的统一安全上限：从 1 MiB FIFO 中扣除 48 字节形状记录头和 72 字节 Tensor 记录头，再将数据区向下按 32 字节对齐，按 FP32 元素计算。此元素上限也适用于其他支持的 dtype 和 SIMT。
+GM／UB 外层打印的元素上限按 dtype 区分：从 1 MiB FIFO 中扣除 48 字节形状记录头和 72 字节 Tensor 记录头，再将数据区向下按 32 字节对齐。按 FP32 元素计算时最多 262112 个元素，其他非 64 位 dtype 沿用该上限；Int64 和 UInt64 按同一数据区容量计算，最多 131056 个元素。SIMT 仍最多 262112 个元素。
 
 一维／二维支持范围以及 SIMT shape 的 32 位无符号整数编码，属于当前前端和日志协议的软件约定。
 
@@ -176,18 +176,24 @@ TLA printf: block=(0, 0, 0) thread=(0, 0, 0) tid=0 x=0.000000
 
 ### Tensor 打印输出
 
-外层和 SIMD Tensor 输出以 `DumpTensor:` 为前缀。下面展示 `tla.print(gm_a, 256)` 的格式，省略部分数值：
+只在一种核型上打印 Tensor 的 kernel 启动使用 Python 格式化输出。例如，`tla.print(gm_a, 256, desc=317)` 的输出如下，省略了部分数值：
 
 ```text
-DumpTensor: call=0, block=0, data_type=float16, position=GM, shape=[256,1024] dump_size=256 [-1.66015625, -2.26953125, 3.0703125, 0.9375, ...]
+tla.print desc=317 dtype=f16 shape=[256,1024] count=256 values=[-1.66015625, -2.26953125, ...]
+```
+
+只有调用时提供标签，才会显示 `desc` 字段。不同核型共享 FIFO，或与标量或 SIMD 打印共享 FIFO 时，使用 `tla.print:` 格式：
+
+```text
+tla.print: call=0, block=0, data_type=float16, position=GM, shape=[256,1024] dump_size=256 [-1.66015625, -2.26953125, 3.0703125, 0.9375, ...]
 ```
 
 `shape` 是传入 Tensor 视图的形状，`dump_size` 是本次打印的元素数。打印前缀时，两者的元素数可以不同。SIMD 寄存器的位置显示为 `REG`；MIX kernel 的 Vector 记录还包含 `subblock`，区分同一逻辑 block 的 Vector 子块。
 
-SIMT Tensor 输出同样使用 `DumpTensor:`，并显示 block／thread 坐标。例如，`simt_print.py` 中共享 UB 的前 8 个元素为：
+SIMT Tensor 输出同样使用 `tla.print:`，并显示 block／thread 坐标。例如，`simt_print.py` 中共享 UB 的前 8 个元素为：
 
 ```text
-DumpTensor: block=(0, 0, 0) thread=(0, 0, 0) dtype=float32 shape=(64,) [0, 2, 4, 6, 8, 10, 12, 14]
+tla.print: block=(0, 0, 0) thread=(0, 0, 0) dtype=float32 shape=(64,) [0, 2, 4, 6, 8, 10, 12, 14]
 ```
 
 实际数值和产物路径由输入及运行环境决定。不同线程、核和打印通道之间不保证输出顺序。
@@ -196,13 +202,13 @@ DumpTensor: block=(0, 0, 0) thread=(0, 0, 0) dtype=float32 shape=(64,) [0, 2, 4,
 
 - 打印用于调试，会增加日志缓冲区、数据传输和同步开销。主机读取输出前会同步本次启动使用的设备流。正式运行和性能测量前移除打印代码；运行时条件跳过打印仍可能保留这些开销。
 - SIMD 打印要求 CANN 提供 VF 调试支持，并保留默认预留 UB 配置。
-- Tensor 打印支持 GM、UB，以及 C310 上外层 `tla.cube()` 的 L1/L0C Tensor。L1 仅支持
-  32 字节对齐的 zN/nZ 稠密前缀，C0 维度须占 32 字节，最多打印 8 个元素；
-  L0C 仅支持 32 字节对齐的 L0Clayout 16x16 完整分形（256 个元素）。两者
-  支持 `f16`、`f32`、`i8`、`i16`、`i32`、`u8`、`u16`、`u32`。该本地
-  buffer 路径依赖 CANN 的私有 DebugTunnel ABI，当前已在 CANN 9.2.0 验证。
-  升级 CANN 时须核对该 ABI 并验证 L1/L0C 打印。L1 还要求驱动提供
-  `halGetMaxResMapType`、`halResMap` 和 `halResUnmap`。同一 kernel 不能同时打印 L1 和 L0C；L0A/L0B 暂不支持。
+- Tensor 打印支持 GM 和 UB。在 Ascend 950 上，外层 `tla.cube()` 还支持打印 L1 和 L0C Tensor。
+- 同一 kernel 不能同时打印 L1 和 L0C Tensor；L0A 和 L0B 暂不支持打印。
+- L1 Tensor 支持 `VectorLayout` 和 `zN`/`nZ` 布局。待打印 Tensor 的起始地址须按 32 字节对齐。打印从该地址开始，按物理内存顺序连续读取，最多读取 64 个元素。`zN`/`nZ` 的 `C0` 维度须占 32 字节。
+- L0C Tensor 仅支持 `L0Clayout` 的 16 × 16 完整分形（256 个元素），起始地址须按 32 字节对齐。
+- L1 和 L0C Tensor 均支持 `f16`、`f32`、`i8`、`i16`、`i32`、`u8`、`u16`、`u32`。
+- L1 和 L0C 打印依赖 CANN 的私有 DebugTunnel ABI，已在 CANN 9.2.0 验证。升级 CANN 时须核对该 ABI，并重新验证 L1 和 L0C 打印。
+- L1 打印还要求驱动提供 `halGetMaxResMapType`、`halResMap` 和 `halResUnmap`。
 - 异常或用户中断后，若无法确认设备已结束访问打印缓冲区，运行时会保留缓冲区，避免提前释放。此后在新进程中继续调试，避免重复启动累计占用显存；确认完成后会正常释放。
 - 日志按完整记录写入。剩余空间放不下整条记录时，保留已完成记录，kernel 继续计算，具体规则如下。
 

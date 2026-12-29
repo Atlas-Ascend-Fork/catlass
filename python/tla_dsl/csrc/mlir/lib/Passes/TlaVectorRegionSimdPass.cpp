@@ -9,6 +9,8 @@
  */
 
 #include "PassesCommon.h"
+#include "TlaDoubleVlAbi.h"
+#include "TlaAddrRegPlan.h"
 #include "PassesInternal.h"
 #include "Passes/TlaDebugPrint.h"
 #include "Passes/TlaTensorToMemref.h"
@@ -21,6 +23,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Bufferization/Transforms/BufferViewFlowAnalysis.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
@@ -578,7 +581,7 @@ static FailureOr<Value> memrefByteAddrI64(OpBuilder& b, Location loc, Value ubMe
 // Keep the memref's element offset on the UB pointer so the backend can use UB-width address arithmetic.
 static FailureOr<Value> memrefUbPtr(OpBuilder& b, Location loc, Value ubMemref)
 {
-    auto memrefType = dyn_cast<MemRefType>(ubMemref.getType());
+    auto memrefType = ubMemref ? dyn_cast<MemRefType>(ubMemref.getType()) : MemRefType{};
     const int64_t storageBits = memrefType ? elementStorageBits(memrefType.getElementType()) : 0;
     if (storageBits <= 0)
         return failure();
@@ -614,20 +617,19 @@ static FailureOr<Value> materializeI1MaskMemrefFromUb(OpBuilder& b, Location loc
     return b.create<hivm::PointerCastOp>(loc, i1MemrefTy, *addrOr).getResult();
 }
 
-// Reinterpret UB storage at the same byte address into a fixed VL-wide view.
+// Reinterpret UB storage at the same byte address into a fixed-width vector view.
 // Uses elementStorageBytes so Bool (i1, AscendC b8) scales as 1 byte/lane.
-static FailureOr<Value> materializeDataMemref(OpBuilder& b, Location loc, Value source, Type elementType)
+static FailureOr<Value> materializeDataMemref(
+    OpBuilder& b, Location loc, Value source, Type elementType, int64_t viewBytes = 256)
 {
     auto type = dyn_cast<MemRefType>(source.getType());
     if (!type)
         return failure();
     int64_t dstBytes = elementStorageBytes(elementType);
-    if (dstBytes <= 0 || 256 % dstBytes != 0)
+    if (dstBytes <= 0 || viewBytes % dstBytes != 0)
         return failure();
     auto layout = StridedLayoutAttr::get(b.getContext(), 0, ArrayRef<int64_t>{1});
-    auto resultType = MemRefType::get({256 / dstBytes}, elementType, layout, type.getMemorySpace());
-    if (type == resultType)
-        return source;
+    auto resultType = MemRefType::get({viewBytes / dstBytes}, elementType, layout, type.getMemorySpace());
     if (type.getElementType() == elementType && type.getShape() == resultType.getShape())
         return source;
     auto addrOr = memrefByteAddrI64(b, loc, source);
@@ -638,10 +640,8 @@ static FailureOr<Value> materializeDataMemref(OpBuilder& b, Location loc, Value 
 
 /// Same-shape signed/signless ``i8`` view for shared b8 ABI (MaskLoad US/DS,
 /// DATA_BLOCK_COPY ``*_int8``, Bool AVE load/store). Pass signed/signless i8
-/// through; cast Bool ``i1`` / ``ui8`` (and other non-i8 1-byte carriers) while
-/// preserving shape/layout/memory space so mixed Bool+Int8 regions share one
-/// memref signature. Never force ``memref<256xi8, strided<[1]>>`` — that
-/// static-offset reshape crashes BiShengLIR and conflicts with Int8 tiles.
+/// through. Use the effective address for the byte view and keep the caller's
+/// memref signature so mixed Bool+Int8 regions share the same bitcode stubs.
 ///
 /// Callers must already hold a 1-byte-storage MemRef (Bool / ui8 / i8 tile).
 static Value materializeSameShapeI8Memref(OpBuilder& b, Location loc, Value ubMemref)
@@ -655,10 +655,18 @@ static Value materializeSameShapeI8Memref(OpBuilder& b, Location loc, Value ubMe
     }
     auto i8Ty = IntegerType::get(b.getContext(), 8);
     auto resultType = MemRefType::get(srcTy.getShape(), i8Ty, srcTy.getLayout(), srcTy.getMemorySpace());
-    if (srcTy == resultType)
-        return ubMemref;
     // 1-byte MemRef: memrefByteAddrI64 always succeeds under the caller contract.
-    return b.create<hivm::PointerCastOp>(loc, resultType, *memrefByteAddrI64(b, loc, ubMemref)).getResult();
+    Value address = *memrefByteAddrI64(b, loc, ubMemref);
+    auto layout = dyn_cast<StridedLayoutAttr>(srcTy.getLayout());
+    if (srcTy.getRank() == 1 && layout && ShapedType::isDynamic(layout.getOffset()) &&
+        layout.getStrides().front() == 1) {
+        // The address already includes the view offset. Build a zero-offset
+        // descriptor, then adapt its type to the shared b8 ABI.
+        auto contiguousType = MemRefType::get(srcTy.getShape(), i8Ty, AffineMap{}, srcTy.getMemorySpace());
+        Value view = b.create<hivm::PointerCastOp>(loc, contiguousType, address);
+        return b.create<mlir::memref::CastOp>(loc, resultType, view).getResult();
+    }
+    return b.create<hivm::PointerCastOp>(loc, resultType, address).getResult();
 }
 
 static std::string buildUniqueVectorHelperName(ModuleOp module, int& nextVectorRegionId)
@@ -802,6 +810,10 @@ static std::optional<VectorUnaryInfo> getVectorUnaryInfo(Operation* op)
         return VectorUnaryInfo{VectorUnaryKind::Exp, "exp", getTlaUnaryOperands(o)};
     if (auto o = dyn_cast<::tla::LogOp>(op))
         return VectorUnaryInfo{VectorUnaryKind::Log, "log", getTlaUnaryOperands(o)};
+    if (auto o = dyn_cast<::tla::Log2Op>(op))
+        return VectorUnaryInfo{VectorUnaryKind::Log, "log2", getTlaUnaryOperands(o)};
+    if (auto o = dyn_cast<::tla::Log10Op>(op))
+        return VectorUnaryInfo{VectorUnaryKind::Log, "log10", getTlaUnaryOperands(o)};
     if (auto o = dyn_cast<::tla::SqrtOp>(op))
         return VectorUnaryInfo{VectorUnaryKind::Sqrt, "sqrt", getTlaUnaryOperands(o)};
     if (auto o = dyn_cast<::tla::AbsOp>(op))
@@ -948,15 +960,18 @@ static hivmave::MaskWidth maskWidthForElement(Type elementType)
     return hivmave::MaskWidth::B32;
 }
 
-static std::optional<hivmave::CmpType> mapCmpMode(StringRef mode)
+static std::optional<hivmave::CmpType> mapCmpMode(StringRef mode, bool isUnsigned)
 {
+    // AVE vectors carry signless integer elements. Relational modes encode
+    // signedness, including when selecting an AVE library-call symbol.
+    using hivmave::CmpType;
     return llvm::StringSwitch<std::optional<hivmave::CmpType>>(mode)
-        .Case("lt", hivmave::CmpType::LT)
-        .Case("le", hivmave::CmpType::LE)
-        .Case("gt", hivmave::CmpType::GT)
-        .Case("ge", hivmave::CmpType::GE)
-        .Case("eq", hivmave::CmpType::EQ)
-        .Case("ne", hivmave::CmpType::NE)
+        .Case("lt", isUnsigned ? CmpType::ULT : CmpType::LT)
+        .Case("le", isUnsigned ? CmpType::ULE : CmpType::LE)
+        .Case("gt", isUnsigned ? CmpType::UGT : CmpType::GT)
+        .Case("ge", isUnsigned ? CmpType::UGE : CmpType::GE)
+        .Case("eq", CmpType::EQ)
+        .Case("ne", CmpType::NE)
         .Default(std::nullopt);
 }
 
@@ -972,7 +987,7 @@ static bool isVectorComputeOp(Operation* op)
            isa_and_nonnull<::tla::PairWiseOp>(op) || isa_and_nonnull<::tla::GatherOp>(op) ||
            isa_and_nonnull<::tla::CastOp>(op) || isa_and_nonnull<::tla::BitCastOp>(op) ||
            isa_and_nonnull<::tla::ExpSubOp, ::tla::InplaceMulAddOp>(op) ||
-           isa_and_nonnull<::tla::AxpyOp, ::tla::SubAbsOp, ::tla::MulsCastOp>(op) ||
+           isa_and_nonnull<::tla::AxpyOp, ::tla::SubAbsOp, ::tla::MulsCastOp, ::tla::ComplexMulsOp>(op) ||
            isa_and_nonnull<::tla::PackOp>(op) || isa_and_nonnull<::tla::UnpackOp>(op) ||
            isa_and_nonnull<::tla::InterleaveOp, ::tla::DeInterleaveOp, ::tla::MullOp, ::tla::AddCOp, ::tla::SubCOp>(
                op) ||
@@ -1140,7 +1155,7 @@ static StringRef getPacked4RoundSuffix(::RoundMode round)
         case ::RoundMode::cast_trunc:
             return "_trunc";
         case ::RoundMode::cast_none:
-        case ::RoundMode::cast_rint:
+        case ::RoundMode::cast_roundeven:
             return "_rint";
         default:
             llvm_unreachable("packed 4-bit rounding mode must be verified before lowering");
@@ -1173,23 +1188,19 @@ static func::FuncOp getOrCreateInlineAivLibraryCall(
     return callee;
 }
 
-static std::string getGatherRegLibraryCallName(Type elementType)
+static std::string getGatherLibraryCallName(Type element, bool block)
 {
-    if (elementType.isF32())
-        return "gather_reg_float";
-    if (elementType.isF16())
-        return "gather_reg_half";
-    if (elementType.isBF16())
-        return "gather_reg_bfloat16_t";
-    if (auto intType = dyn_cast<IntegerType>(elementType)) {
-        const unsigned w = intType.getWidth();
-        const bool uns = intType.isUnsigned();
-        if (w == 8)
-            return uns ? "gather_reg_uint8_t" : "gather_reg_int8_t";
-        if (w == 16)
-            return uns ? "gather_reg_uint16_t" : "gather_reg_int16_t";
-        if (w == 32)
-            return uns ? "gather_reg_uint32_t" : "gather_reg_int32_t";
+    const std::string prefix = block ? "gather_block_" : "gather_reg_";
+    if (element.isF32())
+        return prefix + "float";
+    if (element.isF16())
+        return prefix + "half";
+    if (element.isBF16())
+        return prefix + "bfloat16_t";
+    if (auto integer = dyn_cast<IntegerType>(element)) {
+        unsigned bits = integer.getWidth();
+        if (bits == 8 || bits == 16 || bits == 32 || (block && bits == 64))
+            return prefix + (integer.isUnsigned() ? "uint" : "int") + std::to_string(bits) + "_t";
     }
     return {};
 }
@@ -1443,6 +1454,28 @@ static Value bitcastToIntlvCarrier(OpBuilder& b, Location loc, Value src, int64_
     return b.create<mlir::vector::BitCastOp>(loc, carrierTy, src).getResult();
 }
 
+static Value emitVldsx2Dintlv(
+    OpBuilder& b, Location loc, Value pointer, VectorType vectorType, hivmave::LoadDist pattern)
+{
+    namespace intr = hivm_regbaseintrins;
+    Value zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
+    Value distribution = b.create<arith::ConstantIntOp>(loc, static_cast<uint32_t>(pattern), 32);
+    auto pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {vectorType, vectorType});
+    auto emit = [&](auto opTag) -> Value {
+        return b.create<decltype(opTag)>(loc, pairType, pointer, zero, distribution, zero).getResult();
+    };
+    Type element = vectorType.getElementType();
+    if (element.isF32())
+        return emit(intr::Vldsx2V64F32InstrOp{});
+    if (element.isInteger(32))
+        return emit(intr::Vldsx2V64U32InstrOp{});
+    if (element.isBF16())
+        return emit(intr::Vldsx2V128BF16InstrOp{});
+    if (element.isF16())
+        return emit(intr::Vldsx2V128F16InstrOp{});
+    return emit(intr::Vldsx2V128U16InstrOp{});
+}
+
 static Value emitVldsx2Post(
     OpBuilder& b, Location loc, Value ptr, Value stride, Type elemType, VectorType carrierTy, hivmave::LoadDist dist)
 {
@@ -1559,6 +1592,24 @@ static VectorType fullPregVecType(MLIRContext* ctx)
     return VectorType::get({256}, IntegerType::get(ctx, 1));
 }
 
+static Value emitPredicateInterleave(OpBuilder& b, Location loc, Value lhs, Value rhs, int64_t lanes)
+{
+    auto pregType = fullPregVecType(b.getContext());
+    lhs = castMaskToPregType(b, loc, lhs, pregType);
+    rhs = castMaskToPregType(b, loc, rhs, pregType);
+    auto pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {pregType, pregType});
+    switch (lanes) {
+        case 256:
+            return b.create<hivm_regbaseintrins::PintlvB8InstrOp>(loc, pairType, lhs, rhs).getResult();
+        case 128:
+            return b.create<hivm_regbaseintrins::PintlvB16InstrOp>(loc, pairType, lhs, rhs).getResult();
+        case 64:
+            return b.create<hivm_regbaseintrins::PintlvB32InstrOp>(loc, pairType, lhs, rhs).getResult();
+        default:
+            return {};
+    }
+}
+
 static hivmave::MaskWidthAttr maskWidthAttrForElement(OpBuilder& b, Type elementType)
 {
     return hivmave::MaskWidthAttr::get(b.getContext(), maskWidthForElement(elementType));
@@ -1591,6 +1642,8 @@ static Type tlaElementOr(Type tlaType, Type fallback)
 {
     if (auto v = dyn_cast<::tla::VectorSSAType>(tlaType))
         return v.getElementType();
+    if (auto wide = dyn_cast<::tla::VectorSSAx2Type>(tlaType))
+        return wide.getElementType();
     return fallback;
 }
 
@@ -1796,33 +1849,6 @@ public:
         return mask;
     }
 
-    /// Private out-parameter slot for BC helpers. Always at the outlined
-    /// helper entry — not the enclosing ``scf.for`` / ``scf.if`` region.
-    /// ``lowerScfFor`` body callbacks run before the for-region is linked, so
-    /// ``getInsertionBlock()->getParentOp()`` is null there; an escaped alloca
-    /// left in the loop body would grow the AIV stack every trip after scf→cf.
-    FailureOr<Value> createRetptrSlot(OpBuilder& b, Location loc, Type ptrTy, Type elemTy, unsigned alignment = 0)
-    {
-        if (!entry)
-            return failure();
-        OpBuilder::InsertionGuard guard(b);
-        b.setInsertionPointToStart(entry);
-        Value one = b.create<LLVM::ConstantOp>(loc, b.getI32Type(), b.getI32IntegerAttr(1));
-        return b.create<LLVM::AllocaOp>(loc, ptrTy, elemTy, one, alignment).getResult();
-    }
-
-    // Keep the 512-byte result slot outside runtime loops and branches.
-    FailureOr<Value> createDintlvResultSlot(OpBuilder& b, Location loc, Type pairType)
-    {
-        if (!entry)
-            return failure();
-        OpBuilder::InsertionGuard guard(b);
-        b.setInsertionPointToStart(entry);
-        Value one = b.create<LLVM::ConstantOp>(loc, b.getI32Type(), b.getI32IntegerAttr(1));
-        Type slotPtrTy = LLVM::LLVMPointerType::get(b.getContext());
-        return b.create<LLVM::AllocaOp>(loc, slotPtrTy, pairType, one, 256).getResult();
-    }
-
 private:
     Block* entry;
     DenseMap<uint64_t, Value> masks;
@@ -1866,7 +1892,7 @@ static hivm::RoundModeAttr mapCastRoundMode(OpBuilder& b, ::RoundMode mode)
             hv = hivm::RoundMode::TRUNC;
             break;
         case ::RoundMode::cast_none:
-        case ::RoundMode::cast_rint:
+        case ::RoundMode::cast_roundeven:
             hv = hivm::RoundMode::RINT;
             break;
         case ::RoundMode::cast_odd:
@@ -1877,6 +1903,24 @@ static hivm::RoundModeAttr mapCastRoundMode(OpBuilder& b, ::RoundMode mode)
             return {};
     }
     return hivm::RoundModeAttr::get(b.getContext(), hv);
+}
+
+static int32_t mapB64IntToFloatRoundCode(::RoundMode mode)
+{
+    switch (mode) {
+        case ::RoundMode::cast_round:
+            return 1;
+        case ::RoundMode::cast_floor:
+            return 2;
+        case ::RoundMode::cast_ceil:
+            return 3;
+        case ::RoundMode::cast_trunc:
+            return 4;
+        case ::RoundMode::cast_none:
+        case ::RoundMode::cast_roundeven:
+        default:
+            return 0;
+    }
 }
 
 // Map the tla.cast register layout onto the AVE VCVT part (even/odd) attribute.
@@ -2327,6 +2371,8 @@ static Type aveVectorElementType(Type elementType)
 // (256) lanes.
 static FailureOr<VecLowerCtx> deriveVecCtxForElement(Type elementType)
 {
+    if (auto component = getComplexComponentType(elementType))
+        elementType = component;
     auto lanesOr = getVectorLaneCount(elementType);
     if (failed(lanesOr) || *lanesOr <= 0)
         return failure();
@@ -2732,8 +2778,16 @@ static FailureOr<Type> lowerSCFCarrierType(Type type)
         OpBuilder builder(type.getContext());
         return uregVectorType(builder);
     }
-    if (isa<::tla::VectorSSAx2Type>(type))
+    if (auto pair = dyn_cast<::tla::VectorSSAx2Type>(type)) {
+        if (auto component = getComplexComponentType(pair.getElementType())) {
+            auto ctx = deriveVecCtxForElement(component);
+            if (failed(ctx))
+                return failure();
+            Type reg = ctx->vecType;
+            return Type(LLVM::LLVMStructType::getLiteral(type.getContext(), {reg, reg}));
+        }
         return Type(vectorX2AveType(type.getContext()));
+    }
     if (auto vectorType = dyn_cast<::tla::VectorSSAType>(type)) {
         auto ctx = deriveVecCtxForElement(vectorType.getElementType());
         if (failed(ctx))
@@ -2747,7 +2801,7 @@ static FailureOr<Type> lowerSCFCarrierType(Type type)
 
 static LogicalResult lowerNestedVectorBlock(
     Block* sourceBlock, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
-    AutoFullPredicateCache& fullMasks);
+    AutoFullPredicateCache& fullMasks, AddrRegPlan& addrPlan);
 
 // Materialize one tla.tensor_desc as an addressable subview inside the helper.
 //
@@ -2757,7 +2811,7 @@ static LogicalResult lowerNestedVectorBlock(
 // subview of the helper's base-memref argument at the flat offset
 // coord0 * stride0 + coord1 * stride1.
 static LogicalResult materializeTensorDescSubview(
-    ::tla::TensorDescOp descOp, OpBuilder& b, DenseMap<Value, Value>& valueMap)
+    ::tla::TensorDescOp descOp, OpBuilder& b, DenseMap<Value, Value>& valueMap, AddrRegPlan& addrPlan)
 {
     Location loc = descOp.getLoc();
     Value baseMemref = valueMap.lookup(descOp.getResult());
@@ -2880,6 +2934,10 @@ static LogicalResult materializeTensorDescSubview(
     } else {
         return descOp->emitError() << "unsupported layout to get flatOffset";
     }
+    if (!addrPlan.windows.empty()) {
+        Value base = address ? address : baseMemref;
+        addrPlan.mappedOffsets[descOp.getResult()] = {base, flatOffset};
+    }
     valueMap[descOp.getResult()] = ::tla::materializeFlatReinterpretSubview(b, loc, baseMemref, flatOffset, *lanesOr);
     return success();
 }
@@ -2979,36 +3037,196 @@ static FailureOr<Value> vectorX2Memref(OpBuilder& b, Location loc, Value tile)
     return b.create<hivm::PointerCastOp>(loc, view, *addr).getResult();
 }
 
-static LogicalResult lowerLoadX2(::tla::LoadX2Op op, OpBuilder& b, DenseMap<Value, Value>& valueMap)
+static LogicalResult lowerLoadX2(
+    Operation* op, OpBuilder& b, Value sourceTile, Value result, DenseMap<Value, Value>& valueMap)
 {
-    Value tile = valueMap.lookup(op.getSource());
+    Value tile = valueMap.lookup(sourceTile);
     if (!tile)
-        return op.emitOpError("could not map source tile into the SIMD helper");
-    Location loc = op.getLoc();
+        return op->emitOpError("could not map source tile into the SIMD helper");
+    Location loc = op->getLoc();
+    if (auto component = getComplexComponentType(cast<::tla::VectorSSAx2Type>(result.getType()).getElementType())) {
+        auto addr = memrefByteAddrI64(b, loc, tile);
+        if (failed(addr))
+            return op->emitOpError("could not materialize the complex source UB address");
+        auto ctx = deriveVecCtxForElement(component);
+        if (failed(ctx))
+            return op->emitOpError("could not derive the complex component register type");
+        auto pattern = component.isF16() ? hivmave::LoadDist::DINTLV_B16 : hivmave::LoadDist::DINTLV_B32;
+        valueMap[result] = emitVldsx2Dintlv(b, loc, intToUbPtr(b, loc, *addr), ctx->vecType, pattern);
+        return success();
+    }
     auto source = vectorX2Memref(b, loc, tile);
     if (failed(source))
-        return op.emitOpError("could not materialize the source UB address");
+        return op->emitOpError("could not materialize the source UB address");
     Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
     auto load = createVFLoad(b, loc, vectorX2AveType(b.getContext()), *source, zero, hivmave::LoadDist::NORM, false);
-    valueMap[op.getResult()] = load.getRes();
+    valueMap[result] = load.getRes();
+    return success();
+}
+
+static LogicalResult lowerVectorX2NextPtr(
+    Operation* op, OpBuilder& b, Value tile, Value stride, Value nextPtr, DenseMap<Value, Value>& valueMap)
+{
+    Location loc = op->getLoc();
+    auto base = memrefUbPtr(b, loc, tile);
+    Value step = lookupOrCloneScalarValue(b, stride, valueMap);
+    if (failed(base) || !step)
+        return op->emitOpError("could not materialize the next double-VL UPDATE address");
+    auto element = cast<::tla::PtrType>(nextPtr.getType()).getPointee();
+    auto storageType = b.getIntegerType(elementStorageBits(element));
+    Value offset = castValueToI64(b, loc, step);
+    Value next = b.create<LLVM::GEPOp>(loc, base->getType(), storageType, *base, ValueRange{offset});
+    mapUpdateNextPtrI64(nextPtr, b.create<LLVM::PtrToIntOp>(loc, b.getI64Type(), next), valueMap);
+    return success();
+}
+
+static LogicalResult lowerVectorX2Arithmetic(
+    Operation& op, StringRef mnemonic, Value lhs, Value rhs, Value mask, bool rhsIsPair, OpBuilder& b, ModuleOp module,
+    DenseMap<Value, Value>& valueMap);
+
+static LogicalResult lowerLoadUnalignNormalX2(
+    ::tla::LoadOp op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap)
+{
+    Location loc = op.getLoc();
+    auto address = memrefUbPtr(b, loc, valueMap.lookup(op.getSource()));
+    if (failed(address))
+        return op.emitOpError("requires a live UB address");
+    auto ptr = LLVM::LLVMPointerType::get(b.getContext());
+    auto pair = getVectorX2StorageType(b.getContext());
+    if (failed(pair))
+        return op.emitOpError("incompatible double-VL register ABI");
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+    Value result = b.create<LLVM::AllocaOp>(loc, ptr, *pair, one);
+    SmallVector<Value> arguments{result, *address};
+    SmallVector<Type> types;
+    for (Value argument : arguments)
+        types.push_back(argument.getType());
+    auto callee = getOrCreateMaskTransferCall(module, loc, "_mlir_ciface_load_unalign_normal_x2", types, {});
+    b.create<func::CallOp>(loc, callee, arguments);
+    valueMap[op.getResult()] =
+        b.create<UnrealizedConversionCastOp>(loc, vectorX2AveType(b.getContext()), result).getResult(0);
+    return success();
+}
+
+static LogicalResult lowerComplexLoadX2Unaligned(
+    Operation* op, OpBuilder& b, ModuleOp module, Value source, Value result, Value stride,
+    DenseMap<Value, Value>& valueMap)
+{
+    Location loc = op->getLoc();
+    auto address = memrefUbPtr(b, loc, valueMap.lookup(source));
+    if (failed(address))
+        return op->emitOpError("requires a live UB address");
+    auto element = cast<::tla::VectorSSAx2Type>(result.getType()).getElementType();
+    auto ctx = deriveVecCtxForElement(getComplexComponentType(element));
+    if (failed(ctx))
+        return op->emitOpError("cannot derive the complex component register type");
+    Value count;
+    if (stride) {
+        count = lookupOrCloneScalarValue(b, stride, valueMap);
+        if (!count)
+            return op->emitOpError("could not materialize the complex stride");
+        count = ::tla::castToI32(b, loc, count);
+    } else {
+        count = b.create<arith::ConstantIntOp>(loc, 512 / elementStorageBytes(element), 32);
+    }
+    auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+    auto pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {ctx->vecType, ctx->vecType});
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+    Value slot = b.create<LLVM::AllocaOp>(loc, ptrType, pairType, one, /*alignment=*/256);
+    StringRef symbol =
+        ctx->elementType.isF16() ? "tla_load_complex_x2_unaligned_f16" : "tla_load_complex_x2_unaligned_f32";
+    auto callee = getOrCreateMaskTransferCall(module, loc, symbol, {ptrType, address->getType(), count.getType()}, {});
+    b.create<func::CallOp>(loc, callee, ValueRange{slot, *address, count});
+    valueMap[result] = b.create<LLVM::LoadOp>(loc, pairType, slot);
+    return success();
+}
+
+static LogicalResult lowerStoreUnalignNormalX2(
+    ::tla::StoreOp op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap)
+{
+    Location loc = op.getLoc();
+    auto address = memrefUbPtr(b, loc, valueMap.lookup(op.getDest()));
+    if (failed(address))
+        return op.emitOpError("requires a live UB address");
+    auto ptr = LLVM::LLVMPointerType::get(b.getContext());
+    Value source = valueMap.lookup(op.getSource());
+    if (!source)
+        return op.emitOpError("requires a live source register pair");
+    source = b.create<UnrealizedConversionCastOp>(loc, ptr, source).getResult(0);
+    SmallVector<Value> arguments{*address, source};
+    auto count = getTlaTensorValidLaneCount(b, loc, op.getDest(), valueMap);
+    if (failed(count))
+        return op.emitOpError("could not materialize the element count");
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value lanes = b.create<arith::MaxSIOp>(loc, *count, zero);
+    arguments.push_back(::tla::castToI32(b, loc, lanes));
+    SmallVector<Type> types;
+    for (Value argument : arguments)
+        types.push_back(argument.getType());
+    auto callee = getOrCreateMaskTransferCall(module, loc, "_mlir_ciface_store_unalign_normal_x2", types, {});
+    b.create<func::CallOp>(loc, callee, arguments);
     return success();
 }
 
 static LogicalResult lowerAddX2(
-    ::tla::AddX2Op op, OpBuilder& b, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks)
+    ::tla::AddX2Op op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
+    AutoFullPredicateCache& fullMasks)
 {
     Value lhs = valueMap.lookup(op.getLhs());
     Value rhs = valueMap.lookup(op.getRhs());
     Location loc = op.getLoc();
-    Value mask = op.getMask() ? valueMap.lookup(op.getMask()) : fullMasks.get(loc, 64);
+    Type element = op.getResult().getType().getElementType();
+    Value mask = op.getMask() ? valueMap.lookup(op.getMask()) : fullMasks.get(loc, 512 / elementStorageBytes(element));
     if (!lhs || !rhs || !mask)
         return op.emitOpError("expected operands defined within the SIMD region");
+    if (getComplexComponentType(element)) {
+        Value result = b.create<LLVM::UndefOp>(loc, lhs.getType());
+        for (int64_t i = 0; i < 2; ++i) {
+            Value left = b.create<LLVM::ExtractValueOp>(loc, lhs, i);
+            Value right = b.create<LLVM::ExtractValueOp>(loc, rhs, i);
+            Value sum = b.create<hivmave::VFAddOp>(loc, left.getType(), left, right, mask).getResult();
+            result = b.create<LLVM::InsertValueOp>(loc, result, sum, ArrayRef<int64_t>{i});
+        }
+        valueMap[op.getResult()] = result;
+        return success();
+    }
+    if (element.isInteger(64))
+        return lowerVectorX2Arithmetic(*op.getOperation(), "add", lhs, rhs, mask, true, b, module, valueMap);
     valueMap[op.getResult()] =
         b.create<hivmave::VFAddOp>(loc, vectorX2AveType(b.getContext()), lhs, rhs, mask).getResult();
     return success();
 }
 
-static LogicalResult lowerStoreX2(::tla::StoreX2Op op, OpBuilder& b, DenseMap<Value, Value>& valueMap)
+static LogicalResult emitAlignedStoreX2(Operation* op, OpBuilder& b, Value tile, Value source, Value mask)
+{
+    if (!tile || !source || !mask)
+        return op->emitOpError("could not map destination, source, or mask into the SIMD helper");
+    Location loc = op->getLoc();
+    auto dest = vectorX2Memref(b, loc, tile);
+    if (failed(dest))
+        return op->emitOpError("could not materialize the destination UB address");
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    b.create<hivmave::VFMaskedStoreOp>(loc, hivmave::StoreDist::NORM_B64, *dest, ValueRange{zero}, mask, source);
+    return success();
+}
+
+static void emitComplexStoreX2Transfer(
+    OpBuilder& b, Location loc, ModuleOp module, Type component, Value address, Value source, Value mask, Value count,
+    bool unaligned)
+{
+    Value real = b.create<LLVM::ExtractValueOp>(loc, source, 0);
+    Value imag = b.create<LLVM::ExtractValueOp>(loc, source, 1);
+    Value preg = castMaskToPregType(b, loc, mask, fullPregVecType(b.getContext()));
+    auto symbol = (llvm::Twine("tla_store_complex_x2_") + (unaligned ? "unaligned_" : "update_") +
+                   (component.isF16() ? "f16" : "f32"))
+                      .str();
+    SmallVector<Value> arguments{address, real, imag, castToI32(b, loc, count), preg};
+    SmallVector<Type> types(ValueRange(arguments).getTypes());
+    auto callee = getOrCreateMaskTransferCall(module, loc, symbol, types, {});
+    b.create<func::CallOp>(loc, callee, arguments);
+}
+
+static LogicalResult lowerStoreX2(::tla::StoreX2Op op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap)
 {
     Value tile = valueMap.lookup(op.getDest());
     Value source = valueMap.lookup(op.getSource());
@@ -3016,11 +3234,43 @@ static LogicalResult lowerStoreX2(::tla::StoreX2Op op, OpBuilder& b, DenseMap<Va
     if (!tile || !source || !mask)
         return op.emitOpError("could not map destination, source, or mask into the SIMD helper");
     Location loc = op.getLoc();
-    auto dest = vectorX2Memref(b, loc, tile);
-    if (failed(dest))
-        return op.emitOpError("could not materialize the destination UB address");
-    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
-    b.create<hivmave::VFMaskedStoreOp>(loc, hivmave::StoreDist::NORM_B64, *dest, ValueRange{zero}, mask, source);
+    if (auto component = getComplexComponentType(op.getSource().getType().getElementType())) {
+        if (op.getUnaligned()) {
+            auto address = memrefUbPtr(b, loc, tile);
+            if (failed(address))
+                return op.emitOpError("could not materialize the complex destination UB address");
+            Value count = b.create<arith::ConstantIntOp>(loc, 256 / elementStorageBytes(component), 32);
+            emitComplexStoreX2Transfer(b, loc, module, component, *address, source, mask, count, /*unaligned=*/true);
+            return success();
+        }
+        auto dest = materializeDataMemref(b, loc, tile, component, 512);
+        if (failed(dest))
+            return op.emitOpError("could not materialize the complex destination UB address");
+        Value real = b.create<LLVM::ExtractValueOp>(loc, source, 0);
+        Value imag = b.create<LLVM::ExtractValueOp>(loc, source, 1);
+        auto reg = cast<VectorType>(real.getType());
+        int64_t lanes = reg.getNumElements();
+        auto interleaved = b.create<hivmave::VFInterleaveOp>(loc, TypeRange{reg, reg}, ValueRange{real, imag});
+        // Repeat each complex predicate on both component lanes before storing.
+        Value interleavedMasks = emitPredicateInterleave(b, loc, mask, mask, lanes);
+        for (int64_t i = 0; i < 2; ++i) {
+            Value index = b.create<arith::ConstantIndexOp>(loc, i * lanes);
+            Value predicate = b.create<LLVM::ExtractValueOp>(loc, interleavedMasks, i);
+            b.create<hivmave::VFMaskedStoreOp>(loc, *dest, ValueRange{index}, predicate, interleaved.getResult(i));
+        }
+        return success();
+    }
+    if (!op.getPacked())
+        return emitAlignedStoreX2(op, b, tile, source, mask);
+    auto address = memrefUbPtr(b, loc, tile);
+    if (failed(address))
+        return op.emitOpError("could not materialize the packed destination UB address");
+    auto ptr = LLVM::LLVMPointerType::get(b.getContext());
+    auto preg = fullPregVecType(b.getContext());
+    auto callee =
+        getOrCreateMaskTransferCall(module, loc, "_mlir_ciface_store_x2_pack_b64", {address->getType(), ptr, preg}, {});
+    Value pair = b.create<UnrealizedConversionCastOp>(loc, ptr, source).getResult(0);
+    b.create<func::CallOp>(loc, callee, ValueRange{*address, pair, castMaskToPregType(b, loc, mask, preg)});
     return success();
 }
 
@@ -3028,6 +3278,8 @@ static LogicalResult lowerLoad(
     ::tla::LoadOp loadOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
     AutoFullPredicateCache& fullMasks)
 {
+    if (isa<::tla::VectorSSAx2Type>(loadOp.getResult().getType()))
+        return lowerLoadUnalignNormalX2(loadOp, b, module, valueMap);
     Operation& op = *loadOp.getOperation();
     Location loc = op.getLoc();
     Value source = valueMap.lookup(loadOp.getSource());
@@ -3162,11 +3414,11 @@ static LogicalResult lowerLoad(
             if (suffix.empty())
                 return loadOp.emitError("unsupported element type for DINTLV_B8 load"), failure();
             auto callee = getOrCreateLoadDintlvB8LibraryCall(module, loc, "_mlir_ciface_load_dintlv_b8_" + suffix);
-            auto slotOr = fullMasks.createDintlvResultSlot(b, loc, pairType);
-            if (failed(slotOr))
-                return loadOp.emitError("failed to allocate DINTLV_B8 result slot in outlined func entry"), failure();
-            b.create<func::CallOp>(loc, callee, ValueRange{ptr, *slotOr});
-            pair = b.create<LLVM::LoadOp>(loc, pairType, *slotOr);
+            Value one = b.create<LLVM::ConstantOp>(loc, b.getI32Type(), b.getI32IntegerAttr(1));
+            Type slotPtrType = LLVM::LLVMPointerType::get(b.getContext());
+            Value slot = b.create<LLVM::AllocaOp>(loc, slotPtrType, pairType, one, /*alignment=*/256);
+            b.create<func::CallOp>(loc, callee, ValueRange{ptr, slot});
+            pair = b.create<LLVM::LoadOp>(loc, pairType, slot);
         }
         valueMap[loadOp.getResult()] = b.create<LLVM::ExtractValueOp>(loc, pair, 0);
         valueMap[r2] = b.create<LLVM::ExtractValueOp>(loc, pair, 1);
@@ -3180,37 +3432,10 @@ static LogicalResult lowerLoad(
         auto addr = memrefByteAddrI64(b, loc, source);
         if (failed(addr))
             return loadOp.emitError("failed to compute DINTLV source address"), failure();
-        Value pointer = intToUbPtr(b, loc, *addr);
-        Value constantZero = b.create<arith::ConstantIntOp>(loc, 0, 32);
-        Value distribution = b.create<arith::ConstantIntOp>(loc, static_cast<uint32_t>(pattern), 32);
         Type elemTy = sourceType.getElementType();
         bool usesB32Carrier = isAlignB64Elem(elemTy);
         auto vectorType = usesB32Carrier ? dualTransferCarrierType(b.getContext(), 4) : opCtx->vecType;
-        auto pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {vectorType, vectorType});
-        Value pair;
-        if (elemTy.isF32()) {
-            pair = b.create<hivm_regbaseintrins::Vldsx2V64F32InstrOp>(
-                        loc, pairType, pointer, constantZero, distribution, constantZero)
-                       .getResult();
-        } else if (elemTy.isInteger(32) || usesB32Carrier) {
-            // AscendC DINTLV_B32: b32 deinterleave (i32/u32 share u32 mover).
-            pair = b.create<hivm_regbaseintrins::Vldsx2V64U32InstrOp>(
-                        loc, pairType, pointer, constantZero, distribution, constantZero)
-                       .getResult();
-        } else if (elemTy.isBF16()) {
-            pair = b.create<hivm_regbaseintrins::Vldsx2V128BF16InstrOp>(
-                        loc, pairType, pointer, constantZero, distribution, constantZero)
-                       .getResult();
-        } else if (elemTy.isF16()) {
-            pair = b.create<hivm_regbaseintrins::Vldsx2V128F16InstrOp>(
-                        loc, pairType, pointer, constantZero, distribution, constantZero)
-                       .getResult();
-        } else {
-            // Integer b16 loads preserve bits; signed/unsigned share u16 mover.
-            pair = b.create<hivm_regbaseintrins::Vldsx2V128U16InstrOp>(
-                        loc, pairType, pointer, constantZero, distribution, constantZero)
-                       .getResult();
-        }
+        Value pair = emitVldsx2Dintlv(b, loc, intToUbPtr(b, loc, *addr), vectorType, pattern);
         auto extract = [&](int64_t index) -> Value {
             Value reg = b.create<LLVM::ExtractValueOp>(loc, pair, index);
             if (!usesB32Carrier)
@@ -3327,6 +3552,16 @@ static LogicalResult lowerLoadUpdate(
     Value source = valueMap.lookup(loadOp.getSource());
     if (!source)
         return loadOp.emitError("load_update source is not mapped in vector helper"), failure();
+    if (isa<::tla::VectorSSAx2Type>(loadOp.getResult().getType())) {
+        LogicalResult loaded =
+            loadOp.getUnaligned() ?
+                lowerComplexLoadX2Unaligned(
+                    loadOp, b, module, loadOp.getSource(), loadOp.getResult(), loadOp.getPostUpdateStride(), valueMap) :
+                lowerLoadX2(loadOp, b, loadOp.getSource(), loadOp.getResult(), valueMap);
+        if (failed(loaded))
+            return failure();
+        return lowerVectorX2NextPtr(loadOp, b, source, loadOp.getPostUpdateStride(), loadOp.getNextPtr(), valueMap);
+    }
     auto sourceType = dyn_cast<MemRefType>(source.getType());
     if (!sourceType)
         return loadOp.emitError("load_update source map is not a memref in vector helper"), failure();
@@ -3343,15 +3578,14 @@ static LogicalResult lowerLoadUpdate(
                          dist == ::LoadDist::ds ? "_mlir_ciface_mask_load_ds_update" :
                                                   "_mlir_ciface_mask_load_update";
         auto retptrType = LLVM::LLVMPointerType::get(b.getContext());
-        auto slot = fullMasks.createRetptrSlot(b, loc, retptrType, b.getI64Type());
-        if (failed(slot))
-            return loadOp.emitError("failed to allocate MaskSSA UPDATE load result slot"), failure();
+        Value one = b.create<LLVM::ConstantOp>(loc, b.getI32Type(), b.getI32IntegerAttr(1));
+        Value slot = b.create<LLVM::AllocaOp>(loc, retptrType, b.getI64Type(), one);
         auto pregType = fullPregVecType(b.getContext());
         auto callee =
             getOrCreateMaskTransferCall(module, loc, name, {addr->getType(), b.getI32Type(), retptrType}, {pregType});
-        auto call = b.create<func::CallOp>(loc, callee, ValueRange{*addr, ::tla::castToI32(b, loc, stride), *slot});
+        auto call = b.create<func::CallOp>(loc, callee, ValueRange{*addr, ::tla::castToI32(b, loc, stride), slot});
         valueMap[loadOp.getResult()] = call.getResult(0);
-        Value next = b.create<LLVM::LoadOp>(loc, b.getI64Type(), *slot);
+        Value next = b.create<LLVM::LoadOp>(loc, b.getI64Type(), slot);
         mapUpdateNextPtrI64(loadOp.getNextPtr(), next, valueMap);
         return success();
     }
@@ -3392,14 +3626,14 @@ static LogicalResult lowerLoadUpdate(
         if (!predicate)
             return failure();
         Value preg = castMaskToPregType(b, loc, predicate, fullPregVecType(b.getContext()));
-        auto slotOr = fullMasks.createRetptrSlot(b, loc, LLVM::LLVMPointerType::get(b.getContext()), b.getI64Type());
-        if (failed(slotOr))
-            return loadOp.emitError("failed to allocate load_update retptr slot in outlined func entry"), failure();
-        auto call = b.create<func::CallOp>(loc, callee, ValueRange{*ptrOr, blockStride, repeatStride, preg, *slotOr});
+        Value one = b.create<LLVM::ConstantOp>(loc, b.getI32Type(), b.getI32IntegerAttr(1));
+        Type slotPtrType = LLVM::LLVMPointerType::get(b.getContext());
+        Value slot = b.create<LLVM::AllocaOp>(loc, slotPtrType, b.getI64Type(), one);
+        auto call = b.create<func::CallOp>(loc, callee, ValueRange{*ptrOr, blockStride, repeatStride, preg, slot});
         Value loaded = call.getResult(0);
         if (viaBytes)
             loaded = b.create<mlir::vector::BitCastOp>(loc, opCtx->vecType, loaded).getResult();
-        Value newAddr = b.create<LLVM::LoadOp>(loc, b.getI64Type(), *slotOr);
+        Value newAddr = b.create<LLVM::LoadOp>(loc, b.getI64Type(), slot);
         valueMap[loadOp.getResult()] = loaded;
         mapUpdateNextPtrI64(loadOp.getNextPtr(), newAddr, valueMap);
         return success();
@@ -3462,10 +3696,11 @@ static LogicalResult lowerLoadUnalignUpdate(
     if (!uregIn)
         return op.emitError("load_unalign_update ureg_in not mapped in vector helper"), failure();
     Value secondResult = op.getResult2();
+    const bool isDoubleVL = isa<::tla::VectorSSAx2Type>(op.getResult().getType());
     Type carrierElem = elemType;
     Value firstCount = countBytes;
     Value secondCount;
-    if (secondResult) {
+    if (secondResult || isDoubleVL) {
         int64_t distBytes = std::min<int64_t>(elementStorageBytes(elemType), 4);
         carrierElem = IntegerType::get(b.getContext(), distBytes * 8);
         std::tie(firstCount, secondCount) = splitUnalignUpdateCount(b, loc, countBytes);
@@ -3474,18 +3709,33 @@ static LogicalResult lowerLoadUnalignUpdate(
     if (failed(emitted))
         return op.emitError("unsupported element type for tla.load_unalign_update"), failure();
     auto [first, uregOut, nextPtr] = *emitted;
-    if (secondResult) {
+    if (secondResult || isDoubleVL) {
         // Both halves use the carrier validated by the first emission.
         auto [second, nextUreg, finalPtr] = *emitVldusPost(b, loc, nextPtr, uregOut, secondCount, carrierElem);
         auto pair = b.create<hivmave::VFDeInterleaveOp>(
             loc, TypeRange{first.getType(), first.getType()}, ValueRange{first, second});
-        Type resultType = dataVectorType(b, elemType);
-        auto decode = [&](Value bits) -> Value {
-            return bits.getType() == resultType ? bits :
-                                                  b.create<mlir::vector::BitCastOp>(loc, resultType, bits).getResult();
-        };
-        first = decode(pair->getResult(0));
-        valueMap[secondResult] = decode(pair->getResult(1));
+        if (isDoubleVL) {
+            auto storageType = getVectorX2StorageType(b.getContext());
+            if (failed(storageType))
+                return op.emitOpError("incompatible double-VL register ABI");
+            auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+            Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+            Value storage = b.create<LLVM::AllocaOp>(loc, ptrType, *storageType, one);
+            b.create<LLVM::StoreOp>(
+                loc, pair->getResult(0), getVectorX2WordAddress(b, loc, *storageType, storage, 0, /*inbounds=*/false));
+            b.create<LLVM::StoreOp>(
+                loc, pair->getResult(1), getVectorX2WordAddress(b, loc, *storageType, storage, 1, /*inbounds=*/false));
+            first = b.create<UnrealizedConversionCastOp>(loc, vectorX2AveType(b.getContext()), storage).getResult(0);
+        } else {
+            Type resultType = dataVectorType(b, elemType);
+            auto decode = [&](Value bits) -> Value {
+                return bits.getType() == resultType ?
+                           bits :
+                           b.create<mlir::vector::BitCastOp>(loc, resultType, bits).getResult();
+            };
+            first = decode(pair->getResult(0));
+            valueMap[secondResult] = decode(pair->getResult(1));
+        }
         uregOut = nextUreg;
         nextPtr = finalPtr;
     }
@@ -3513,7 +3763,8 @@ static LogicalResult lowerBitCast(::tla::BitCastOp bitCastOp, OpBuilder& b, Dens
     auto srcVecType = dyn_cast<VectorType>(src.getType());
     if (!srcVecType)
         return bitCastOp.emitError("tla.bitcast source is not a vector value"), failure();
-    Type dstElementType = aveVectorElementType(tlaDstElem);
+    Type component = getComplexComponentType(tlaDstElem);
+    Type dstElementType = component ? component : aveVectorElementType(tlaDstElem);
     // Values stay signless; signedness lives in the !tla.vector type only.
     if (auto intType = dyn_cast<IntegerType>(dstElementType))
         if (!intType.isSignless())
@@ -3522,7 +3773,9 @@ static LogicalResult lowerBitCast(::tla::BitCastOp bitCastOp, OpBuilder& b, Dens
     if (failed(dstLanes))
         return bitCastOp.emitError("unsupported register element width"), failure();
     auto dstVecType = VectorType::get({*dstLanes}, dstElementType);
-    valueMap[bitCastOp.getResult()] = b.create<mlir::vector::BitCastOp>(loc, dstVecType, src).getResult();
+    bool complex = component || getComplexComponentType(tlaSrcElem);
+    valueMap[bitCastOp.getResult()] =
+        complex && srcVecType == dstVecType ? src : b.create<mlir::vector::BitCastOp>(loc, dstVecType, src).getResult();
     return success();
 }
 
@@ -3541,8 +3794,66 @@ static LogicalResult lowerCast(
     auto srcVecType = dyn_cast<VectorType>(src.getType());
     if (!srcVecType)
         return castOp.emitError("tla.cast source is not a vector value"), failure();
-    Type tlaSrcElem = castOp.getSource().getType().getElementType();
-    Type tlaDstElem = castOp.getResult().getType().getElementType();
+    auto sourceType = castOp.getSource().getType();
+    auto resultType = castOp.getResult().getType();
+    const bool wideSource = isa<::tla::VectorSSAx2Type>(sourceType);
+    const bool wideResult = isa<::tla::VectorSSAx2Type>(resultType);
+    if (wideSource || wideResult) {
+        Value mask = castOp.getMask() ? valueMap.lookup(castOp.getMask()) : fullMasks.get(loc, 64);
+        if (!mask)
+            return castOp.emitOpError("requires a live double-VL cast mask");
+        if (wideResult) {
+            // Unpack widens every lane. Cast also zeroes lanes disabled by the mask.
+            auto ctx = b.getContext();
+            auto ptr = LLVM::LLVMPointerType::get(ctx);
+            auto pair = getVectorX2StorageType(ctx);
+            if (failed(pair))
+                return castOp.emitOpError("incompatible double-VL register ABI");
+            Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+            Value slot = b.create<LLVM::AllocaOp>(loc, ptr, *pair, one);
+            auto pregType = fullPregVecType(ctx);
+            Value preg = castMaskToPregType(b, loc, mask, pregType);
+            SmallVector<Value> args{slot, src, preg};
+            StringRef symbol = "_mlir_ciface_cast_i32_to_i64_reg_x2";
+            if (srcVecType.getElementType().isF32()) {
+                symbol = "_mlir_ciface_cast_f32_to_i64_reg_x2";
+                args.push_back(b.create<arith::ConstantIntOp>(loc, castOp.getTrait()[1], 32));
+                args.push_back(b.create<arith::ConstantIntOp>(loc, castOp.getTrait()[2], 32));
+            }
+            auto callee = getOrCreateMaskTransferCall(module, loc, symbol, ValueRange(args).getTypes(), {});
+            b.create<func::CallOp>(loc, callee, args);
+            valueMap[castOp.getResult()] =
+                b.create<UnrealizedConversionCastOp>(loc, vectorX2AveType(ctx), slot).getResult(0);
+        } else if (cast<::tla::VectorSSAType>(resultType).getElementType().isSignlessInteger(32)) {
+            auto ptr = LLVM::LLVMPointerType::get(b.getContext());
+            auto pregType = fullPregVecType(b.getContext());
+            auto dest = VectorType::get({64}, b.getI32Type());
+            auto callee = getOrCreateMaskTransferCall(
+                module, loc, "_mlir_ciface_cast_i64_to_i32_reg_x2", {ptr, pregType, b.getI32Type()}, {dest});
+            Value pair = b.create<UnrealizedConversionCastOp>(loc, ptr, src).getResult(0);
+            Value sat = b.create<arith::ConstantIntOp>(loc, castOp.getTrait()[1], 32);
+            valueMap[castOp.getResult()] =
+                b.create<func::CallOp>(loc, callee, ValueRange{pair, castMaskToPregType(b, loc, mask, pregType), sat})
+                    .getResult(0);
+        } else if (cast<::tla::VectorSSAType>(resultType).getElementType().isF32()) {
+            auto dest = VectorType::get({64}, b.getF32Type());
+            auto ptr = LLVM::LLVMPointerType::get(b.getContext());
+            auto pregType = fullPregVecType(b.getContext());
+            auto callee = getOrCreateMaskTransferCall(
+                module, loc, "_mlir_ciface_cast_int64_t_to_float", {ptr, pregType, b.getI32Type()}, {dest});
+            Value pair = b.create<UnrealizedConversionCastOp>(loc, ptr, src).getResult(0);
+            Value preg = castMaskToPregType(b, loc, mask, pregType);
+            Value rounding = b.create<arith::ConstantIntOp>(
+                loc, mapB64IntToFloatRoundCode(static_cast<::RoundMode>(castOp.getTrait()[2])), 32);
+            valueMap[castOp.getResult()] =
+                b.create<func::CallOp>(loc, callee, ValueRange{pair, preg, rounding}).getResult(0);
+        } else {
+            return castOp.emitError("unsupported double-VL Int64 cast destination");
+        }
+        return success();
+    }
+    Type tlaSrcElem = cast<::tla::VectorSSAType>(sourceType).getElementType();
+    Type tlaDstElem = cast<::tla::VectorSSAType>(resultType).getElementType();
     auto dstLanesOr = getVectorLaneCount(tlaDstElem);
     if (failed(dstLanesOr))
         return castOp.emitError("unsupported tla.cast destination element type"), failure();
@@ -3649,6 +3960,114 @@ static LogicalResult lowerFull(
 {
     Operation& op = *fullOp.getOperation();
     Location loc = op.getLoc();
+    Type result = fullOp.getResult().getType();
+    bool doubleVl = isa<::tla::VectorSSAx2Type>(result);
+    if (Type component = getComplexComponentType(tlaElementOr(result, result))) {
+        auto ctx = deriveVecCtxForElement(component);
+        if (failed(ctx))
+            return fullOp.emitOpError("unsupported complex component type");
+        Type reg = ctx->vecType;
+        Value mask;
+        if (fullOp.getMask()) {
+            mask = valueMap.lookup(fullOp.getMask());
+            if (!mask)
+                return fullOp.emitOpError("could not map the complex broadcast mask");
+            if (!doubleVl) {
+                // Compact the complex-element predicate for the separate component registers.
+                auto pregType = fullPregVecType(b.getContext());
+                Value lower = b.create<arith::ConstantIntOp>(loc, 0, 32);
+                mask = b.create<hivm_regbaseintrins::PpackInstrOp>(
+                    loc, pregType, castMaskToPregType(b, loc, mask, pregType), lower);
+            }
+        }
+        Value real, imag;
+        if (Value imagInput = fullOp.getImag()) {
+            real = lookupOrCloneScalarValue(b, fullOp.getValue(), valueMap);
+            imag = lookupOrCloneScalarValue(b, imagInput, valueMap);
+            if (!real || !imag)
+                return fullOp.emitOpError("could not map the scalar components into the SIMD region");
+            auto broadcast = [&](Value scalar) -> Value {
+                if (mask)
+                    return b.create<hivmave::VFBroadcastScalarMaskOp>(loc, reg, scalar, mask).getRes();
+                return b.create<hivmave::VFBroadcastScalarOp>(loc, reg, scalar).getRes();
+            };
+            real = broadcast(real);
+            imag = broadcast(imag);
+        } else {
+            Value source = valueMap.lookup(fullOp.getValue());
+            if (!source)
+                return fullOp.emitOpError("could not map the complex source register into the SIMD region");
+            if (doubleVl) {
+                real = b.create<LLVM::ExtractValueOp>(loc, source, 0);
+                imag = b.create<LLVM::ExtractValueOp>(loc, source, 1);
+            } else {
+                auto parts = b.create<hivmave::VFDeInterleaveOp>(loc, TypeRange{reg, reg}, ValueRange{source, source});
+                real = parts.getResult(0);
+                imag = parts.getResult(1);
+            }
+            if (!mask)
+                mask = fullMasks.get(loc, ctx->vecType.getNumElements());
+            real = b.create<hivmave::VFBroadcastVectorOp>(loc, reg, real, mask, true).getRes();
+            imag = b.create<hivmave::VFBroadcastVectorOp>(loc, reg, imag, mask, true).getRes();
+        }
+        if (doubleVl) {
+            auto pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {reg, reg});
+            Value pair = b.create<LLVM::UndefOp>(loc, pairType);
+            pair = b.create<LLVM::InsertValueOp>(loc, pair, real, ArrayRef<int64_t>{0});
+            valueMap[fullOp.getResult()] = b.create<LLVM::InsertValueOp>(loc, pair, imag, ArrayRef<int64_t>{1});
+        } else {
+            auto result = b.create<hivmave::VFInterleaveOp>(loc, TypeRange{reg, reg}, ValueRange{real, imag});
+            valueMap[fullOp.getResult()] = result.getResult(0);
+        }
+        return success();
+    }
+    if (doubleVl) {
+        const bool vector = isa<::tla::VectorSSAx2Type>(fullOp.getValue().getType());
+        Value source =
+            vector ? valueMap.lookup(fullOp.getValue()) : lookupOrCloneScalarValue(b, fullOp.getValue(), valueMap);
+        Value mask = fullOp.getMask() ? valueMap.lookup(fullOp.getMask()) : fullMasks.get(loc, 64);
+        if (!source || !mask)
+            return fullOp.emitOpError("could not materialize double-VL broadcast inputs");
+        Type result = vectorX2AveType(b.getContext());
+        auto resultTlaType = cast<::tla::VectorSSAx2Type>(fullOp.getResult().getType());
+        if (resultTlaType.getElementType().isInteger(64)) {
+            auto ctx = b.getContext();
+            auto pair = getVectorX2StorageType(ctx);
+            if (failed(pair))
+                return fullOp.emitOpError("incompatible double-VL register ABI");
+            auto ptr = LLVM::LLVMPointerType::get(ctx);
+            auto preg = fullPregVecType(ctx);
+            Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+            Value slot = b.create<LLVM::AllocaOp>(loc, ptr, *pair, one);
+            Value pregValue = castMaskToPregType(b, loc, mask, preg);
+            SmallVector<Value> args{slot};
+            std::string symbol;
+            if (vector) {
+                symbol = "_mlir_ciface_vdup_int64_t";
+                args.push_back(b.create<UnrealizedConversionCastOp>(loc, ptr, source).getResult(0));
+                args.push_back(pregValue);
+                args.push_back(b.create<arith::ConstantIntOp>(loc, 0, 32));
+            } else {
+                symbol = "_mlir_ciface_vdups_int64_t";
+                if (auto intTy = dyn_cast<IntegerType>(source.getType()); intTy && intTy.isUnsigned())
+                    source = b.create<UnrealizedConversionCastOp>(loc, b.getI64Type(), source).getResult(0);
+                else if (source.getType() != b.getI64Type())
+                    source = ::tla::castValueToI64(b, loc, source);
+                args.push_back(source);
+                args.push_back(pregValue);
+            }
+            auto callee = getOrCreateMaskTransferCall(module, loc, symbol, ValueRange(args).getTypes(), {});
+            b.create<func::CallOp>(loc, callee, args);
+            valueMap[fullOp.getResult()] = b.create<UnrealizedConversionCastOp>(loc, result, slot).getResult(0);
+        } else if (vector) {
+            valueMap[fullOp.getResult()] =
+                b.create<hivmave::VFBroadcastVectorOp>(loc, result, source, mask, true).getRes();
+        } else {
+            valueMap[fullOp.getResult()] =
+                b.create<hivmave::VFBroadcastScalarMaskOp>(loc, result, source, mask).getRes();
+        }
+        return success();
+    }
     // No vector operand to key off: the broadcast width comes from the result
     // VectorSSA element type.
     auto resultType = dyn_cast<::tla::VectorSSAType>(fullOp.getResult().getType());
@@ -3669,11 +4088,11 @@ static LogicalResult lowerFull(
         mask = allTrueMaskFor(fullMasks, loc, opCtx->vecType, fullOp.getResult().getType());
     }
 
-    // A one-lane vector fragment source (e.g. a tla.reduce result) is already
-    // register-resident; broadcast lane 0 across the register with AVE
-    // vector_broadcast. This stays entirely in the vector register file and
-    // avoids reading a vector lane into a scalar register, which the SIMD
-    // backend cannot legalize.
+    // A vector source (a one-lane fragment such as a tla.reduce result, or a
+    // full-width register) is already register-resident; broadcast lane 0
+    // across the register with AVE vector_broadcast. This stays entirely in the
+    // vector register file and avoids reading a vector lane into a scalar
+    // register, which the SIMD backend cannot legalize.
     if (Value mapped = valueMap.lookup(fullOp.getValue())) {
         if (auto srcVecType = dyn_cast<VectorType>(mapped.getType())) {
             if (srcVecType.getElementType() != carrierElem)
@@ -3747,6 +4166,13 @@ static LogicalResult lowerArange(
     Value start = lookupOrCloneScalarValue(b, arangeOp.getStart(), valueMap);
     if (!start)
         return failure();
+    if (isa<::tla::VectorSSAx2Type>(arangeOp.getResult().getType())) {
+        auto mode = arangeOp.getOrder() == "increase" ? hivmave::VCIType::INCREASE : hivmave::VCIType::DECREASE;
+        auto order = hivmave::VCITypeAttr::get(b.getContext(), mode);
+        valueMap[arangeOp.getResult()] =
+            b.create<hivmave::VFVCIOp>(loc, vectorX2AveType(b.getContext()), start, order).getRes();
+        return success();
+    }
     // Width comes from the result VectorSSA element type.
     auto resultType = dyn_cast<::tla::VectorSSAType>(arangeOp.getResult().getType());
     if (!resultType)
@@ -3849,6 +4275,143 @@ static Value callB64Arithmetic(
     return b.create<func::CallOp>(loc, callee, args).getResult(0);
 }
 
+static LogicalResult lowerVectorX2Logical(
+    Operation& op, StringRef mnemonic, Value lhs, Value rhs, Value mask, bool rhsIsPair, OpBuilder& b, ModuleOp module,
+    DenseMap<Value, Value>& valueMap)
+{
+    Location loc = op.getLoc();
+    auto ctx = b.getContext();
+    auto pair = getVectorX2StorageType(ctx);
+    if (failed(pair))
+        return op.emitOpError("incompatible double-VL register ABI");
+    auto ptr = LLVM::LLVMPointerType::get(ctx);
+    auto preg = fullPregVecType(ctx);
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+    Value slot = b.create<LLVM::AllocaOp>(loc, ptr, *pair, one);
+    Value input = b.create<UnrealizedConversionCastOp>(loc, ptr, lhs).getResult(0);
+    SmallVector<Value> args{slot, input};
+    if (rhs) {
+        if (rhsIsPair)
+            rhs = b.create<UnrealizedConversionCastOp>(loc, ptr, rhs).getResult(0);
+        args.push_back(rhs);
+    }
+    args.push_back(castMaskToPregType(b, loc, mask, preg));
+    std::string symbol = (Twine("_mlir_ciface_") + mnemonic + "_x2").str();
+    auto callee = getOrCreateMaskTransferCall(module, loc, symbol, ValueRange(args).getTypes(), {});
+    b.create<func::CallOp>(loc, callee, args);
+    valueMap[op.getResult(0)] = b.create<UnrealizedConversionCastOp>(loc, lhs.getType(), slot).getResult(0);
+    return success();
+}
+
+static LogicalResult lowerVectorX2Arithmetic(
+    Operation& op, StringRef mnemonic, Value lhs, Value rhs, Value mask, bool rhsIsPair, OpBuilder& b, ModuleOp module,
+    DenseMap<Value, Value>& valueMap)
+{
+    Location loc = op.getLoc();
+    auto ctx = b.getContext();
+    auto pair = getVectorX2StorageType(ctx);
+    if (failed(pair))
+        return op.emitOpError("incompatible double-VL register ABI");
+    auto ptr = LLVM::LLVMPointerType::get(ctx);
+    auto preg = fullPregVecType(ctx);
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+    Value slot = b.create<LLVM::AllocaOp>(loc, ptr, *pair, one);
+    Value lhsPtr = b.create<UnrealizedConversionCastOp>(loc, ptr, lhs).getResult(0);
+    SmallVector<Value> args{slot, lhsPtr};
+    if (rhsIsPair)
+        args.push_back(b.create<UnrealizedConversionCastOp>(loc, ptr, rhs).getResult(0));
+    else {
+        if (auto intTy = dyn_cast<IntegerType>(rhs.getType()); intTy && intTy.isUnsigned())
+            rhs = b.create<UnrealizedConversionCastOp>(loc, b.getI64Type(), rhs).getResult(0);
+        else if (rhs.getType() != b.getI64Type())
+            rhs = ::tla::castValueToI64(b, loc, rhs);
+        args.push_back(rhs);
+    }
+    args.push_back(castMaskToPregType(b, loc, mask, preg));
+
+    StringRef symbol;
+    if (mnemonic == "add")
+        symbol = "_mlir_ciface_vadd_int64_t";
+    else if (mnemonic == "sub")
+        symbol = "_mlir_ciface_vsub_int64_t";
+    else if (mnemonic == "mul")
+        symbol = rhsIsPair ? "_mlir_ciface_vmul_int64_t" : "_mlir_ciface_vmuls_int64_t";
+    else
+        return op.emitOpError("unsupported double-VL arithmetic helper: ") << mnemonic;
+
+    auto callee = getOrCreateMaskTransferCall(module, loc, symbol, ValueRange(args).getTypes(), {});
+    b.create<func::CallOp>(loc, callee, args);
+    valueMap[op.getResult(0)] = b.create<UnrealizedConversionCastOp>(loc, lhs.getType(), slot).getResult(0);
+    return success();
+}
+
+static StringRef getB64CompareModeName(StringRef mode, bool isUnsigned)
+{
+    if (!isUnsigned || mode == "eq" || mode == "ne")
+        return mode;
+    return llvm::StringSwitch<StringRef>(mode)
+        .Case("lt", "ult")
+        .Case("le", "ule")
+        .Case("gt", "ugt")
+        .Case("ge", "uge")
+        .Default(mode);
+}
+
+static LogicalResult lowerVectorX2Compare(
+    ::tla::CmpOp op, Value lhs, Value rhs, Value mask, bool rhsIsPair, OpBuilder& b, ModuleOp module,
+    DenseMap<Value, Value>& valueMap)
+{
+    Location loc = op.getLoc();
+    auto ctx = b.getContext();
+    auto ptr = LLVM::LLVMPointerType::get(ctx);
+    auto preg = fullPregVecType(ctx);
+    auto lhsTlaType = cast<::tla::VectorSSAx2Type>(op.getLhs().getType());
+    const bool isUnsigned = lhsTlaType.getElementType().isUnsignedInteger(64);
+    StringRef mode = getB64CompareModeName(op.getMode(), isUnsigned);
+    StringRef prefix = rhsIsPair ? "_mlir_ciface_vcmp_" : "_mlir_ciface_vcmps_";
+    StringRef suffix = isUnsigned && mode != "eq" && mode != "ne" ? "_uint64_t" : "_int64_t";
+    std::string symbol = (Twine(prefix) + mode + suffix).str();
+
+    Value lhsPtr = b.create<UnrealizedConversionCastOp>(loc, ptr, lhs).getResult(0);
+    SmallVector<Value> args{lhsPtr};
+    if (rhsIsPair) {
+        args.push_back(b.create<UnrealizedConversionCastOp>(loc, ptr, rhs).getResult(0));
+    } else {
+        if (auto intTy = dyn_cast<IntegerType>(rhs.getType()); intTy && intTy.isUnsigned())
+            rhs = b.create<UnrealizedConversionCastOp>(loc, b.getI64Type(), rhs).getResult(0);
+        else if (rhs.getType() != b.getI64Type())
+            rhs = ::tla::castValueToI64(b, loc, rhs);
+        args.push_back(rhs);
+    }
+    args.push_back(castMaskToPregType(b, loc, mask, preg));
+    auto callee = getOrCreateMaskTransferCall(module, loc, symbol, ValueRange(args).getTypes(), {preg});
+    valueMap[op.getResult()] = b.create<func::CallOp>(loc, callee, args).getResult(0);
+    return success();
+}
+
+static LogicalResult lowerVectorX2Select(
+    Operation& op, Value mask, Value first, Value second, OpBuilder& b, ModuleOp module,
+    DenseMap<Value, Value>& valueMap)
+{
+    Location loc = op.getLoc();
+    auto ctx = b.getContext();
+    auto pair = getVectorX2StorageType(ctx);
+    if (failed(pair))
+        return op.emitOpError("incompatible double-VL register ABI");
+    auto ptr = LLVM::LLVMPointerType::get(ctx);
+    auto preg = fullPregVecType(ctx);
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+    Value slot = b.create<LLVM::AllocaOp>(loc, ptr, *pair, one);
+    Value firstPtr = b.create<UnrealizedConversionCastOp>(loc, ptr, first).getResult(0);
+    Value secondPtr = b.create<UnrealizedConversionCastOp>(loc, ptr, second).getResult(0);
+    SmallVector<Value> args{slot, castMaskToPregType(b, loc, mask, preg), firstPtr, secondPtr};
+    auto callee =
+        getOrCreateMaskTransferCall(module, loc, "_mlir_ciface_vsel_int64_t", ValueRange(args).getTypes(), {});
+    b.create<func::CallOp>(loc, callee, args);
+    valueMap[op.getResult(0)] = b.create<UnrealizedConversionCastOp>(loc, first.getType(), slot).getResult(0);
+    return success();
+}
+
 static LogicalResult lowerVectorBinary(
     Operation& op, const VectorOpInfo* info, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
     AutoFullPredicateCache& fullMasks)
@@ -3886,12 +4449,24 @@ static LogicalResult lowerVectorBinary(
     }
     // createVectorBinaryResult peels unsigned from the tla lhs type.
     Type elementType = tlaElementOr(operands.lhs.getType(), opVecType.getElementType());
+    if (isa<::tla::VectorSSAx2Type>(operands.lhs.getType()) && (isBitwise || isShift(info->kind))) {
+        StringRef name = info->mnemonic;
+        if (isShift(info->kind) && isUnsignedInt(elementType))
+            name = info->kind == VectorBinaryKind::ShiftLeft ? "shift_left_unsigned" : "shift_right_unsigned";
+        return lowerVectorX2Logical(op, name, lhs, rhs, mask, isBitwise, b, module, valueMap);
+    }
+    if (isa<::tla::VectorSSAx2Type>(operands.lhs.getType()) && opVecType.getElementType().isInteger(64) &&
+        (info->kind == VectorBinaryKind::Add || info->kind == VectorBinaryKind::Sub ||
+         info->kind == VectorBinaryKind::Mul))
+        return lowerVectorX2Arithmetic(op, info->mnemonic, lhs, rhs, mask, true, b, module, valueMap);
     Value result;
     if (info->kind == VectorBinaryKind::Max && elementType.isSignlessInteger(64))
         result = createInt64Max(b, loc, module, opVecType, lhs, rhs, mask, static_cast<bool>(operands.mask));
     else if (isShift(info->kind) && opVecType.getElementType().isInteger(64))
         result = lowerShift64(b, loc, module, *info, lhs, rhs, mask);
-    else if (opVecType.getElementType().isInteger(64) && isa<IntegerType>(elementType))
+    else if (
+        !isa<::tla::VectorSSAx2Type>(operands.lhs.getType()) && opVecType.getElementType().isInteger(64) &&
+        isa<IntegerType>(elementType))
         result = callB64Arithmetic(
             b, loc, module, info->mnemonic, elementType, {lhs, rhs}, mask, static_cast<bool>(operands.mask));
     else
@@ -3927,6 +4502,11 @@ static LogicalResult lowerVectorScalarBinary(
     auto opCtx = deriveVecCtxForElement(tlaElementOr(operands.lhs.getType(), lhsTy.getElementType()));
     if (failed(opCtx))
         return failure();
+    const bool isDoubleVL = isa<::tla::VectorSSAx2Type>(operands.lhs.getType());
+    if (isDoubleVL) {
+        opCtx->vecType = lhsTy;
+        opCtx->lanes = lhsTy.getNumElements();
+    }
     auto scalarOr = materializeVectorScalarValue(b, *info, valueMap, *opCtx);
     if (failed(scalarOr))
         return failure();
@@ -3938,11 +4518,19 @@ static LogicalResult lowerVectorScalarBinary(
     } else {
         mask = fullMasks.get(loc, opCtx->lanes);
     }
+    if (isDoubleVL && isShift(info->kind)) {
+        StringRef name = info->mnemonic;
+        if (isUnsignedInt(opCtx->elementType))
+            name = info->kind == VectorBinaryKind::ShiftLeft ? "shift_lefts_unsigned" : "shift_rights_unsigned";
+        return lowerVectorX2Logical(op, name, lhs, *scalarOr, mask, false, b, module, valueMap);
+    }
+    if (isDoubleVL && opCtx->elementType.isInteger(64) && info->kind == VectorBinaryKind::Mul)
+        return lowerVectorX2Arithmetic(op, "mul", lhs, *scalarOr, mask, false, b, module, valueMap);
     if (isShift(info->kind) && opCtx->elementType.isInteger(64)) {
         valueMap[op.getResult(0)] = lowerShift64(b, loc, module, *info, lhs, *scalarOr, mask);
         return success();
     }
-    if (opCtx->vecType.getElementType().isInteger(64) && isa<IntegerType>(opCtx->elementType) &&
+    if (!isDoubleVL && opCtx->vecType.getElementType().isInteger(64) && isa<IntegerType>(opCtx->elementType) &&
         !(info->kind == VectorBinaryKind::Max && opCtx->elementType.isSignlessInteger(64))) {
         valueMap[op.getResult(0)] = callB64Arithmetic(
             b, loc, module, info->mnemonic, opCtx->elementType, {lhs, *scalarOr}, mask,
@@ -4022,6 +4610,46 @@ static LogicalResult lowerReduce(
     Value operand = valueMap.lookup(reduceOp->getOperand(0));
     if (!operand)
         return failure();
+    if (auto wide = dyn_cast<::tla::VectorSSAx2Type>(reduceOp.getOperand().getType())) {
+        Value mask = valueMap.lookup(reduceOp.getMask());
+        if (!mask)
+            return reduceOp.emitOpError("requires a live double-VL reduction mask");
+        auto kind = getAveReductionCombiningKind(reduceOp, wide.getElementType());
+        if (failed(kind))
+            return failure();
+        if (wide.getElementType().isInteger(64)) {
+            auto kindAttr = reduceOp->getAttrOfType<StringAttr>("kind");
+            if (!kindAttr)
+                return reduceOp.emitOpError("tla.reduce requires string kind attribute");
+            StringRef suffix = wide.getElementType().isUnsignedInteger() ? "_uint64_t" : "_int64_t";
+            std::string symbol;
+            if (kindAttr.getValue() == "add")
+                symbol = "_mlir_ciface_vcadd_int64_t";
+            else if (kindAttr.getValue() == "max")
+                symbol = (Twine("_mlir_ciface_vcmax") + suffix).str();
+            else if (kindAttr.getValue() == "min")
+                symbol = (Twine("_mlir_ciface_vcmin") + suffix).str();
+            else
+                return reduceOp.emitOpError("unsupported double-VL reduction kind: ") << kindAttr.getValue();
+
+            auto pair = getVectorX2StorageType(b.getContext());
+            if (failed(pair))
+                return reduceOp.emitOpError("incompatible double-VL register ABI");
+            auto ptr = LLVM::LLVMPointerType::get(b.getContext());
+            Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+            Value slot = b.create<LLVM::AllocaOp>(loc, ptr, *pair, one);
+            Value input = b.create<UnrealizedConversionCastOp>(loc, ptr, operand).getResult(0);
+            Value preg = castMaskToPregType(b, loc, mask, fullPregVecType(b.getContext()));
+            auto callee = getOrCreateMaskTransferCall(module, loc, symbol, {ptr, ptr, preg.getType()}, {});
+            b.create<func::CallOp>(loc, callee, ValueRange{slot, input, preg});
+            valueMap[op.getResult(0)] =
+                b.create<UnrealizedConversionCastOp>(loc, vectorX2AveType(b.getContext()), slot).getResult(0);
+            return success();
+        }
+        valueMap[op.getResult(0)] =
+            b.create<hivmave::ReductionOp>(loc, operand.getType(), *kind, operand, mask).getResult();
+        return success();
+    }
     // AVE operand is signless; CombiningKind UMAX/UMIN needs the tla element type.
     auto operandTy = dyn_cast<VectorType>(operand.getType());
     if (!operandTy)
@@ -4181,13 +4809,26 @@ static LogicalResult lowerPairWise(
     return success();
 }
 
-static LogicalResult lowerPack(::tla::PackOp packOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap)
+static LogicalResult lowerPack(
+    ::tla::PackOp packOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
+    AutoFullPredicateCache& fullMasks)
 {
     Location loc = packOp.getLoc();
     Value src = valueMap.lookup(packOp.getSrc());
     if (!src)
         return failure();
 
+    if (isa<::tla::VectorSSAx2Type>(packOp.getSrc().getType())) {
+        auto resultType = VectorType::get({64}, b.getI32Type());
+        Value mask = fullMasks.get(loc, 64);
+        auto part = mapCastPart(b, ::RegSlot::zero);
+        // With saturation disabled, signed and unsigned inputs have identical low words.
+        valueMap[packOp.getResult()] = b.create<hivmave::VFTruncIOp>(
+                                            loc, resultType, src, mask, b.getBoolAttr(false), part,
+                                            hivmave::VCVT_PPTypeAttr(), hivm::UnsignedModeAttr())
+                                           .getResult();
+        return success();
+    }
     if (isa<::tla::VectorSSAType>(packOp.getSrc().getType())) {
         auto srcType = cast<::tla::VectorSSAType>(packOp.getSrc().getType());
         auto dstType = cast<::tla::VectorSSAType>(packOp.getResult().getType());
@@ -4213,7 +4854,8 @@ static LogicalResult lowerPack(::tla::PackOp packOp, OpBuilder& b, ModuleOp modu
 }
 
 static LogicalResult lowerUnpack(
-    ::tla::UnpackOp unpackOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap)
+    ::tla::UnpackOp unpackOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
+    AutoFullPredicateCache& fullMasks)
 {
     Location loc = unpackOp.getLoc();
     Value src = valueMap.lookup(unpackOp.getSrc());
@@ -4226,6 +4868,21 @@ static LogicalResult lowerUnpack(
         Value pregSrc = castMaskToPregType(b, loc, src, pregType);
         valueMap[unpackOp.getResult()] =
             b.create<hivm_regbaseintrins::PunpackInstrOp>(loc, pregType, pregSrc, part).getResult();
+        return success();
+    }
+    if (auto wide = dyn_cast<::tla::VectorSSAx2Type>(unpackOp.getResult().getType())) {
+        auto dstType = vectorX2AveType(b.getContext());
+        Value mask = fullMasks.get(loc, 64);
+        auto part = mapCastPart(b, ::RegSlot::zero);
+        auto pp = hivmave::VCVT_PPTypeAttr();
+        // The 2×VL destination holds all source lanes. AVE legalization
+        // selects the widening helper and supplies the register-pair ABI.
+        if (wide.getElementType().isUnsignedInteger(64))
+            valueMap[unpackOp.getResult()] =
+                b.create<hivmave::VFExtUIOp>(loc, dstType, src, mask, part, pp).getResult();
+        else
+            valueMap[unpackOp.getResult()] =
+                b.create<hivmave::VFExtSIOp>(loc, dstType, src, mask, part, pp).getResult();
         return success();
     }
     // Preserve TLA signedness in the symbol; CANN selects sign/zero extension.
@@ -4261,8 +4918,8 @@ static LogicalResult lowerMull(::tla::MullOp op, OpBuilder& b, DenseMap<Value, V
 
 template <typename CarryOp>
 static LogicalResult lowerB32CarryOp(
-    CarryOp op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks,
-    StringRef signedSymbol, StringRef unsignedSymbol)
+    CarryOp op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, StringRef signedSymbol,
+    StringRef unsignedSymbol)
 {
     Value lhs = valueMap.lookup(op.getLhs());
     Value rhs = valueMap.lookup(op.getRhs());
@@ -4289,15 +4946,14 @@ static LogicalResult lowerB32CarryOp(
     Type ubPtr = getUbPtrType(b.getContext());
     // This nonescaping BC out parameter is promoted after the always-inline
     // helpers are linked. A kernel UB tensor would leave a real memory round trip.
-    auto scratch = fullMasks.createRetptrSlot(b, loc, ubPtr, preg, /*alignment=*/32);
-    if (failed(scratch))
-        return op.emitError("could not reserve the carry predicate out parameter"), failure();
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI32Type(), b.getI32IntegerAttr(1));
+    Value scratch = b.create<LLVM::AllocaOp>(loc, ubPtr, preg, one, /*alignment=*/32);
     auto helper = declareRawCall(name, b.getFunctionType({vec, vec, preg, preg, ubPtr}, {vec}));
-    auto result = b.create<func::CallOp>(loc, helper, ValueRange{lhs, rhs, carry, mask, *scratch});
+    auto result = b.create<func::CallOp>(loc, helper, ValueRange{lhs, rhs, carry, mask, scratch});
     valueMap[op->getResult(0)] = result.getResult(0);
     if (!op.getCarryOut().use_empty()) {
         auto read = declareRawCall("tla_b32_read_carry", b.getFunctionType({ubPtr}, {preg}));
-        valueMap[op.getCarryOut()] = b.create<func::CallOp>(loc, read, ValueRange{*scratch}).getResult(0);
+        valueMap[op.getCarryOut()] = b.create<func::CallOp>(loc, read, ValueRange{scratch}).getResult(0);
     }
     return success();
 }
@@ -4318,25 +4974,9 @@ static LogicalResult lowerInterleave(
 
     if (isa<::tla::MaskSSAType>(interleaveOp.getSrc0().getType())) {
         auto maskType = cast<::tla::MaskSSAType>(interleaveOp.getSrc0().getType());
-        auto pregType = fullPregVecType(b.getContext());
-        src0 = castMaskToPregType(b, loc, src0, pregType);
-        src1 = castMaskToPregType(b, loc, src1, pregType);
-        auto pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {pregType, pregType});
-        Operation* intrinsic = nullptr;
-        switch (maskType.getPhysicalLanes()) {
-            case 256:
-                intrinsic = b.create<hivm_regbaseintrins::PintlvB8InstrOp>(loc, pairType, src0, src1);
-                break;
-            case 128:
-                intrinsic = b.create<hivm_regbaseintrins::PintlvB16InstrOp>(loc, pairType, src0, src1);
-                break;
-            case 64:
-                intrinsic = b.create<hivm_regbaseintrins::PintlvB32InstrOp>(loc, pairType, src0, src1);
-                break;
-            default:
-                return interleaveOp.emitError("supports only b8, b16, and b32 predicate interleave"), failure();
-        }
-        Value aggregate = intrinsic->getResult(0);
+        Value aggregate = emitPredicateInterleave(b, loc, src0, src1, maskType.getPhysicalLanes());
+        if (!aggregate)
+            return interleaveOp.emitError("supports only b8, b16, and b32 predicate interleave"), failure();
         valueMap[interleaveOp.getDst0()] = b.create<LLVM::ExtractValueOp>(loc, aggregate, 0);
         valueMap[interleaveOp.getDst1()] = b.create<LLVM::ExtractValueOp>(loc, aggregate, 1);
         return success();
@@ -4405,7 +5045,91 @@ static LogicalResult lowerDeInterleave(
     return success();
 }
 
-/// tla.gather: per-lane indexed load from a UB tile.
+static LogicalResult lowerBlockGather(
+    ::tla::GatherOp op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
+    AutoFullPredicateCache& fullMasks, Value src, Value offsets)
+{
+    Location loc = op.getLoc();
+    auto element = cast<::tla::VectorSSAType>(op.getResult().getType()).getElementType();
+    auto ctx = deriveVecCtxForElement(element);
+    if (failed(ctx))
+        return failure();
+
+    // A single helper signature covers all sizes and offsets of a given element type.
+    auto type = cast<MemRefType>(src.getType());
+    auto layout = StridedLayoutAttr::get(b.getContext(), ShapedType::kDynamic, {ShapedType::kDynamic});
+    auto abiType = MemRefType::get({ShapedType::kDynamic}, type.getElementType(), layout, type.getMemorySpace());
+    if (type != abiType)
+        src = b.create<mlir::memref::CastOp>(loc, abiType, src);
+
+    // The physical predicate always uses b32 spacing, including b8 and b64 data.
+    Value mask = op.getMask() ? valueMap.lookup(op.getMask()) : fullMasks.get(loc, 64);
+    if (!mask)
+        return failure();
+    auto pregType = fullPregVecType(b.getContext());
+    mask = castMaskToPregType(b, loc, mask, pregType);
+    auto indexType = VectorType::get({64}, b.getI32Type());
+    if (offsets.getType() != indexType)
+        offsets = b.create<UnrealizedConversionCastOp>(loc, indexType, offsets).getResult(0);
+
+    std::string name = getGatherLibraryCallName(element, /*block=*/true);
+    if (name.empty())
+        return op.emitOpError("unsupported block gather element type: ") << element;
+    auto callee = module.lookupSymbol<func::FuncOp>(name);
+    if (!callee) {
+        OpBuilder moduleBuilder(module.getBodyRegion());
+        auto fnType = FunctionType::get(b.getContext(), {abiType, indexType, pregType}, {ctx->vecType});
+        callee = moduleBuilder.create<func::FuncOp>(loc, name, fnType);
+        annotateAivLibraryCall(callee);
+    }
+    valueMap[op.getResult()] = b.create<func::CallOp>(loc, callee, ValueRange{src, offsets, mask}).getResult(0);
+    return success();
+}
+
+static Value loadVectorX2LowWords(OpBuilder& b, Location loc, LLVM::LLVMStructType pairType, Value pair)
+{
+    auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+    Value storage = b.create<UnrealizedConversionCastOp>(loc, ptrType, pair).getResult(0);
+    // The first register holds the low 32 bits of every element in lane order.
+    Value low = getVectorX2WordAddress(b, loc, pairType, storage, 0, /*inbounds=*/true);
+    return b.create<LLVM::LoadOp>(loc, getVectorX2RegisterType(b.getContext()), low);
+}
+
+static LogicalResult lowerGatherX2(
+    ::tla::GatherOp op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
+    AutoFullPredicateCache& fullMasks)
+{
+    Location loc = op.getLoc();
+    auto base = memrefUbPtr(b, loc, valueMap.lookup(op.getX()));
+    Value indices = valueMap.lookup(op.getY());
+    Value mask = op.getMask() ? valueMap.lookup(op.getMask()) : fullMasks.get(loc, 64);
+    if (failed(base) || !indices || !mask)
+        return op.emitOpError("requires a live UB base, index vector, and mask");
+
+    auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+    auto pairType = getVectorX2StorageType(b.getContext());
+    if (failed(pairType))
+        return op.emitOpError("incompatible double-VL register ABI");
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI32Type(), b.getI32IntegerAttr(1));
+    Value result = b.create<LLVM::AllocaOp>(loc, ptrType, *pairType, one);
+
+    auto indexType = getVectorX2RegisterType(b.getContext());
+    if (isa<::tla::VectorSSAx2Type>(op.getY().getType())) {
+        indices = loadVectorX2LowWords(b, loc, *pairType, indices);
+    } else if (indices.getType() != indexType) {
+        indices = b.create<UnrealizedConversionCastOp>(loc, indexType, indices).getResult(0);
+    }
+    auto pregType = fullPregVecType(b.getContext());
+    mask = castMaskToPregType(b, loc, mask, pregType);
+    auto callee = getOrCreateMaskTransferCall(
+        module, loc, "_mlir_ciface_gather_x2_u32", {ptrType, base->getType(), indexType, pregType}, {});
+    b.create<func::CallOp>(loc, callee, ValueRange{result, *base, indices, mask});
+    valueMap[op.getResult()] =
+        b.create<UnrealizedConversionCastOp>(loc, vectorX2AveType(b.getContext()), result).getResult(0);
+    return success();
+}
+
+/// tla.gather: indexed load from a UB tile or permutation within a register.
 /// x (tile_view → rank-1 memref) → VFGatherOp base
 /// y (loaded index vector)        → index_vec
 /// mask (optional)                → mask (all-true if absent)
@@ -4413,6 +5137,8 @@ static LogicalResult lowerGather(
     ::tla::GatherOp gatherOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
     AutoFullPredicateCache& fullMasks)
 {
+    if (isa<::tla::VectorSSAx2Type>(gatherOp.getResult().getType()))
+        return lowerGatherX2(gatherOp, b, module, valueMap, fullMasks);
     Location loc = gatherOp.getLoc();
     Value src = valueMap.lookup(gatherOp.getX());
     Value indexVec = valueMap.lookup(gatherOp.getY());
@@ -4427,7 +5153,7 @@ static LogicalResult lowerGather(
         auto opCtx = deriveVecCtxForElement(srcTy.getElementType());
         if (failed(opCtx))
             return failure();
-        std::string calleeName = getGatherRegLibraryCallName(srcTy.getElementType());
+        std::string calleeName = getGatherLibraryCallName(srcTy.getElementType(), /*block=*/false);
         if (calleeName.empty())
             return gatherOp.emitError("unsupported element type for Reg→Reg gather: ") << srcTy.getElementType(),
                    failure();
@@ -4447,6 +5173,9 @@ static LogicalResult lowerGather(
     auto baseType = dyn_cast<MemRefType>(src.getType());
     if (!baseType || baseType.getRank() != 1)
         return failure();
+    if (gatherOp.getBlock().value_or(false))
+        return lowerBlockGather(gatherOp, b, module, valueMap, fullMasks, src, indexVec);
+
     // Bool is move-only load/store; gather has no i8-carrier path and fails
     // LLVM translation for i1 AVE vgather.
     if (isBoolVectorElement(baseType.getElementType()) ||
@@ -4483,9 +5212,57 @@ static LogicalResult lowerGather(
         // Predicate follows the gathered vector semantic lane count.
         mask = fullMasks.get(loc, numElems);
     }
+    if (baseType.getElementType().isInteger(64)) {
+        // The device gather instruction only loads up to 32-bit words.
+        auto address = memrefUbPtr(b, loc, src);
+        if (failed(address))
+            return gatherOp.emitOpError("could not materialize the B64 gather UB address");
+        auto pregType = fullPregVecType(b.getContext());
+        Value preg = gatherOp.getMask() ? castMaskToPregType(b, loc, mask, pregType) : unpackB64Mask(b, loc, mask);
+        auto carrier = VectorType::get({32}, b.getI64Type());
+        auto callee = getOrCreateMaskTransferCall(
+            module, loc, "_mlir_ciface_gather_b64", {address->getType(), indexVec.getType(), pregType}, {carrier});
+        valueMap[gatherOp.getResult()] =
+            b.create<func::CallOp>(loc, callee, ValueRange{*address, indexVec, preg}).getResult(0);
+        return success();
+    }
     Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
     valueMap[gatherOp.getResult()] =
         b.create<hivmave::VFGatherOp>(loc, resultVecType, src, ValueRange(zero), indexVec, mask);
+    return success();
+}
+
+static LogicalResult lowerScatterX2(
+    ::tla::ScatterOp op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
+    AutoFullPredicateCache& fullMasks)
+{
+    Location loc = op.getLoc();
+    Value dst = valueMap.lookup(op.getDst());
+    if (!dst)
+        return op.emitOpError("requires a live destination subview");
+    auto base = memrefUbPtr(b, loc, dst);
+    Value data = valueMap.lookup(op.getSrc());
+    Value indices = valueMap.lookup(op.getIndices());
+    Value mask = op.getMask() ? valueMap.lookup(op.getMask()) : fullMasks.get(loc, 64);
+    if (failed(base) || !data || !indices || !mask)
+        return op.emitOpError("requires a live UB base, source, index vector, and mask");
+
+    auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+    data = b.create<UnrealizedConversionCastOp>(loc, ptrType, data).getResult(0);
+    auto indexType = getVectorX2RegisterType(b.getContext());
+    if (isa<::tla::VectorSSAx2Type>(op.getIndices().getType())) {
+        auto pairType = getVectorX2StorageType(b.getContext());
+        if (failed(pairType))
+            return op.emitOpError("incompatible double-VL index ABI");
+        indices = loadVectorX2LowWords(b, loc, *pairType, indices);
+    } else if (indices.getType() != indexType) {
+        indices = b.create<UnrealizedConversionCastOp>(loc, indexType, indices).getResult(0);
+    }
+    auto pregType = fullPregVecType(b.getContext());
+    mask = castMaskToPregType(b, loc, mask, pregType);
+    auto callee = getOrCreateMaskTransferCall(
+        module, loc, "_mlir_ciface_scatter_x2_u32", {base->getType(), ptrType, indexType, pregType}, {});
+    b.create<func::CallOp>(loc, callee, ValueRange{*base, data, indices, mask});
     return success();
 }
 
@@ -4495,6 +5272,8 @@ static LogicalResult lowerScatter(
     ::tla::ScatterOp op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
     AutoFullPredicateCache& fullMasks)
 {
+    if (isa<::tla::VectorSSAx2Type>(op.getSrc().getType()))
+        return lowerScatterX2(op, b, module, valueMap, fullMasks);
     Location loc = op.getLoc();
     Value dst = valueMap.lookup(op.getDst());
     Value src = valueMap.lookup(op.getSrc());
@@ -4503,10 +5282,9 @@ static LogicalResult lowerScatter(
         return failure();
     auto dstType = dyn_cast<MemRefType>(dst.getType());
     auto srcType = dyn_cast<VectorType>(src.getType());
-    auto indexType = dyn_cast<VectorType>(indices.getType());
-    if (!dstType || dstType.getRank() != 1 || !srcType || !indexType)
+    if (!dstType || dstType.getRank() != 1 || !srcType)
         return failure();
-    Type element = op.getSrc().getType().getElementType();
+    Type element = cast<::tla::VectorSSAType>(op.getSrc().getType()).getElementType();
     // Defense in depth: verifier already rejects i1; do not use bit-width math
     // on Bool (would inflate 2048/1 and silently treat as i8 carrier).
     if (isBoolVectorElement(element) || isBoolVectorElement(dstType.getElementType()))
@@ -4516,7 +5294,19 @@ static LogicalResult lowerScatter(
         src = b.create<UnrealizedConversionCastOp>(loc, nativeSrcType, src).getResult(0);
         srcType = nativeSrcType;
     }
-    Type indexElement = op.getIndices().getType().getElementType();
+    Type indexElement;
+    if (auto index = dyn_cast<::tla::VectorSSAType>(op.getIndices().getType())) {
+        indexElement = index.getElementType();
+    } else {
+        auto storageType = getVectorX2StorageType(b.getContext());
+        if (failed(storageType))
+            return op.emitOpError("incompatible double-VL index ABI");
+        indices = loadVectorX2LowWords(b, loc, *storageType, indices);
+        indexElement = IntegerType::get(b.getContext(), 32, IntegerType::Unsigned);
+    }
+    auto indexType = dyn_cast<VectorType>(indices.getType());
+    if (!indexType)
+        return failure();
     auto nativeIndexType = VectorType::get({2048 / indexElement.getIntOrFloatBitWidth()}, indexElement);
     if (indexType != nativeIndexType) {
         indices = b.create<UnrealizedConversionCastOp>(loc, nativeIndexType, indices).getResult(0);
@@ -4602,6 +5392,13 @@ static LogicalResult lowerVectorUnary(
     if (!operandVecType)
         return failure();
 
+    if (isa<::tla::VectorSSAx2Type>(tlaOperandType)) {
+        Value mask = operands.mask ? valueMap.lookup(operands.mask) : fullMasks.get(loc, 64);
+        if (!mask)
+            return op.emitOpError("requires a live double-VL mask");
+        return lowerVectorX2Logical(op, "bitwise_not", operand, {}, mask, false, b, module, valueMap);
+    }
+
     // Validate the AVE carrier width. Bool is rejected above via
     // isBoolVectorElement before it can be mistaken for an i8 carrier.
     if (isa<::tla::VectorSSAType>(tlaOperandType)) {
@@ -4625,6 +5422,19 @@ static LogicalResult lowerVectorUnary(
         if (auto algo = logOp.getLogAlgoAttr(); algo && algo.getValue() == LogAlgo::subnormal)
             return lowerVectorLogSubnormal(logOp, operand, operandVecType, mask, b, module, valueMap);
     }
+    auto log2 = dyn_cast<::tla::Log2Op>(op);
+    auto log10 = dyn_cast<::tla::Log10Op>(op);
+    if (log2 || log10) {
+        auto algo = log2 ? log2.getLogAlgoAttr() : log10.getLogAlgoAttr();
+        std::string name = (info->name + (algo && algo.getValue() == LogAlgo::subnormal ? "_subnormal" : "_ftz") +
+                            (operandVecType.getElementType().isF16() ? "_f16" : "_f32"))
+                               .str();
+        VectorType pregType = fullPregVecType(b.getContext());
+        Value preg = castMaskToPregType(b, loc, mask, pregType);
+        auto callee = getOrCreateInlineAivLibraryCall(module, loc, {operandVecType, pregType}, operandVecType, name);
+        valueMap[op.getResult(0)] = b.create<func::CallOp>(loc, callee, ValueRange{operand, preg}).getResult(0);
+        return success();
+    }
     Type elementType = tlaElementOr(tlaOperandType, operandVecType.getElementType());
     if (operandVecType.getElementType().isInteger(64) && isa<IntegerType>(elementType) &&
         info->kind != VectorUnaryKind::Relu) {
@@ -4643,14 +5453,8 @@ static LogicalResult lowerVectorUnary(
     return success();
 }
 
-/// tla.update_mask: tail mask + remaining count. Lowers to ave.hir.plt,
-/// whose mask result drives masked stores and whose second result
-/// (true_shape - lanes) is threaded back as the loop-carried tail counter.
-/// The op's own dtype attr fixes the lane count (256 bytes / element size)
-/// and hence the i1 mask width and the tail decrement.
-static LogicalResult lowerUpdateMask(
-    ::tla::UpdateMaskOp updateMaskOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
-    AutoFullPredicateCache& fullMasks)
+/// tla.update_mask consumes the saturated remaining count returned by PLT.
+static LogicalResult lowerUpdateMask(::tla::UpdateMaskOp updateMaskOp, OpBuilder& b, DenseMap<Value, Value>& valueMap)
 {
     Location loc = updateMaskOp.getLoc();
     // The true-shape operand may be a vec.func-external index constant (e.g.
@@ -4660,29 +5464,56 @@ static LogicalResult lowerUpdateMask(
     Value trueShape = lookupOrCloneScalarValue(b, updateMaskOp.getTrueShape(), valueMap);
     if (!trueShape)
         return failure();
-    auto opCtx = deriveVecCtxForElement(updateMaskOp.getDtype());
-    if (failed(opCtx))
-        return updateMaskOp.emitError("unsupported tla.update_mask dtype: ") << updateMaskOp.getDtype(), failure();
-    auto maskType = dyn_cast<::tla::MaskSSAType>(updateMaskOp.getMask().getType());
-    if (!maskType)
-        return updateMaskOp.emitError("expected !tla.mask result"), failure();
-    int64_t semanticLanes = maskType.getPhysicalLanes();
-    auto plt = createPredicatePlt(b, loc, opCtx->maskVecType, semanticLanes, trueShape);
-    Value mask = plt.getRes();
-    // NumOne b64 only: AscendC single-register b64 predicate occupies every
-    // eighth bit; plt.b32 produces every fourth bit and needs Punpack.
-    // RegTraitNumTwo (mask<64>) follows the native 64-lane path (no Punpack).
-    if (semanticLanes == 32 && opCtx->lanes == 32) {
-        Value lower = b.create<arith::ConstantIntOp>(loc, 0, 32);
-        mask = b.create<hivm_regbaseintrins::PunpackInstrOp>(loc, opCtx->maskVecType, mask, lower).getResult();
+    int64_t semanticLanes = updateMaskOp.getMask().getType().getPhysicalLanes();
+    bool singleB64 = semanticLanes == 32 && elementStorageBytes(updateMaskOp.getDtype()) == 8;
+    bool countUsed = !updateMaskOp.getNewTrueShape().use_empty();
+    auto constant = getConstantIntValue(trueShape);
+    auto pregType = fullPregVecType(b.getContext());
+    Value mask;
+    Value remaining;
+    if (!countUsed || constant || singleB64) {
+        mask = createPredicatePlt(b, loc, pregType, semanticLanes, trueShape).getRes();
+    } else {
+        // The AVE op models its count as index, while the hardware result is
+        // i32. Materialize the real type here so it can cross SCF boundaries.
+        Value count = ::tla::castToI32(b, loc, trueShape);
+        Type resultType = LLVM::LLVMStructType::getLiteral(b.getContext(), {pregType, b.getI32Type()});
+        namespace intr = hivm_regbaseintrins;
+        int64_t bitWidth = maskElementBitWidthForLanes(semanticLanes);
+        Value result;
+        switch (bitWidth) {
+            case 8:
+                result = b.create<intr::PltB8>(loc, resultType, count).getResult();
+                break;
+            case 16:
+                result = b.create<intr::PltB16>(loc, resultType, count).getResult();
+                break;
+            default:
+                result = b.create<intr::PltB32>(loc, resultType, count).getResult();
+                break;
+        }
+        auto extractMask = b.create<LLVM::ExtractValueOp>(loc, result, 0);
+        extractMask->setAttr(mlir::utils::maskBitWidth, b.getI32IntegerAttr(bitWidth));
+        mask = extractMask.getResult();
+        remaining = b.create<LLVM::ExtractValueOp>(loc, result, 1);
     }
+    if (singleB64)
+        mask = unpackB64Mask(b, loc, mask);
     valueMap[updateMaskOp.getMask()] = mask;
-    // new_true_shape = true_shape - lanes, which is exactly what plt computes.
-    // We materialize it with index arithmetic rather than consuming plt's second
-    // result: that result is i32 in hardware but typed index, so carrying it
-    // through the loop would leave an unfoldable i32<->index unrealized cast.
-    Value lanesValue = b.create<arith::ConstantIndexOp>(loc, semanticLanes);
-    valueMap[updateMaskOp.getNewTrueShape()] = b.create<arith::SubIOp>(loc, trueShape, lanesValue);
+    if (countUsed) {
+        if (constant) {
+            valueMap[updateMaskOp.getNewTrueShape()] =
+                b.create<arith::ConstantIndexOp>(loc, std::max(*constant, semanticLanes) - semanticLanes);
+            return success();
+        }
+        if (singleB64) {
+            // The b32 PLT consumes 64 lanes. A b64 register consumes 32.
+            Value count = ::tla::castToI32(b, loc, trueShape);
+            Value lanes = b.create<arith::ConstantIntOp>(loc, semanticLanes, 32);
+            remaining = b.create<LLVM::USubSat>(loc, count, lanes);
+        }
+        valueMap[updateMaskOp.getNewTrueShape()] = b.create<arith::IndexCastUIOp>(loc, b.getIndexType(), remaining);
+    }
     return success();
 }
 
@@ -4733,6 +5564,27 @@ static LogicalResult lowerCmp(
     AutoFullPredicateCache& fullMasks)
 {
     Location loc = cmpOp.getLoc();
+    if (auto wide = dyn_cast<::tla::VectorSSAx2Type>(cmpOp.getLhs().getType())) {
+        const bool vectorRhs = isa<::tla::VectorSSAx2Type>(cmpOp.getRhs().getType());
+        Value lhs = valueMap.lookup(cmpOp.getLhs());
+        Value rhs = vectorRhs ? valueMap.lookup(cmpOp.getRhs()) : lookupOrCloneScalarValue(b, cmpOp.getRhs(), valueMap);
+        Value mask = cmpOp.getMask() ? valueMap.lookup(cmpOp.getMask()) : fullMasks.get(loc, 64);
+        auto mode = mapCmpMode(cmpOp.getMode(), wide.getElementType().isUnsignedInteger(64));
+        if (!lhs || !rhs || !mask || !mode)
+            return cmpOp.emitOpError("could not materialize comparison inputs");
+        if (wide.getElementType().isInteger(64))
+            return lowerVectorX2Compare(cmpOp, lhs, rhs, mask, vectorRhs, b, module, valueMap);
+        auto modeAttr = hivmave::CmpTypeAttr::get(b.getContext(), *mode);
+        auto maskType = fullPregVecType(b.getContext());
+        if (vectorRhs) {
+            valueMap[cmpOp.getResult()] =
+                b.create<hivmave::VFCmpOp>(loc, maskType, modeAttr, lhs, rhs, mask)->getResult(0);
+        } else {
+            valueMap[cmpOp.getResult()] =
+                b.create<hivmave::VFCmpS>(loc, maskType, modeAttr, lhs, rhs, mask)->getResult(0);
+        }
+        return success();
+    }
     Value lhs = valueMap.lookup(cmpOp.getLhs());
     if (!lhs)
         return failure();
@@ -4748,30 +5600,11 @@ static LogicalResult lowerCmp(
     auto opCtx = deriveVecCtxForElement(tlaElem);
     if (failed(opCtx))
         return failure();
-    auto cmpType = mapCmpMode(cmpOp.getMode());
+    auto intTy = dyn_cast<IntegerType>(tlaElem);
+    const bool isUnsigned = intTy && intTy.isUnsigned();
+    auto cmpType = mapCmpMode(cmpOp.getMode(), isUnsigned);
     if (!cmpType)
         return cmpOp.emitError("unknown tla.cmp mode: ") << cmpOp.getMode(), failure();
-    // With signless AVE vectors, HIVMCmpOpLowering's isUnsignedInteger path
-    // never fires. Remap relational modes to the explicit unsigned CmpType
-    // variants so VCmpU* is selected.
-    if (auto intTy = dyn_cast<IntegerType>(tlaElem); intTy && intTy.isUnsigned()) {
-        switch (*cmpType) {
-            case hivmave::CmpType::LT:
-                cmpType = hivmave::CmpType::ULT;
-                break;
-            case hivmave::CmpType::GT:
-                cmpType = hivmave::CmpType::UGT;
-                break;
-            case hivmave::CmpType::LE:
-                cmpType = hivmave::CmpType::ULE;
-                break;
-            case hivmave::CmpType::GE:
-                cmpType = hivmave::CmpType::UGE;
-                break;
-            default:
-                break;
-        }
-    }
     Value mask;
     if (cmpOp.getMask()) {
         mask = valueMap.lookup(cmpOp.getMask());
@@ -4791,7 +5624,6 @@ static LogicalResult lowerCmp(
         // The 64-bit AVE cmp/select ABI does not legalize in the device
         // backend; call the linked bitcode helpers directly.
         const bool scalar = !isa<::tla::VectorSSAType>(cmpOp.getRhs().getType());
-        const bool isUnsigned = tlaElem.isUnsignedInteger();
         std::string typeName = isUnsigned ? "uint64_t" : "int64_t";
         // Must match the extern "C" names exported by
         // csrc/mlir/bc/Vector/cmp_sel_reg.cpp.
@@ -4870,6 +5702,8 @@ static LogicalResult lowerStore(
     ::tla::StoreOp storeOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
     AutoFullPredicateCache& fullMasks)
 {
+    if (isa<::tla::VectorSSAx2Type>(storeOp.getSource().getType()))
+        return lowerStoreUnalignNormalX2(storeOp, b, module, valueMap);
     Location loc = storeOp.getLoc();
     Value dest = valueMap.lookup(storeOp.getDest());
     Value source = valueMap.lookup(storeOp.getSource());
@@ -5072,6 +5906,32 @@ static LogicalResult lowerStoreUpdate(
     Value source = valueMap.lookup(storeOp.getSource());
     if (!dest || !source)
         return failure();
+    if (auto pairType = dyn_cast<::tla::VectorSSAx2Type>(storeOp.getSource().getType())) {
+        auto address = memrefUbPtr(b, loc, dest);
+        Value stride = lookupOrCloneScalarValue(b, storeOp.getPostUpdateStride(), valueMap);
+        Value mask = valueMap.lookup(storeOp.getMask());
+        if (failed(address) || !stride || !mask)
+            return storeOp.emitOpError("could not materialize double-VL UPDATE store operands");
+        if (auto component = getComplexComponentType(pairType.getElementType())) {
+            emitComplexStoreX2Transfer(
+                b, loc, module, component, *address, source, mask, stride, storeOp.getUnaligned());
+            return lowerVectorX2NextPtr(
+                storeOp, b, dest, storeOp.getPostUpdateStride(), storeOp.getNextPtr(), valueMap);
+        }
+        auto ptr = LLVM::LLVMPointerType::get(b.getContext());
+        auto preg = fullPregVecType(b.getContext());
+        bool packed = storeOp.getStoreDist() && storeOp.getStoreDist()->getStoreDist() == ::StoreDist::pack_b64;
+        StringRef symbol =
+            packed ? "_mlir_ciface_store_align_update_pack_b64_x2" : "_mlir_ciface_store_align_update_x2";
+        auto callee = getOrCreateMaskTransferCall(
+            module, loc, symbol, {address->getType(), ptr, b.getI32Type(), preg}, {address->getType()});
+        Value pair = b.create<UnrealizedConversionCastOp>(loc, ptr, source).getResult(0);
+        auto call = b.create<func::CallOp>(
+            loc, callee, ValueRange{*address, pair, castToI32(b, loc, stride), castMaskToPregType(b, loc, mask, preg)});
+        Value next = b.create<LLVM::PtrToIntOp>(loc, b.getI64Type(), call.getResult(0));
+        mapUpdateNextPtrI64(storeOp.getNextPtr(), next, valueMap);
+        return success();
+    }
     auto storeDist = storeOp.getStoreDist() ? storeOp.getStoreDist()->getStoreDist() : ::StoreDist::norm;
     if (isa<::tla::MaskSSAType>(storeOp.getSource().getType())) {
         auto addr = resolveEffectiveUbPtr(storeOp.getDest(), b, loc, valueMap);
@@ -5267,7 +6127,23 @@ static LogicalResult lowerStoreUnalignUpdate(
         Value firstCount = countBytes;
         Value secondCount;
         Type carrierElem = destElem;
-        if (Value secondSource = op.getSource2()) {
+        if (isa<::tla::VectorSSAx2Type>(op.getSource().getType())) {
+            auto storageType = getVectorX2StorageType(b.getContext());
+            if (failed(storageType))
+                return op.emitOpError("incompatible double-VL register ABI");
+            auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+            Value storage = b.create<UnrealizedConversionCastOp>(loc, ptrType, src).getResult(0);
+            auto words = getVectorX2RegisterType(b.getContext());
+            Value low = b.create<LLVM::LoadOp>(
+                loc, words, getVectorX2WordAddress(b, loc, *storageType, storage, 0, /*inbounds=*/false));
+            Value high = b.create<LLVM::LoadOp>(
+                loc, words, getVectorX2WordAddress(b, loc, *storageType, storage, 1, /*inbounds=*/false));
+            auto pair = b.create<hivmave::VFInterleaveOp>(loc, TypeRange{words, words}, ValueRange{low, high});
+            src = pair->getResult(0);
+            second = pair->getResult(1);
+            carrierElem = b.getI32Type();
+            std::tie(firstCount, secondCount) = splitUnalignUpdateCount(b, loc, countBytes);
+        } else if (Value secondSource = op.getSource2()) {
             Value other = valueMap.lookup(secondSource);
             if (!other)
                 return op.emitError("dual unaligned store second source is not mapped"), failure();
@@ -5442,9 +6318,143 @@ static scf::IfOp lowerCompressedForExit(scf::ForOp loop)
     return guard;
 }
 
+// Only split unflagged i64 additions. The backend sees a byte GEP and a
+// zero-offset tile, while narrower arithmetic keeps its original wrap points.
+static Value emitAddrRegPointer(OpBuilder& b, Location loc, Value base, Value bytes, AddrRegPlan& plan)
+{
+    if (isa<MemRefType>(base.getType()))
+        base = b.create<mlir::memref::ExtractAlignedPointerAsIndexOp>(loc, base);
+    base = castValueToI64(b, loc, base);
+    // A live inttoptr was converted back to an integer for the NORMAL
+    // descriptor. Recover its byte expression before splitting the offset.
+    if (auto p2i = base.getDefiningOp<LLVM::PtrToIntOp>()) {
+        if (auto i2p = p2i.getArg().getDefiningOp<LLVM::IntToPtrOp>())
+            base = i2p.getArg();
+    }
+    while (auto add = base.getDefiningOp<arith::AddIOp>()) {
+        if (add.getOverflowFlags() != arith::IntegerOverflowFlags::none)
+            break;
+        // Addition is commutative. Keep the full address when neither
+        // operand (or both operands) has identifiable pointer provenance.
+        bool lhsBase = plan.addresses.contains(add.getLhs());
+        bool rhsBase = plan.addresses.contains(add.getRhs());
+        if (lhsBase == rhsBase)
+            break;
+        bytes = b.createOrFold<arith::AddIOp>(loc, lhsBase ? add.getRhs() : add.getLhs(), bytes);
+        base = lhsBase ? add.getLhs() : add.getRhs();
+    }
+    plan.offsets.push_back(bytes);
+    Value ptr = intToUbPtr(b, loc, base);
+    return b.create<LLVM::GEPOp>(loc, ptr.getType(), b.getI8Type(), ptr, ValueRange{bytes});
+}
+
+static LogicalResult emitAddrRegAccess(
+    Operation& op, TensorDescOp desc, OpBuilder& b, AddrRegPlan& plan, DenseMap<Value, Value>& map)
+{
+    Value window = desc.getResult();
+    auto [base, index] = plan.mappedOffsets.lookup(window);
+    Value mapped = map.lookup(window);
+    auto type = mapped ? dyn_cast<MemRefType>(mapped.getType()) : MemRefType();
+    if (!base || !index || !type)
+        return op.emitError("cannot resolve addr_mode=areg window");
+    Location loc = op.getLoc();
+    Value scale = b.create<arith::ConstantIntOp>(loc, elementStorageBytes(type.getElementType()), 64);
+    Value bytes = b.createOrFold<arith::MulIOp>(loc, castValueToI64(b, loc, index), scale);
+    Value ptr = emitAddrRegPointer(b, loc, base, bytes, plan);
+    if (isa<LoadUnalignPreOp, LoadUnalignUpdateOp, StoreUnalignUpdateOp>(op)) {
+        map[desc.getBase()] = ptr;
+        return success();
+    }
+    // The SDK mask helpers take strided memrefs. Preserve the descriptor
+    // ABI when replacing only the effective address.
+    auto view = MemRefType::get(type.getShape(), type.getElementType(), AffineMap{}, type.getMemorySpace());
+    Value addr = b.create<LLVM::PtrToIntOp>(loc, b.getI64Type(), ptr);
+    Value zeroBased = b.create<hivm::PointerCastOp>(loc, view, addr, ValueRange{});
+    map[window] = b.createOrFold<mlir::memref::CastOp>(loc, type, zeroBased);
+    return success();
+}
+
+// The device backend can select a 16-bit VLOOP even for an i32 loop.
+// Bound the trip count of each inner loop while retaining the original
+// induction variable and step. Forward all iter_args across chunk boundaries.
+static ValueRange boundAddrRegTrips(scf::ForOp loop)
+{
+    constexpr uint64_t maxTrips = UINT16_MAX;
+    Value lb = loop.getLowerBound(), ub = loop.getUpperBound(), step = loop.getStep();
+    auto lower = getConstantIntValue(lb);
+    auto upper = getConstantIntValue(ub);
+    auto stride = getConstantIntValue(step);
+    Type ty = lb.getType();
+    if (!ty.isInteger(32))
+        return loop.getResults();
+    if (stride && *stride > 0) {
+        uint64_t span = maxTrips * uint64_t(*stride);
+        if (span >= UINT32_MAX || (lower && upper && uint32_t(*upper) - uint32_t(*lower) <= span))
+            return loop.getResults();
+    }
+
+    Location loc = loop.getLoc();
+    OpBuilder b(loop);
+    // The after-region builder moves loop, so insert at its stable successor.
+    b.setInsertionPointAfter(loop);
+    auto pred = loop.getUnsignedCmp() ? arith::CmpIPredicate::ult : arith::CmpIPredicate::slt;
+    SmallVector<Value> init{lb};
+    llvm::append_range(init, loop.getInitArgs());
+    auto chunks = b.create<scf::WhileOp>(
+        loc, TypeRange(ValueRange(init)), init,
+        [&](OpBuilder& nb, Location loc, ValueRange args) {
+            Value more = nb.create<arith::CmpIOp>(loc, pred, args.front(), ub);
+            nb.create<scf::ConditionOp>(loc, more, args);
+        },
+        [&](OpBuilder& nb, Location loc, ValueRange args) {
+            Value first = args.front();
+            Value remaining = nb.create<arith::SubIOp>(loc, ub, first);
+            Value limit = nb.create<arith::ConstantIntOp>(loc, maxTrips, 32);
+            Value span = nb.createOrFold<arith::MulIOp>(loc, step, limit);
+            if (!stride) {
+                Value threshold = nb.create<arith::ConstantIntOp>(loc, UINT32_MAX / maxTrips, 32);
+                Value large = nb.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt, step, threshold);
+                span = nb.create<arith::SelectOp>(loc, large, remaining, span);
+            }
+            Value size = nb.create<arith::MinUIOp>(loc, remaining, span);
+            Value end = nb.create<arith::AddIOp>(loc, first, size);
+            loop.getLowerBoundMutable().assign(first);
+            loop.getUpperBoundMutable().assign(end);
+            loop.getInitArgsMutable().assign(args.drop_front());
+            SmallVector<Value> next{end};
+            llvm::append_range(next, loop.getResults());
+            auto yield = nb.create<scf::YieldOp>(loc, next);
+            loop->moveBefore(yield);
+        });
+    return chunks.getResults().drop_front();
+}
+
+// Keep register pairs as two SSA vectors at control-flow boundaries. Pack
+// locally for load/add/store lowering, where the aggregate never crosses a branch.
+static void appendSCFValue(
+    OpBuilder& b, Location loc, Value value, LLVM::LLVMStructType pairType, SmallVectorImpl<Value>& values)
+{
+    if (pairType) {
+        values.push_back(b.create<LLVM::ExtractValueOp>(loc, value, 0));
+        values.push_back(b.create<LLVM::ExtractValueOp>(loc, value, 1));
+    } else {
+        values.push_back(value);
+    }
+}
+
+static Value readSCFValue(OpBuilder& b, Location loc, ValueRange values, size_t& pos, LLVM::LLVMStructType pairType)
+{
+    Value first = values[pos++];
+    if (!pairType)
+        return first;
+    Value pair = b.create<LLVM::UndefOp>(loc, pairType);
+    pair = b.create<LLVM::InsertValueOp>(loc, pair, first, ArrayRef<int64_t>{0});
+    return b.create<LLVM::InsertValueOp>(loc, pair, values[pos++], ArrayRef<int64_t>{1});
+}
+
 static LogicalResult lowerScfFor(
     scf::ForOp forOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
-    AutoFullPredicateCache& fullMasks)
+    AutoFullPredicateCache& fullMasks, AddrRegPlan& addrPlan)
 {
     Location loc = forOp.getLoc();
     Value lb = lookupOrCloneScalarValue(b, forOp.getLowerBound(), valueMap);
@@ -5463,6 +6473,7 @@ static LogicalResult lowerScfFor(
     auto regionIterArgs = forOp.getRegionIterArgs();
     SmallVector<bool> wasIndex(regionIterArgs.size(), false);
     SmallVector<bool> wasPtr(regionIterArgs.size(), false);
+    SmallVector<LLVM::LLVMStructType> pairTypes(regionIterArgs.size());
     SmallVector<Value> mappedInits;
     for (auto [idx, init] : llvm::enumerate(forOp.getInitArgs())) {
         Value mapped = valueMap.lookup(init);
@@ -5495,7 +6506,14 @@ static LogicalResult lowerScfFor(
             }
             valueMap[init] = mapped;
         }
-        mappedInits.push_back(mapped);
+        if (addrPlan.streamArgs.contains(regionIterArgs[idx])) {
+            Value zero = b.create<arith::ConstantIntOp>(loc, 0, 64);
+            Value ptr = emitAddrRegPointer(b, loc, mapped, zero, addrPlan);
+            mapped = b.create<LLVM::PtrToIntOp>(loc, i64Ty, ptr);
+        }
+        if (isa<::tla::VectorSSAx2Type>(init.getType()))
+            pairTypes[idx] = dyn_cast<LLVM::LLVMStructType>(mapped.getType());
+        appendSCFValue(b, loc, mapped, pairTypes[idx], mappedInits);
     }
 
     LogicalResult bodyStatus = success();
@@ -5503,13 +6521,14 @@ static LogicalResult lowerScfFor(
         loc, lb, ub, step, mappedInits, [&](OpBuilder& nb, Location nloc, Value iv, ValueRange iterArgs) {
             DenseMap<Value, Value> nestedMap = valueMap;
             nestedMap[forOp.getInductionVar()] = iv;
+            size_t pos = 0;
             for (size_t i = 0; i < regionIterArgs.size(); ++i) {
-                Value newArg = iterArgs[i];
+                Value newArg = readSCFValue(nb, nloc, iterArgs, pos, pairTypes[i]);
                 if (wasIndex[i])
                     newArg = nb.create<arith::IndexCastOp>(nloc, nb.getIndexType(), newArg);
                 nestedMap[regionIterArgs[i]] = newArg;
             }
-            if (failed(lowerNestedVectorBlock(forOp.getBody(), nb, module, nestedMap, fullMasks))) {
+            if (failed(lowerNestedVectorBlock(forOp.getBody(), nb, module, nestedMap, fullMasks, addrPlan))) {
                 bodyStatus = failure();
                 nb.create<scf::YieldOp>(nloc, iterArgs);
                 return;
@@ -5541,7 +6560,7 @@ static LogicalResult lowerScfFor(
                     }
                     nestedMap[v] = mapped;
                 }
-                yielded.push_back(mapped);
+                appendSCFValue(nb, oldYield.getLoc(), mapped, pairTypes[i], yielded);
             }
             if (failed(bodyStatus)) {
                 nb.create<scf::YieldOp>(nloc, iterArgs);
@@ -5551,6 +6570,7 @@ static LogicalResult lowerScfFor(
         });
     if (failed(bodyStatus))
         return failure();
+    newFor.setUnsignedCmp(forOp.getUnsignedCmp());
     ValueRange results = newFor.getResults();
     if (forOp
             .walk([](::tla::StoreUnalignUpdateOp store) {
@@ -5558,12 +6578,21 @@ static LogicalResult lowerScfFor(
             })
             .wasInterrupted())
         results = lowerCompressedForExit(newFor).getResults();
+    else if (forOp
+                 .walk([](Operation* op) {
+                     auto mode = op->getAttrOfType<AddrModeAttr>("addr_mode");
+                     return mode && mode.getAddrMode() == ::AddrMode::areg ? WalkResult::interrupt() :
+                                                                             WalkResult::advance();
+                 })
+                 .wasInterrupted())
+        results = boundAddrRegTrips(newFor);
     // Only remap for *results*. Do not overwrite valueMap entries for yield
     // operands: those SSA values often exist outside the loop (e.g. ``b`` in
     // ``a = b``), and remapping them to for-results corrupts post-loop users
     // even on zero-trip loops. Stream-tail Post uses for results, covered here.
+    size_t pos = 0;
     for (auto [i, oldRes] : llvm::enumerate(forOp.getResults())) {
-        Value newRes = results[i];
+        Value newRes = readSCFValue(b, loc, results, pos, pairTypes[i]);
         if (wasIndex[i] && !oldRes.use_empty())
             newRes = b.create<arith::IndexCastOp>(loc, b.getIndexType(), newRes);
         valueMap[oldRes] = newRes;
@@ -5575,7 +6604,8 @@ static LogicalResult lowerScfFor(
 /// carrier types to physical builtin vectors. Each branch is lowered with an
 /// independent value map, and its old scf.yield operands feed the new op.
 static LogicalResult lowerScfIf(
-    scf::IfOp ifOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks)
+    scf::IfOp ifOp, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks,
+    AddrRegPlan& addrPlan)
 {
     Location loc = ifOp.getLoc();
     Value cond = lookupOrCloneScalarValue(b, ifOp.getCondition(), valueMap);
@@ -5583,11 +6613,17 @@ static LogicalResult lowerScfIf(
         return failure();
 
     SmallVector<Type> resultTypes;
+    SmallVector<LLVM::LLVMStructType> pairTypes;
     for (Value result : ifOp.getResults()) {
         auto loweredType = lowerSCFCarrierType(result.getType());
         if (failed(loweredType))
             return failure();
-        resultTypes.push_back(*loweredType);
+        auto pairType = dyn_cast<LLVM::LLVMStructType>(*loweredType);
+        pairTypes.push_back(pairType);
+        if (pairType)
+            llvm::append_range(resultTypes, pairType.getBody());
+        else
+            resultTypes.push_back(*loweredType);
     }
 
     bool hasElse = !ifOp.getElseRegion().empty();
@@ -5597,18 +6633,18 @@ static LogicalResult lowerScfIf(
         if (!newBlock->empty() && newBlock->back().hasTrait<OpTrait::IsTerminator>())
             newBlock->back().erase();
         OpBuilder branchBuilder = OpBuilder::atBlockEnd(newBlock);
-        if (failed(lowerNestedVectorBlock(oldBlock, branchBuilder, module, branchMap, fullMasks)))
+        if (failed(lowerNestedVectorBlock(oldBlock, branchBuilder, module, branchMap, fullMasks, addrPlan)))
             return failure();
 
         auto oldYield = dyn_cast<scf::YieldOp>(oldBlock->getTerminator());
         if (!oldYield)
             return failure();
         SmallVector<Value> yielded;
-        for (Value operand : oldYield.getOperands()) {
+        for (auto [i, operand] : llvm::enumerate(oldYield.getOperands())) {
             Value mapped = lookupOrCloneScalarValue(branchBuilder, operand, branchMap);
             if (!mapped)
                 return failure();
-            yielded.push_back(mapped);
+            appendSCFValue(branchBuilder, oldYield.getLoc(), mapped, pairTypes[i], yielded);
         }
         branchBuilder.create<scf::YieldOp>(oldYield.getLoc(), yielded);
         return success();
@@ -5619,8 +6655,9 @@ static LogicalResult lowerScfIf(
     if (hasElse && failed(lowerBranch(ifOp.elseBlock(), newIf.elseBlock())))
         return failure();
 
-    for (auto [oldResult, newResult] : llvm::zip(ifOp.getResults(), newIf.getResults()))
-        valueMap[oldResult] = newResult;
+    size_t pos = 0;
+    for (auto [i, oldResult] : llvm::enumerate(ifOp.getResults()))
+        valueMap[oldResult] = readSCFValue(b, loc, newIf.getResults(), pos, pairTypes[i]);
     return success();
 }
 
@@ -5814,10 +6851,93 @@ static LogicalResult lowerMulsCast(
     return success();
 }
 
-static LogicalResult lowerNestedVectorOp(
-    Operation& op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks)
+static LogicalResult lowerComplexArithmetic(
+    Operation& op, StringRef mnemonic, Type element, ValueRange operands, Value mask, OpBuilder& b, ModuleOp module,
+    DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks, ValueRange scalars = {})
 {
     Location loc = op.getLoc();
+    bool wide = isa<::tla::VectorSSAx2Type>(operands.front().getType());
+    bool magnitude = mnemonic == "abs";
+    auto component = deriveVecCtxForElement(getComplexComponentType(element));
+    if (failed(component))
+        return op.emitOpError("cannot derive the complex component register type");
+    SmallVector<Value> arguments;
+    for (Value operand : operands) {
+        Value reg = valueMap.lookup(operand);
+        if (!reg)
+            return op.emitOpError("requires complex operands defined in the SIMD helper");
+        if (wide) {
+            arguments.push_back(b.create<LLVM::ExtractValueOp>(loc, reg, 0));
+            arguments.push_back(b.create<LLVM::ExtractValueOp>(loc, reg, 1));
+        } else {
+            arguments.push_back(reg);
+        }
+    }
+    for (Value scalar : scalars) {
+        Value mapped = lookupOrCloneScalarValue(b, scalar, valueMap);
+        if (!mapped)
+            return op.emitOpError("could not map a complex scalar component");
+        arguments.push_back(mapped);
+    }
+    int64_t lanes = (wide ? 512 : 256) / elementStorageBytes(element);
+    Value preg = mask ? valueMap.lookup(mask) : fullMasks.get(loc, lanes);
+    if (!preg)
+        return op.emitOpError("requires a mask defined in the SIMD helper");
+    arguments.push_back(castMaskToPregType(b, loc, preg, fullPregVecType(b.getContext())));
+
+    auto symbol =
+        ("tla_complex_" + mnemonic + (wide ? "_x2_" : "_") + (component->elementType.isF16() ? "f16" : "f32")).str();
+    if (!wide || magnitude) {
+        SmallVector<Type> types(ValueRange(arguments).getTypes());
+        auto callee = getOrCreateInlineAivLibraryCall(module, loc, types, component->vecType, symbol);
+        valueMap[op.getResult(0)] = b.create<func::CallOp>(loc, callee, arguments).getResult(0);
+        return success();
+    }
+
+    Type pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {component->vecType, component->vecType});
+    auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+    Value slot = b.create<LLVM::AllocaOp>(loc, ptrType, pairType, one, /*alignment=*/256);
+    arguments.push_back(slot);
+    SmallVector<Type> types(ValueRange(arguments).getTypes());
+    auto callee = getOrCreateMaskTransferCall(module, loc, symbol, types, {});
+    b.create<func::CallOp>(loc, callee, arguments);
+    valueMap[op.getResult(0)] = b.create<LLVM::LoadOp>(loc, pairType, slot);
+    return success();
+}
+
+static LogicalResult lowerNestedVectorOp(
+    Operation& op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks,
+    AddrRegPlan& addrPlan)
+{
+    Location loc = op.getLoc();
+    auto isComplexVector = [](Type type) {
+        auto vec = dyn_cast<::tla::VectorSSAType>(type);
+        return vec && getComplexComponentType(vec.getElementType());
+    };
+    if (op.getNumOperands() > 0) {
+        Type input = op.getOperand(0).getType();
+        Type element = tlaElementOr(input, input);
+        if (getComplexComponentType(element)) {
+            if (auto abs = dyn_cast<::tla::AbsOp>(op))
+                return lowerComplexArithmetic(
+                    op, "abs", element, op.getOperands().take_front(1), abs.getMask(), b, module, valueMap, fullMasks);
+            if (auto add = dyn_cast<::tla::AddOp>(op))
+                return lowerComplexArithmetic(
+                    op, "add", element, op.getOperands().take_front(2), add.getMask(), b, module, valueMap, fullMasks);
+            if (auto muls = dyn_cast<::tla::ComplexMulsOp>(op))
+                return lowerComplexArithmetic(
+                    op, "muls", element, muls.getSrc(), muls.getMask(), b, module, valueMap, fullMasks,
+                    ValueRange{muls.getReal(), muls.getImag()});
+            if (auto binary = getVectorBinaryInfo(&op); binary && isa<::tla::SubOp, ::tla::MulOp, ::tla::DivOp>(op))
+                return lowerComplexArithmetic(
+                    op, binary->mnemonic, element, op.getOperands().take_front(2), binary->operands.mask, b, module,
+                    valueMap, fullMasks);
+        }
+    }
+    if ((llvm::any_of(op.getOperandTypes(), isComplexVector) || llvm::any_of(op.getResultTypes(), isComplexVector)) &&
+        !isa<::tla::AddOp, ::tla::BitCastOp, ::tla::FullOp, scf::ForOp, scf::IfOp>(op))
+        return op.emitError("complex VectorSSA operation is unsupported");
     // Encodings are transported as bytes downstream, but must never silently
     // acquire integer arithmetic semantics. Reinterpret explicitly for bit
     // operations or convert to a native computation dtype first.
@@ -5929,14 +7049,17 @@ static LogicalResult lowerNestedVectorOp(
     // tla.tensor_desc: materialize it as a subview of the helper's base memref
     // argument (see materializeTensorDescSubview).
     if (auto descOp = dyn_cast<::tla::TensorDescOp>(op))
-        return materializeTensorDescSubview(descOp, b, valueMap);
+        return materializeTensorDescSubview(descOp, b, valueMap, addrPlan);
 
-    if (auto load = dyn_cast<::tla::LoadX2Op>(op))
-        return lowerLoadX2(load, b, valueMap);
+    if (auto load = dyn_cast<::tla::LoadX2Op>(op)) {
+        if (load.getUnaligned())
+            return lowerComplexLoadX2Unaligned(load, b, module, load.getSource(), load.getResult(), {}, valueMap);
+        return lowerLoadX2(load, b, load.getSource(), load.getResult(), valueMap);
+    }
     if (auto add = dyn_cast<::tla::AddX2Op>(op))
-        return lowerAddX2(add, b, valueMap, fullMasks);
+        return lowerAddX2(add, b, module, valueMap, fullMasks);
     if (auto store = dyn_cast<::tla::StoreX2Op>(op))
-        return lowerStoreX2(store, b, valueMap);
+        return lowerStoreX2(store, b, module, valueMap);
 
     if (auto loadOp = dyn_cast<::tla::LoadOp>(op))
         return lowerLoad(loadOp, b, module, valueMap, fullMasks);
@@ -6080,6 +7203,12 @@ static LogicalResult lowerNestedVectorOp(
                          allTrueMaskFor(fullMasks, loc, type, mulInplaceAddOp.getAccumulator().getType());
         if (!mask)
             return mulInplaceAddOp.emitError("mul_inplace_add failed to materialize mask");
+        if (isa<::tla::VectorSSAx2Type>(mulInplaceAddOp.getResult().getType())) {
+            Value product = b.create<hivmave::VFMulOp>(loc, type, lhs, rhs, mask).getResult();
+            valueMap[mulInplaceAddOp.getResult()] =
+                b.create<hivmave::VFAddOp>(loc, type, accumulator, product, mask).getResult();
+            return success();
+        }
         auto accumulatorType = cast<::tla::VectorSSAType>(mulInplaceAddOp.getAccumulator().getType());
         Type element = accumulatorType.getElementType();
         if (element.isInteger(64)) {
@@ -6114,6 +7243,14 @@ static LogicalResult lowerNestedVectorOp(
             auto callee = getOrCreateMaskSelectLibraryCall(module, loc, pregType);
             valueMap[whereOp.getResult()] =
                 b.create<func::CallOp>(loc, callee, ValueRange{pregX, pregY, pregMask}).getResult(0);
+            return success();
+        }
+
+        if (isa<::tla::VectorSSAx2Type>(whereOp.getX().getType())) {
+            auto xTlaType = cast<::tla::VectorSSAx2Type>(whereOp.getX().getType());
+            if (xTlaType.getElementType().isInteger(64))
+                return lowerVectorX2Select(op, mask, x, y, b, module, valueMap);
+            valueMap[whereOp.getResult()] = b.create<hivmave::VFSelectOp>(loc, x.getType(), mask, x, y);
             return success();
         }
 
@@ -6217,14 +7354,14 @@ static LogicalResult lowerNestedVectorOp(
         return lowerPairWise(pairOp, b, module, valueMap, fullMasks);
 
     if (auto packOp = dyn_cast<::tla::PackOp>(op))
-        return lowerPack(packOp, b, module, valueMap);
+        return lowerPack(packOp, b, module, valueMap, fullMasks);
     if (auto unpackOp = dyn_cast<::tla::UnpackOp>(op))
-        return lowerUnpack(unpackOp, b, module, valueMap);
+        return lowerUnpack(unpackOp, b, module, valueMap, fullMasks);
 
     if (auto addc = dyn_cast<::tla::AddCOp>(op))
-        return lowerB32CarryOp(addc, b, module, valueMap, fullMasks, "tla_addc_i32", "tla_addc_u32");
+        return lowerB32CarryOp(addc, b, module, valueMap, "tla_addc_i32", "tla_addc_u32");
     if (auto subc = dyn_cast<::tla::SubCOp>(op))
-        return lowerB32CarryOp(subc, b, module, valueMap, fullMasks, "tla_subc_i32", "tla_subc_u32");
+        return lowerB32CarryOp(subc, b, module, valueMap, "tla_subc_i32", "tla_subc_u32");
     if (auto mull = dyn_cast<::tla::MullOp>(op))
         return lowerMull(mull, b, valueMap);
     if (auto interleaveOp = dyn_cast<::tla::InterleaveOp>(op))
@@ -6249,31 +7386,24 @@ static LogicalResult lowerNestedVectorOp(
         auto pattern = hivmave::symbolizePgePattern(maskOp.getPattern());
         if (!pattern)
             return maskOp.emitError("unknown tla.create_mask pattern: ") << maskOp.getPattern(), failure();
-        auto opCtx = deriveVecCtxForElement(maskOp.getDtype());
-        if (failed(opCtx))
-            return maskOp.emitError("unsupported tla.create_mask dtype: ") << maskOp.getDtype(), failure();
-        auto maskType = dyn_cast<::tla::MaskSSAType>(maskOp.getResult().getType());
-        if (!maskType)
-            return maskOp.emitError("expected !tla.mask result"), failure();
-        int64_t semanticLanes = maskType.getPhysicalLanes();
+        int64_t semanticLanes = maskOp.getResult().getType().getPhysicalLanes();
         // NumOne b64 only: PGE has no b64 mode; select in b32 then Punpack.
-        if (semanticLanes == 32 && opCtx->lanes == 32) {
+        bool needsUnpack = semanticLanes == 32 && elementStorageBytes(maskOp.getDtype()) == 8;
+        if (needsUnpack) {
             if (*pattern == hivmave::PgePattern::H)
                 pattern = hivmave::PgePattern::VL16;
             else if (*pattern == hivmave::PgePattern::Q)
                 pattern = hivmave::PgePattern::VL8;
         }
-        Value mask = createPredicatePge(b, loc, opCtx->maskVecType, semanticLanes, *pattern);
-        if (semanticLanes == 32 && opCtx->lanes == 32) {
-            Value lower = b.create<arith::ConstantIntOp>(loc, 0, 32);
-            mask = b.create<hivm_regbaseintrins::PunpackInstrOp>(loc, opCtx->maskVecType, mask, lower).getResult();
-        }
+        Value mask = createPredicatePge(b, loc, fullPregVecType(b.getContext()), semanticLanes, *pattern);
+        if (needsUnpack)
+            mask = unpackB64Mask(b, loc, mask);
         valueMap[maskOp.getResult()] = mask;
         return success();
     }
 
     if (auto updateMaskOp = dyn_cast<::tla::UpdateMaskOp>(op))
-        return lowerUpdateMask(updateMaskOp, b, module, valueMap, fullMasks);
+        return lowerUpdateMask(updateMaskOp, b, valueMap);
 
     if (auto generateMaskOp = dyn_cast<::tla::GenerateMaskOp>(op))
         return lowerGenerateMask(generateMaskOp, b, valueMap);
@@ -6288,17 +7418,18 @@ static LogicalResult lowerNestedVectorOp(
         return lowerStoreUpdate(storeUpdateOp, b, module, valueMap, fullMasks);
 
     if (auto forOp = dyn_cast<scf::ForOp>(op))
-        return lowerScfFor(forOp, b, module, valueMap, fullMasks);
+        return lowerScfFor(forOp, b, module, valueMap, fullMasks, addrPlan);
 
     if (auto ifOp = dyn_cast<scf::IfOp>(op))
-        return lowerScfIf(ifOp, b, module, valueMap, fullMasks);
+        return lowerScfIf(ifOp, b, module, valueMap, fullMasks, addrPlan);
 
     // Index/scalar arithmetic (arith.*): clone with mapped operands. This covers
     // both the arithmetic feeding offsets and conditions, and the coord/origin
     // arithmetic (addi/subi/minsi) that tla-lower-tensor-desc emits for
     // dynamic-coord tile_views. Static coords fold to constants (createOrFold)
     // and are handled by the arith::ConstantOp arm above.
-    if (op.getDialect()->getNamespace() == arith::ArithDialect::getDialectNamespace()) {
+    if (op.getDialect()->getNamespace() == arith::ArithDialect::getDialectNamespace() ||
+        isa<UnrealizedConversionCastOp>(op) || (isa<mlir::memref::AllocaOp>(op) && op.hasAttr(kRmemAllocAttrName))) {
         IRMapping mapper;
         for (Value operand : op.getOperands()) {
             Value mapped = lookupOrCloneScalarValue(b, operand, valueMap);
@@ -6306,13 +7437,26 @@ static LogicalResult lowerNestedVectorOp(
                 return failure();
             mapper.map(operand, mapped);
         }
+        // The mapped value may already have the signless AVE scalar type.
+        if (isa<UnrealizedConversionCastOp>(op) && op.getNumOperands() == 1 && op.getNumResults() == 1) {
+            Value input = op.getOperand(0);
+            Value result = op.getResult(0);
+            auto sourceType = dyn_cast<IntegerType>(input.getType());
+            auto resultType = dyn_cast<IntegerType>(result.getType());
+            Value mapped = mapper.lookup(input);
+            if (sourceType && resultType && resultType.isSignless() && sourceType.getWidth() == resultType.getWidth() &&
+                mapped.getType() == resultType) {
+                valueMap[result] = mapped;
+                return success();
+            }
+        }
         Operation* cloned = b.clone(op, mapper);
         for (auto [oldResult, newResult] : llvm::zip(op.getResults(), cloned->getResults()))
             valueMap[oldResult] = newResult;
         return success();
     }
 
-    // GM/UB scalar accesses lowered by tla-lower-scalar-access before outlining.
+    // Scalar accesses have already been lowered to memref.
     if (auto memLoad = dyn_cast<mlir::memref::LoadOp>(op)) {
         Value mem = valueMap.lookup(memLoad.getMemRef());
         if (!mem)
@@ -6345,10 +7489,9 @@ static LogicalResult lowerNestedVectorOp(
         return success();
     }
 
-    // Rebuild the descriptor view used by a scalar access from the base memref
-    // passed to the helper.
+    // Rebuild the scalar access view and its alignment from the helper's memref.
     if (isa<mlir::memref::ExtractStridedMetadataOp, mlir::memref::ReinterpretCastOp,
-            mlir::memref::ExtractAlignedPointerAsIndexOp>(op)) {
+            mlir::memref::ExtractAlignedPointerAsIndexOp, mlir::memref::AssumeAlignmentOp>(op)) {
         IRMapping mapper;
         for (Value operand : op.getOperands()) {
             Value mapped = lookupOrCloneScalarValue(b, operand, valueMap);
@@ -6377,14 +7520,33 @@ static LogicalResult lowerNestedVectorOp(
 
 static LogicalResult lowerNestedVectorBlock(
     Block* sourceBlock, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap,
-    AutoFullPredicateCache& fullMasks)
+    AutoFullPredicateCache& fullMasks, AddrRegPlan& addrPlan)
 {
     for (Operation& op : sourceBlock->getOperations()) {
         // Terminators are reproduced by the enclosing op (scf.for/scf.if) or by
         // buildHelperFunc's func.return.
         if (op.hasTrait<OpTrait::IsTerminator>())
             continue;
-        if (failed(lowerNestedVectorOp(op, b, module, valueMap, fullMasks))) {
+        // A descriptor can be shared with NORMAL or a different stream. Scope
+        // the replacement to this consumer, keeping the original valid lanes.
+        Value key, original;
+        if (auto desc = addrPlan.windows.lookup(&op)) {
+            key = isa<LoadUnalignPreOp, LoadUnalignUpdateOp, StoreUnalignUpdateOp>(op) ? desc.getBase() :
+                                                                                         desc.getResult();
+            original = valueMap.lookup(key);
+            if (failed(emitAddrRegAccess(op, desc, b, addrPlan, valueMap)))
+                return failure();
+        }
+        auto status = lowerNestedVectorOp(op, b, module, valueMap, fullMasks, addrPlan);
+        for (Value result : op.getResults())
+            addrPlan.bindAddress(result, valueMap.lookup(result));
+        if (key) {
+            if (original)
+                valueMap[key] = original;
+            else
+                valueMap.erase(key);
+        }
+        if (failed(status)) {
             // Avoid emitOpError: printing a half-rewritten op can assert in AsmPrinter.
             return op.emitError("unsupported op while outlining tla.vec.func into vector helper: ") << op.getName(),
                    failure();
@@ -6573,11 +7735,20 @@ static FailureOr<Value> getScalarAccessHelperMemref(
 // helper's arguments.
 static LogicalResult collectVectorHelperOperands(
     Block* block, Region& outlinedRegion, Operation* callSite, DominanceInfo& dominanceInfo,
-    SmallVectorImpl<Value>& operands, DenseMap<Value, Value>& aliases)
+    const DenseSet<Value>& rmemBuffers, SmallVectorImpl<Value>& operands, DenseMap<Value, Value>& aliases,
+    bool& invalidScalarAccessBase)
 {
     auto collectWindow = [&](Value window) {
         if (auto desc = window.getDefiningOp<::tla::TensorDescOp>()) {
             Value base = desc.getBase();
+            // A cursor returned by an UPDATE inside the helper is materialized
+            // after the transfer, so it cannot be a call-site argument.
+            auto* producer = base.getDefiningOp();
+            if (isa_and_nonnull<
+                    ::tla::LoadUpdateOp, ::tla::StoreUpdateOp, ::tla::LoadUnalignUpdateOp, ::tla::StoreUnalignUpdateOp>(
+                    producer) &&
+                outlinedRegion.isAncestor(producer->getParentRegion()))
+                return;
             if (auto ptr = base.getDefiningOp<::tla::IntToPtrOp>()) {
                 // Local addresses are computed in the helper. Capture a seed
                 // only if it is available at the call site.
@@ -6652,17 +7823,27 @@ static LogicalResult collectVectorHelperOperands(
             addVectorHelperOperand(*source, outlinedRegion, operands, aliases);
             continue;
         }
-        if (auto memLoad = dyn_cast<mlir::memref::LoadOp>(op)) {
+        Value scalarBuffer;
+        if (auto load = dyn_cast<mlir::memref::LoadOp>(op))
+            scalarBuffer = load.getMemRef();
+        else if (auto store = dyn_cast<mlir::memref::StoreOp>(op))
+            scalarBuffer = store.getMemRef();
+        if (scalarBuffer) {
+            if (rmemBuffers.contains(scalarBuffer)) {
+                for (Operation* parent = op.getParentOp(); parent != callSite; parent = parent->getParentOp()) {
+                    // The SIMD backend cannot hoist private stack accesses
+                    // out of a runtime loop in an outlined vector function.
+                    if (isa<scf::ForOp, scf::WhileOp>(parent)) {
+                        if (!invalidScalarAccessBase)
+                            op.emitOpError("rmem access in an outlined SIMD function must be outside runtime loops");
+                        invalidScalarAccessBase = true;
+                        return failure();
+                    }
+                }
+                continue;
+            }
             FailureOr<Value> source =
-                getScalarAccessHelperMemref(memLoad.getMemRef(), outlinedRegion, callSite, dominanceInfo);
-            if (failed(source))
-                return failure();
-            addVectorHelperOperand(*source, outlinedRegion, operands, aliases);
-            continue;
-        }
-        if (auto memStore = dyn_cast<mlir::memref::StoreOp>(op)) {
-            FailureOr<Value> source =
-                getScalarAccessHelperMemref(memStore.getMemRef(), outlinedRegion, callSite, dominanceInfo);
+                getScalarAccessHelperMemref(scalarBuffer, outlinedRegion, callSite, dominanceInfo);
             if (failed(source))
                 return failure();
             addVectorHelperOperand(*source, outlinedRegion, operands, aliases);
@@ -6671,7 +7852,8 @@ static LogicalResult collectVectorHelperOperands(
         for (Region& region : op.getRegions())
             for (Block& nested : region)
                 if (failed(collectVectorHelperOperands(
-                        &nested, outlinedRegion, callSite, dominanceInfo, operands, aliases)))
+                        &nested, outlinedRegion, callSite, dominanceInfo, rmemBuffers, operands, aliases,
+                        invalidScalarAccessBase)))
                     return failure();
     }
     return success();
@@ -6777,6 +7959,9 @@ static FailureOr<func::FuncOp> buildHelperFunc(
             return vectorOp->emitError("unsupported element width for vector helper tile: ") << tileElementType;
     }
 
+    AddrRegPlan addrPlan;
+    if (failed(addrPlan.build(vecFuncOp)))
+        return failure();
     std::string helperName = buildUniqueVectorHelperName(module, nextVectorRegionId);
     auto helper = moduleBuilder.create<func::FuncOp>(vectorOp->getLoc(), helperName, funcType);
     helper.setPrivate();
@@ -6798,8 +7983,10 @@ static FailureOr<func::FuncOp> buildHelperFunc(
         if (Value argument = valueMap.lookup(representative))
             valueMap[source] = argument;
     // Captured scalars map to their trailing block arguments.
-    for (auto [j, scalar] : llvm::enumerate(scalarOperands))
+    for (auto [j, scalar] : llvm::enumerate(scalarOperands)) {
         valueMap[scalar] = entry->getArgument(helperOperands.size() + j);
+        addrPlan.bindAddress(scalar, valueMap[scalar]);
+    }
     // helperOperands holds one representative tensor_desc per unique base (see
     // addVectorHelperOperand). Every other vec.func-internal tensor_desc sharing
     // that base must resolve to the same helper memref arg so the TensorDescOp arm
@@ -6845,7 +8032,7 @@ static FailureOr<func::FuncOp> buildHelperFunc(
         // A non-constant coord or stride cannot be reached from here (it is not a
         // helper argument), so this reports the unsupported descriptor instead of
         // falling back to offset 0.
-        if (failed(materializeTensorDescSubview(desc, b, valueMap))) {
+        if (failed(materializeTensorDescSubview(desc, b, valueMap, addrPlan))) {
             vecFuncOp.emitOpError("failed to materialize external tensor_desc into vector helper");
             helper.erase();
             return failure();
@@ -6853,13 +8040,14 @@ static FailureOr<func::FuncOp> buildHelperFunc(
     }
 
     AutoFullPredicateCache fullMasks(&helper.getBody().front());
-    if (failed(lowerNestedVectorBlock(body, b, module, valueMap, fullMasks))) {
+    if (failed(lowerNestedVectorBlock(body, b, module, valueMap, fullMasks, addrPlan))) {
         // Discard the partially-built helper so an unsupported construct fails
         // cleanly (the vec.func is left intact) instead of leaking malformed IR.
         vecFuncOp.emitOpError("failed to lower nested vector body into helper");
         helper.erase();
         return failure();
     }
+    addrPlan.hoistOffsets();
     b.create<func::ReturnOp>(vectorOp->getLoc());
     return helper;
 }
@@ -6966,6 +8154,13 @@ public:
                 !createMasks.empty() || !updateMasks.empty() || !aranges.empty() || !computeOps.empty())
                 return rewriter.notifyMatchFailure(
                     vecFuncOp, "expected tla.vec.func body with a tla.store or tla.store_update");
+            // RMEM was hoisted to the vector function entry. Keep it out of
+            // surrounding loops when the vector function itself is inlined.
+            Block& entry = vecFuncOp->getParentOfType<func::FuncOp>().getBody().front();
+            for (auto alloca : llvm::make_early_inc_range(body->getOps<mlir::memref::AllocaOp>())) {
+                if (alloca->hasAttr(kRmemAllocAttrName))
+                    rewriter.moveOpBefore(alloca, &entry, entry.begin());
+            }
             rewriter.inlineBlockBefore(body, vecFuncOp->getBlock(), vecFuncOp->getIterator());
             rewriter.eraseOp(vecFuncOp);
             return success();
@@ -7069,7 +8264,7 @@ public:
                 if (!producedValues.contains(cmpOp.getLhs()))
                     return rewriter.notifyMatchFailure(
                         vecFuncOp, "expected tla.cmp lhs from tla.load or prior compute op");
-                if (isa<::tla::VectorSSAType>(cmpOp.getRhs().getType()) && !producedValues.contains(cmpOp.getRhs()))
+                if (isRegisterCarrier(cmpOp.getRhs()) && !producedValues.contains(cmpOp.getRhs()))
                     return rewriter.notifyMatchFailure(
                         vecFuncOp, "expected tla.cmp rhs from tla.load or prior compute op");
                 if (cmpOp.getMask() && !producedValues.contains(cmpOp.getMask()))
@@ -7197,7 +8392,7 @@ public:
                 if (!producedValues.contains(castOp.getSource()))
                     return rewriter.notifyMatchFailure(
                         vecFuncOp, "expected tla.cast source from tla.load or prior compute op");
-            } else if (isa<::tla::AxpyOp, ::tla::SubAbsOp, ::tla::MulsCastOp>(computeOp)) {
+            } else if (isa<::tla::AxpyOp, ::tla::SubAbsOp, ::tla::MulsCastOp, ::tla::ComplexMulsOp>(computeOp)) {
                 for (Value input : computeOp->getOperands()) {
                     if (isRegisterCarrier(input) && !producedValues.contains(input))
                         return rewriter.notifyMatchFailure(
@@ -7281,9 +8476,20 @@ public:
         // and the call.
         SmallVector<Value> helperOperands;
         DenseMap<Value, Value> helperOperandAliases;
+        DenseSet<Value> rmemBuffers;
+        std::optional<BufferViewFlowAnalysis> viewFlow;
+        for (auto alloca : body->getOps<mlir::memref::AllocaOp>()) {
+            if (!alloca->hasAttr(kRmemAllocAttrName))
+                continue;
+            if (!viewFlow)
+                viewFlow.emplace(vecFuncOp);
+            auto localAliases = viewFlow->resolve(alloca.getResult());
+            rmemBuffers.insert(localAliases.begin(), localAliases.end());
+        }
         DominanceInfo dominanceInfo(funcOp);
         if (failed(collectVectorHelperOperands(
-                body, vecFuncOp.getBody(), vecFuncOp, dominanceInfo, helperOperands, helperOperandAliases))) {
+                body, vecFuncOp.getBody(), vecFuncOp, dominanceInfo, rmemBuffers, helperOperands, helperOperandAliases,
+                invalidScalarAccessBase))) {
             if (!invalidScalarAccessBase)
                 vecFuncOp.emitOpError(
                     "cannot outline scalar access because its base memref does not "
@@ -7292,7 +8498,16 @@ public:
             invalidScalarAccessBase = true;
             return failure();
         }
-        if (helperOperands.empty() && !hasDebugPrint && !hasExtern && !hasCompressedStore)
+        // All windows may be built from scalar byte addresses inside this
+        // region. Their offsets cannot be passed as call-site memrefs.
+        bool localWindows = helperOperands.empty() && vecFuncOp
+                                                          .walk([](TensorDescOp desc) {
+                                                              return desc.getBase().getDefiningOp<IntToPtrOp>() ?
+                                                                         WalkResult::interrupt() :
+                                                                         WalkResult::advance();
+                                                          })
+                                                          .wasInterrupted();
+        if (helperOperands.empty() && !localWindows && !hasDebugPrint && !hasExtern && !hasCompressedStore)
             return rewriter.notifyMatchFailure(vecFuncOp, "expected vector region tensor operands");
         // Scalars captured from outside the region (e.g. a sub_block_idx computed at
         // the top of the kernel) are passed as trailing scalar arguments.

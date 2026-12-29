@@ -592,6 +592,99 @@ struct CopyL0CToUBTla<
     }
 };
 
+template <class TensorSrc_, class LayoutDst_, class CoordDst_>
+struct CopyL0CToUBTla<
+    Catlass::Arch::Ascend950, TensorSrc_,
+    tla::Tensor<AscendC::LocalTensor<int32_t>, LayoutDst_, CoordDst_, AscendC::TPosition::VECCALC>,
+    CopyL0CToUBMode::SPLIT_M, ScaleGranularity::NO_QUANT, false,
+    std::enable_if_t<tla::detail::isL0C<LayoutDst_>::value>> {
+    template <class TensorDst, class TensorSrc>
+    CATLASS_DEVICE void operator()(TensorDst const& dstTensor, TensorSrc const& srcTensor, uint8_t unitFlag = 0)
+    {
+        static_assert(
+            TensorSrc::position == AscendC::TPosition::CO1 && TensorDst::position == AscendC::TPosition::VECCALC &&
+                tla::detail::isL0C<typename TensorSrc::Layout>::value &&
+                std::is_same_v<typename TensorSrc::Element, int32_t>,
+            "INT32 NZ SPLIT_M requires L0C and UB tensors with L0C packing");
+
+        AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> params;
+        params.nSize = tla::get<1>(dstTensor.originShape());
+        params.mSize = tla::get<0>(dstTensor.originShape());
+        params.srcStride = tla::get<1, 1>(srcTensor.stride()) / tla::get<0, 0>(srcTensor.stride());
+        // Each UB receives a compact half of the rows in the full destination layout.
+        params.dstStride = tla::get<1, 1>(dstTensor.stride()) / 2;
+        params.unitFlag = unitFlag;
+        params.dualDstCtl = 1;
+
+        auto dstOffset = dstTensor.layout()(dstTensor.coord());
+        auto srcOffset = srcTensor.layout()(srcTensor.coord());
+        AscendC::Fixpipe<int32_t, int32_t, CFG_NZ_UB>(dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], params);
+    }
+};
+
+template <class TensorSrc_, class ElementDst_, class LayoutDst_, class CoordDst_, bool ReluEnable_>
+struct CopyL0CToUBTla<
+    Catlass::Arch::Ascend950, TensorSrc_,
+    tla::Tensor<AscendC::LocalTensor<ElementDst_>, LayoutDst_, CoordDst_, AscendC::TPosition::VECCALC>,
+    CopyL0CToUBMode::NO_SPLIT, ScaleGranularity::NO_QUANT, ReluEnable_,
+    std::enable_if_t<tla::detail::isL0C<LayoutDst_>::value>> {
+    template <class TensorDst, class TensorSrc>
+    CATLASS_DEVICE void operator()(
+        TensorDst const& dstTensor, TensorSrc const& srcTensor, bool subBlockId, uint8_t unitFlag = 0)
+    {
+        static_assert(
+            TensorSrc::position == AscendC::TPosition::CO1 && TensorDst::position == AscendC::TPosition::VECCALC &&
+                tla::detail::isL0C<typename TensorSrc::Layout>::value &&
+                std::is_same_v<typename TensorSrc::Element, ElementDst_>,
+            "NZ NO_SPLIT requires L0C and UB tensors with L0C packing and a matching destination element");
+
+        AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> params;
+        params.nSize = tla::get<1>(dstTensor.originShape());
+        params.mSize = tla::get<0>(dstTensor.originShape());
+        params.srcStride = tla::get<1, 1>(srcTensor.stride()) / tla::get<0, 0>(srcTensor.stride());
+        // The whole tile lands in the UB of the AIV selected by subBlockId.
+        params.dstStride = tla::get<1, 1>(dstTensor.stride());
+        params.unitFlag = unitFlag;
+        params.dualDstCtl = 0;
+        params.subBlockId = subBlockId;
+
+        auto dstOffset = dstTensor.layout()(dstTensor.coord());
+        auto srcOffset = srcTensor.layout()(srcTensor.coord());
+        AscendC::Fixpipe<ElementDst_, typename TensorSrc_::Element, CFG_NZ_UB>(
+            dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], params);
+    }
+};
+
+template <class TensorSrc_, class ElementDst_, class LayoutDst_, class CoordDst_, bool ReluEnable_>
+struct CopyL0CToUBTla<
+    Catlass::Arch::Ascend950, TensorSrc_,
+    tla::Tensor<AscendC::LocalTensor<ElementDst_>, LayoutDst_, CoordDst_, AscendC::TPosition::VECCALC>,
+    CopyL0CToUBMode::SPLIT_N, ScaleGranularity::NO_QUANT, ReluEnable_,
+    std::enable_if_t<tla::detail::isL0C<LayoutDst_>::value>> {
+    template <class TensorDst, class TensorSrc>
+    CATLASS_DEVICE void operator()(TensorDst const& dstTensor, TensorSrc const& srcTensor, uint8_t unitFlag = 0)
+    {
+        static_assert(
+            TensorSrc::position == AscendC::TPosition::CO1 && TensorDst::position == AscendC::TPosition::VECCALC &&
+                tla::detail::isL0C<typename TensorSrc::Layout>::value &&
+                std::is_same_v<typename TensorSrc::Element, ElementDst_>,
+            "NZ SPLIT_N requires L0C and UB tensors with L0C packing and a matching destination element");
+
+        AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> params;
+        params.nSize = RoundUp(tla::get<1>(dstTensor.originShape()), 32); // n must be multiple of 32 when split n
+        params.mSize = tla::get<0>(dstTensor.originShape());
+        params.srcStride = tla::get<1, 1>(srcTensor.stride()) / tla::get<0, 0>(srcTensor.stride());
+        params.dstStride = tla::get<1, 1>(dstTensor.stride());
+        params.unitFlag = unitFlag;
+        params.dualDstCtl = 2;
+
+        auto dstOffset = dstTensor.layout()(dstTensor.coord());
+        auto srcOffset = srcTensor.layout()(srcTensor.coord());
+        AscendC::Fixpipe<ElementDst_, typename TensorSrc_::Element, CFG_NZ_UB>(
+            dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], params);
+    }
+};
+
 template <class TensorSrc_, class ElementDst_, class LayoutDst_, class CoordDst_, bool ReluEnable_>
 struct CopyL0CToUBTla<
     Catlass::Arch::Ascend950, TensorSrc_,
@@ -635,7 +728,6 @@ struct CopyL0CToUBTla<
             dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], intriParams);
     }
 };
-#endif
 
 // FP32 NZ output retains L0C's 16-column fractals; ordinary FP32 zN uses only 8 columns.
 template <class TensorSrc_, class LayoutDst_, class CoordDst_, bool ReluEnable_>
@@ -666,6 +758,7 @@ struct CopyL0CToUBTla<
             dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], intriParams);
     }
 };
+#endif
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////
 

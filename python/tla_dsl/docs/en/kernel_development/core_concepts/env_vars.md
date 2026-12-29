@@ -64,7 +64,7 @@ Selects the compilation artifacts to also export to `CATLASS_DSL_DUMP_DIR` after
 - Values:
   - `tla-ir`: Frontend TLA IR (`<kernel>.tlair.mlir`).
   - `tla-passes`: IR for each pass in the TLA pipeline (`<kernel>.tla-passes.mlir`). This option automatically enables `CATLASS_DSL_PRINT_IR`.
-  - `hivmc-input`: MLIR passed to `hivmc-a5` (`<kernel>.mlir`).
+  - `hivmc-input`: MLIR passed to the in-process hivmc (`<kernel>.mlir`).
   - `kernel`: Device-side compilation artifact (`.o`).
   - `all`: Export all of the above artifacts.
 
@@ -99,6 +99,15 @@ Specifies the NPU architecture for CATLASS Python.
 `_NPU_ARCH_TO_TARGET` supports only the architecture identifier `3510`.
 
 ## Diagnostics
+
+### `CATLASS_PYTHON_PROF_INFO`
+
+Controls profiling reports for all CATLASS Python operators in the current process. Reporting is disabled by default. If you change this environment variable, start a new process for the change to take effect.
+
+- Set the variable to `1`, `true`, `yes`, `on`, or `y` to enable reporting. Parsing ignores case and leading and trailing whitespace.
+- Leaving the variable unset or using any other value disables reporting.
+
+When reporting is enabled, CATLASS Python works with the profiling tool to collect tensor metadata.
 
 ### `CATLASS_DSL_VERBOSE_ERRORS`
 
@@ -162,7 +171,4 @@ Specifies the directory containing the built and installed AscendNPU-IR artifact
 Specifies the CANN toolkit installation path.
 
 - Required when building CATLASS Python or compiling BC
-- Optional when used only to locate `hivmc-a5`
-- CATLASS locates `hivmc-a5` in the following order:
-  - Search the directories in the current process's `PATH` in order and use the first executable named `hivmc-a5`.
-  - Use `$ASCEND_HOME_PATH/bin/hivmc-a5`.
+- Device compilation uses the in-process hivmc entry and no longer looks up an `hivmc-a5` executable; the A5 backend still invokes `bisheng` from CANN.

@@ -199,10 +199,15 @@ private:
             return StorageExpr::unknown();
         if (auto assumed = assumptions.find(value); assumed != assumptions.end())
             return assumed->second;
+        // A component view preserves the allocation. Resolve the underlying
+        // tensor before marking the view as visited so an UPDATE backedge can
+        // reach the assumption for the same loop-carried tensor.
+        if (auto view = value.getDefiningOp<::tla::ComplexComponentViewOp>())
+            return resolveImpl(view.getSource(), assumptions, visiting);
         if (!visiting.insert(value).second)
             return StorageExpr::unknown();
 
-        if (isa<MemRefType>(value.getType()))
+        if (isa<MemRefType>(value.getType()) || isRmemTensorType(value.getType()))
             return StorageExpr::global();
         if (auto blockArg = dyn_cast<BlockArgument>(value))
             return resolveForBlockArgument(blockArg, assumptions, visiting);
@@ -316,14 +321,16 @@ static unsigned addressSpaceRank(::AddressSpace space)
             return 6;
         case AddressSpace::generic:
         case AddressSpace::gm:
+        case AddressSpace::ssbuf:
+        case AddressSpace::rmem:
             return 7;
     }
     llvm_unreachable("unknown TLA address space");
 }
 
-// Takes the source tile rather than the op: tla.copy and tla.copy_mx pick their
-// pipe the same way, from where the data is coming from.
-static FailureOr<::Pipe> inferCopyPipe(Value src)
+// Copy routes usually select a pipe from the source address space. UB copies
+// within UB use the vector pipe, while transfers out of UB use MTE3.
+static FailureOr<::Pipe> inferCopyPipe(Value src, Value dst = {})
 {
     auto sourceType = dyn_cast<::tla::TlaTensorType>(src.getType());
     if (!sourceType)
@@ -334,6 +341,8 @@ static FailureOr<::Pipe> inferCopyPipe(Value src)
         case AddressSpace::l1:
             return Pipe::mte1;
         case AddressSpace::ub:
+            if (dst && cast<::tla::TlaTensorType>(dst.getType()).getPtr().getAddrspace() == AddressSpace::ub)
+                return Pipe::vector;
             return Pipe::mte3;
         case AddressSpace::l0c:
             return Pipe::fix;
@@ -341,6 +350,8 @@ static FailureOr<::Pipe> inferCopyPipe(Value src)
         case AddressSpace::l0a:
         case AddressSpace::l0b:
         case AddressSpace::biasbuf:
+        case AddressSpace::ssbuf:
+        case AddressSpace::rmem:
             return failure();
     }
     return failure();
@@ -491,7 +502,7 @@ static LogicalResult collectInstructionPlans(
         if (failed(result))
             return;
         if (auto copy = dyn_cast<::tla::CopyOp>(operation)) {
-            FailureOr<::Pipe> pipe = inferCopyPipe(copy.getSrc());
+            FailureOr<::Pipe> pipe = inferCopyPipe(copy.getSrc(), copy.getDst());
             if (failed(pipe)) {
                 copy.emitError("cannot infer automatic mutex pipe for tla.copy");
                 result = failure();
@@ -563,6 +574,19 @@ static LogicalResult collectInstructionPlans(
             InstructionPlan plan{img2col, *pipe, *idSpace, {}};
             plan.resources.push_back(resolver.resolve(img2col.getDst()));
             plan.resources.push_back(resolver.resolve(img2col.getSrc()));
+            plans.push_back(std::move(plan));
+            return;
+        }
+        // tla.loadimg2local ends in the same GM -> L1 MTE2 copy as a Fill, with
+        // the scalar preprocessing ahead of it: lock only the L1 destination.
+        if (auto aipp = dyn_cast<::tla::LoadImg2LocalOp>(operation)) {
+            FailureOr<MutexIdSpace> idSpace = resolveMutexIdSpace(func, aipp);
+            if (failed(idSpace)) {
+                result = failure();
+                return;
+            }
+            InstructionPlan plan{aipp, Pipe::mte2, *idSpace, {}};
+            plan.resources.push_back(resolver.resolve(aipp.getDst()));
             plans.push_back(std::move(plan));
             return;
         }

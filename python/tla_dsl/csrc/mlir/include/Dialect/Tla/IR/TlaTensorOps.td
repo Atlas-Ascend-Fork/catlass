@@ -1,3 +1,13 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 //===----------------------------------------------------------------------===//
 // Pointer, layout and tensor construction / view ops.
 //
@@ -29,6 +39,7 @@ def Tla_IntToPtrOp : Tla_Op<"inttoptr", [Pure]> {
   }];
   let arguments = (ins AnyType:$addr);
   let results = (outs Tla_PtrType:$ptr);
+  let hasVerifier = 1;
   let assemblyFormat = [{
     $addr attr-dict `:` type($addr) `->` qualified(type($ptr))
   }];
@@ -180,6 +191,17 @@ def Tla_MakeTensorOp : Tla_Op<"make_tensor", [Pure]> {
   }];
 }
 
+def Tla_MakeRmemTensorOp : Tla_Op<"make_rmem_tensor", []> {
+  let summary = "Allocate an uninitialized core-private scalar tensor";
+  let description = [{
+    Allocates a private tensor in the rmem address space. The static shape,
+    strides, element type, and alignment are encoded in the result type.
+  }];
+  let results = (outs Res<Tla_TensorType, "", [MemAlloc<AutomaticAllocationScopeResource, 0, FullEffect>]>:$result);
+  let hasVerifier = 1;
+  let assemblyFormat = "attr-dict `:` type($result)";
+}
+
 def Tla_TensorDescOp : Tla_Op<"tensor_desc", [Pure]> {
   let summary = "A tile's fully-resolved tensor descriptor as a single op";
   let description = [{
@@ -275,4 +297,12 @@ def Tla_TileViewOp : Tla_Op<"tile_view", []> {
   let assemblyFormat = [{
     $source `,` $shape `,` $coord attr-dict `:` qualified(type($source)) `,` qualified(type($shape)) `,` qualified(type($coord)) `->` qualified(type($view))
   }];
+}
+
+def Tla_ComplexComponentViewOp : Tla_Op<"complex_component_view", [Pure]> {
+  let summary = "View complex storage as floating-point components or same-width unsigned elements";
+  let arguments = (ins Tla_TensorType:$source);
+  let results = (outs Tla_TensorType:$result);
+  let assemblyFormat = "$source attr-dict `:` qualified(type($source)) `->` qualified(type($result))";
+  let hasVerifier = 1;
 }

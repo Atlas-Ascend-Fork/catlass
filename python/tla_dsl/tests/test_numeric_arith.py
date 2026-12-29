@@ -6,11 +6,13 @@ from catlass.tla.runtime import make_fake_tensor
 
 
 import operator
+import math
 
 import pytest
 
 from catlass._mlir import ir as mlir_ir
 import catlass.tla as tla
+from catlass.execution_lowering import UnsupportedExecutionLowering
 from catlass.params import ScalarRoundMode as _SRM
 import catlass.runtime as runtime_mod
 
@@ -340,9 +342,32 @@ def test_bool_ssa_to_signed_and_unsigned_zero_extends() -> None:
             for target in (tla.Int8, tla.Int16, tla.Int32, tla.UInt8, tla.UInt16):
                 result = b.to(target)
                 assert isinstance(result, target)
-                assert result.value.owner.name == "arith.extui", (
+                value = result.value
+                if not target.signed:
+                    assert value.type == target.mlir_type()
+                    assert value.owner.name == "builtin.unrealized_conversion_cast"
+                    value = value.owner.operands[0]
+                assert value.type == mlir_ir.IntegerType.get_signless(target.width)
+                assert value.owner.name == "arith.extui", (
                     f"Bool.to({target.__name__}) must zero-extend (arith.extui)"
                 )
+
+
+def test_uint32_ssa_casts_preserve_bits_and_unsigned_extension() -> None:
+    with mlir_ir.Context(), mlir_ir.Location.unknown():
+        module = mlir_ir.Module.create()
+        with mlir_ir.InsertionPoint(module.body), runtime_mod._frontend_emission(module=None):
+            src = tla.UInt32(tla.UInt32(0xFFFFFFFF).ir_value())
+            index = src.to(tla.Int32)
+            wide = src.to(tla.UInt64)
+            assert index.value.type == tla.Int32.mlir_type()
+            assert index.value.owner.name == "builtin.unrealized_conversion_cast"
+            assert wide.value.type == tla.UInt64.mlir_type()
+            extension = wide.value.owner.operands[0]
+            assert extension.owner.name == "arith.extui"
+            assert extension.owner.operands[0].type == tla.Int32.mlir_type()
+            assert extension.type == tla.Int64.mlir_type()
+        assert module.operation.verify()
 
 
 def test_bool_ssa_to_float_uitofp() -> None:
@@ -434,6 +459,546 @@ def test_numeric_sqrt_rejects_integer() -> None:
 
 def test_numeric_sqrt_constant_folds() -> None:
     assert abs(float(tla.Float32(6.25).sqrt().value) - 2.5) < 1e-6
+
+
+@tla.kernel
+def _kernel_numeric_floor(meta: tla.Tensor, out: tla.Tensor) -> None:
+    out[0] = tla.floor(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_floor_method(meta: tla.Tensor, out: tla.Tensor) -> None:
+    out[0] = meta[0].floor()
+
+
+@tla.kernel
+def _kernel_numeric_floor_in_cube(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.cube():
+        out[0] = tla.floor(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_floor_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = tla.floor(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_floor_method_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = meta[0].floor()
+
+
+def test_numeric_floor_outside_simt_is_rejected() -> None:
+    """No scalar-unit instruction: the kernel body must point at the SIMT form."""
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(Exception, match="only available inside a tla.vec.func"):
+        _kernel_numeric_floor.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_floor_method_outside_simt_is_rejected() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(Exception, match="only available inside a tla.vec.func"):
+        _kernel_numeric_floor_method.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_floor_in_cube_region_is_rejected() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(Exception, match="only available inside a tla.vec.func"):
+        _kernel_numeric_floor_in_cube.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_floor_in_simt_region_emits_simt_floor() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_floor_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_floor" in mlir
+
+
+def test_numeric_floor_method_in_simt_region_emits_simt_floor() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_floor_method_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_floor" in mlir
+
+
+def test_numeric_floor_rejects_float64_in_simt() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float64)
+    out = _gm_tensor_1d(8, dtype=tla.Float64)
+    with pytest.raises(Exception, match="requires f16, f32, or bf16 element type, got f64"):
+        _kernel_numeric_floor_in_simt.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_floor_method_rejects_float64_in_simt() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float64)
+    out = _gm_tensor_1d(8, dtype=tla.Float64)
+    with pytest.raises(Exception, match="requires f16, f32, or bf16 element type, got f64"):
+        _kernel_numeric_floor_method_in_simt.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_floor_rejects_integer() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Int32)
+    out = _gm_tensor_1d(8, dtype=tla.Int32)
+    with pytest.raises(Exception, match="float-only"):
+        _kernel_numeric_floor_in_simt.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_floor_constant_folds() -> None:
+    assert float(tla.Float32(1.7).floor().value) == 1.0
+    assert float(tla.Float32(-1.3).floor().value) == -2.0
+    assert float(tla.Float32(3.9).floor().value) == 3.0
+    assert float(tla.Float16(3.9).floor().value) == 3.0
+    assert float(tla.BFloat16(-0.5).floor().value) == -1.0
+    assert math.copysign(1.0, float(tla.Float32(-0.0).floor().value)) == 1.0
+
+
+def test_numeric_floor_constant_folds_at_declared_precision() -> None:
+    # A literal is materialized at the declared type before the fold, so the
+    # method and the function form (which emits a typed constant) agree.
+    assert float(tla.BFloat16(9.99).floor().value) == 10.0
+    assert float(tla.Float16(99.99).floor().value) == 100.0
+    assert float(tla.Float32(0.99999999).floor().value) == 1.0
+    assert float(tla.Float16(-1.0001).floor().value) == -1.0
+
+
+def test_numeric_floor_constant_rejects_unsupported_float_type() -> None:
+    with pytest.raises(TypeError, match="requires f16, f32, or bf16 element type"):
+        tla.Float64(2.5).floor()
+
+
+def test_numeric_floor_constant_folds_non_finite() -> None:
+    assert math.isnan(float(tla.Float32(float("nan")).floor().value))
+    assert float(tla.Float32(float("inf")).floor().value) == float("inf")
+    assert float(tla.Float32(float("-inf")).floor().value) == float("-inf")
+    assert math.isnan(float(tla.Float16(float("nan")).floor().value))
+    assert float(tla.Float16(float("inf")).floor().value) == float("inf")
+    assert math.isnan(float(tla.BFloat16(float("nan")).floor().value))
+    assert float(tla.BFloat16(float("-inf")).floor().value) == float("-inf")
+
+
+@tla.kernel
+def _kernel_numeric_trunc(meta: tla.Tensor, out: tla.Tensor) -> None:
+    out[0] = tla.trunc(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_trunc_method(meta: tla.Tensor, out: tla.Tensor) -> None:
+    out[0] = meta[0].trunc()
+
+
+@tla.kernel
+def _kernel_numeric_trunc_in_cube(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.cube():
+        out[0] = tla.trunc(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_trunc_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = tla.trunc(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_math_trunc_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = tla.math.trunc(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_trunc_method_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = meta[0].trunc()
+
+
+def test_math_namespace_trunc_is_the_same_function_object() -> None:
+    assert tla.math.trunc is tla.trunc
+
+
+def test_numeric_math_trunc_in_simt_region_emits_simt_trunc() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_math_trunc_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_trunc" in mlir
+
+
+def test_numeric_trunc_outside_simt_is_rejected() -> None:
+    """No scalar-unit instruction: the kernel body must point at the SIMT form."""
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(tla.TlaCoreAPIError, match="only available inside a tla.vec.func"):
+        _kernel_numeric_trunc.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_trunc_method_outside_simt_is_rejected() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(UnsupportedExecutionLowering, match="only available inside a tla.vec.func"):
+        _kernel_numeric_trunc_method.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_trunc_in_cube_region_is_rejected() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(tla.TlaCoreAPIError, match="only available inside a tla.vec.func"):
+        _kernel_numeric_trunc_in_cube.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_trunc_in_simt_region_emits_simt_trunc() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_trunc_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_trunc" in mlir
+
+
+def test_numeric_trunc_method_in_simt_region_emits_simt_trunc() -> None:
+    """The method form is a separate dispatch path from the function form."""
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_trunc_method_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_trunc" in mlir
+
+
+def test_numeric_trunc_rejects_integer() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Int32)
+    out = _gm_tensor_1d(8, dtype=tla.Int32)
+    with pytest.raises(tla.TlaCoreAPIError, match="float-only"):
+        _kernel_numeric_trunc_in_simt.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_trunc_rejects_unsupported_float_type_in_simt() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float64)
+    out = _gm_tensor_1d(8, dtype=tla.Float64)
+    match = "requires f16, f32, or bf16 element type"
+    with pytest.raises(tla.TlaCoreAPIError, match=match):
+        _kernel_numeric_trunc_in_simt.dump_mlir(type_args=(meta, out))
+    with pytest.raises(UnsupportedExecutionLowering, match=match):
+        _kernel_numeric_trunc_method_in_simt.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_trunc_constant_folds_toward_zero() -> None:
+    assert float(tla.Float32(1.7).trunc().value) == 1.0
+    assert float(tla.Float32(-1.3).trunc().value) == -1.0
+    assert float(tla.Float32(0.25).trunc().value) == 0.0
+    assert float(tla.Float32(-0.25).trunc().value) == 0.0
+    assert float(tla.Float32(2.75).trunc().value) == 2.0
+    assert float(tla.Float32(-2.75).trunc().value) == -2.0
+    assert float(tla.Float16(2.75).trunc().value) == 2.0
+    assert float(tla.BFloat16(-0.5).trunc().value) == 0.0
+    # The rounding result for a zero is +0.0.
+    assert math.copysign(1.0, float(tla.Float32(-0.0).trunc().value)) == 1.0
+    assert math.copysign(1.0, float(tla.Float32(-0.5).trunc().value)) == 1.0
+
+
+def test_numeric_trunc_constant_folds_at_declared_precision() -> None:
+    # The literal is materialized at its own type's precision before truncating,
+    # so the host fold agrees with the device instruction: 0.99999999 is 1.0 in
+    # f32, 0.99995 is 1.0 in f16, and 1.999 is 2.0 in bf16.
+    assert float(tla.Float32(0.99999999).trunc().value) == 1.0
+    assert float(tla.Float16(0.99995).trunc().value) == 1.0
+    assert float(tla.BFloat16(1.999).trunc().value) == 2.0
+    assert float(tla.Float16(-0.99995).trunc().value) == -1.0
+
+
+def test_numeric_trunc_constant_keeps_non_finite_values() -> None:
+    assert math.isnan(float(tla.Float32(float("nan")).trunc().value))
+    assert float(tla.Float16(float("inf")).trunc().value) == float("inf")
+    assert float(tla.BFloat16(float("-inf")).trunc().value) == float("-inf")
+
+
+def test_numeric_trunc_rejects_unsupported_host_float_type() -> None:
+    with pytest.raises(TypeError, match="requires f16, f32, or bf16 element type"):
+        tla.Float64(2.5).trunc()
+
+
+@tla.kernel
+def _kernel_numeric_roundeven(meta: tla.Tensor, out: tla.Tensor) -> None:
+    out[0] = tla.roundeven(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_roundeven_method(meta: tla.Tensor, out: tla.Tensor) -> None:
+    out[0] = meta[0].roundeven()
+
+
+@tla.kernel
+def _kernel_numeric_roundeven_in_cube(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.cube():
+        out[0] = tla.roundeven(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_roundeven_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = tla.roundeven(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_math_roundeven_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = tla.math.roundeven(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_roundeven_method_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = meta[0].roundeven()
+
+
+def test_math_namespace_roundeven_is_the_same_function_object() -> None:
+    assert tla.math.roundeven is tla.roundeven
+
+
+def test_numeric_math_roundeven_in_simt_region_emits_simt_roundeven() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_math_roundeven_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_roundeven" in mlir
+
+
+def test_numeric_roundeven_outside_simt_is_rejected() -> None:
+    """No scalar-unit instruction: the kernel body must point at the SIMT form."""
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(tla.TlaCoreAPIError, match="only available inside a tla.vec.func"):
+        _kernel_numeric_roundeven.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_roundeven_method_outside_simt_is_rejected() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(UnsupportedExecutionLowering, match="only available inside a tla.vec.func"):
+        _kernel_numeric_roundeven_method.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_roundeven_in_cube_region_is_rejected() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(tla.TlaCoreAPIError, match="only available inside a tla.vec.func"):
+        _kernel_numeric_roundeven_in_cube.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_roundeven_in_simt_region_emits_simt_roundeven() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_roundeven_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_roundeven" in mlir
+
+
+def test_numeric_roundeven_method_in_simt_region_emits_simt_roundeven() -> None:
+    """The method form is a separate dispatch path from the function form."""
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_roundeven_method_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_roundeven" in mlir
+
+
+def test_numeric_roundeven_rejects_integer() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Int32)
+    out = _gm_tensor_1d(8, dtype=tla.Int32)
+    with pytest.raises(tla.TlaCoreAPIError, match="float-only"):
+        _kernel_numeric_roundeven_in_simt.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_roundeven_rejects_unsupported_float_type_in_simt() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float64)
+    out = _gm_tensor_1d(8, dtype=tla.Float64)
+    match = "requires f16, f32, or bf16 element type"
+    with pytest.raises(tla.TlaCoreAPIError, match=match):
+        _kernel_numeric_roundeven_in_simt.dump_mlir(type_args=(meta, out))
+    with pytest.raises(UnsupportedExecutionLowering, match=match):
+        _kernel_numeric_roundeven_method_in_simt.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_roundeven_constant_folds_with_ties_to_even() -> None:
+    assert float(tla.Float32(0.5).roundeven().value) == 0.0
+    assert float(tla.Float32(1.5).roundeven().value) == 2.0
+    assert float(tla.Float32(2.5).roundeven().value) == 2.0
+    assert float(tla.Float32(-1.5).roundeven().value) == -2.0
+    assert float(tla.Float16(2.5).roundeven().value) == 2.0
+    assert float(tla.BFloat16(-0.5).roundeven().value) == 0.0
+    # The rounding instruction returns +0 for results that round to zero.
+    assert math.copysign(1.0, float(tla.Float32(-0.0).roundeven().value)) == 1.0
+    assert math.copysign(1.0, float(tla.Float32(-0.5).roundeven().value)) == 1.0
+
+
+def test_numeric_roundeven_constant_folds_at_declared_precision() -> None:
+    # The literal is materialized at its own type's precision before rounding,
+    # so the host fold agrees with the device instruction: 0.5001 is 0.5 in f16
+    # (a tie that rounds to 0) and 1.4999 is 1.5 in f16/bf16 (a tie that rounds
+    # to 2).
+    assert float(tla.Float16(0.5001).roundeven().value) == 0.0
+    assert float(tla.BFloat16(0.5001).roundeven().value) == 0.0
+    assert float(tla.Float32(0.50000001).roundeven().value) == 0.0
+    assert float(tla.Float16(1.4999).roundeven().value) == 2.0
+    assert float(tla.BFloat16(1.4999).roundeven().value) == 2.0
+    assert float(tla.Float32(1.49999999).roundeven().value) == 2.0
+    assert float(tla.Float16(3.4999).roundeven().value) == 4.0
+    assert float(tla.Float16(-1.4999).roundeven().value) == -2.0
+
+
+def test_numeric_roundeven_constant_keeps_non_finite_values() -> None:
+    assert math.isnan(float(tla.Float32(float("nan")).roundeven().value))
+    assert float(tla.Float16(float("inf")).roundeven().value) == float("inf")
+    assert float(tla.BFloat16(float("-inf")).roundeven().value) == float("-inf")
+
+
+def test_numeric_roundeven_rejects_unsupported_host_float_type() -> None:
+    with pytest.raises(TypeError, match="requires f16, f32, or bf16 element type"):
+        tla.Float64(1.5).roundeven()
+
+
+@tla.kernel
+def _kernel_numeric_round(meta: tla.Tensor, out: tla.Tensor) -> None:
+    out[0] = tla.round(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_round_method(meta: tla.Tensor, out: tla.Tensor) -> None:
+    out[0] = meta[0].round()
+
+
+@tla.kernel
+def _kernel_numeric_round_in_cube(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.cube():
+        out[0] = tla.round(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_round_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = tla.round(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_math_round_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = tla.math.round(meta[0])
+
+
+@tla.kernel
+def _kernel_numeric_round_method_in_simt(meta: tla.Tensor, out: tla.Tensor) -> None:
+    with tla.vector():
+        with tla.vec.func(mode="simt", thread_block_dim=64):
+            out[0] = meta[0].round()
+
+
+def test_math_namespace_round_is_the_same_function_object() -> None:
+    assert tla.math.round is tla.round
+
+
+def test_numeric_math_round_in_simt_region_emits_simt_round() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_math_round_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_round" in mlir
+
+
+def test_numeric_round_outside_simt_is_rejected() -> None:
+    """No scalar-unit instruction: the kernel body must point at the SIMT form."""
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(tla.TlaCoreAPIError, match="only available inside a tla.vec.func"):
+        _kernel_numeric_round.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_round_method_outside_simt_is_rejected() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(UnsupportedExecutionLowering, match="only available inside a tla.vec.func"):
+        _kernel_numeric_round_method.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_round_in_cube_region_is_rejected() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    with pytest.raises(tla.TlaCoreAPIError, match="only available inside a tla.vec.func"):
+        _kernel_numeric_round_in_cube.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_round_in_simt_region_emits_simt_round() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_round_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_round" in mlir
+
+
+def test_numeric_round_method_in_simt_region_emits_simt_round() -> None:
+    """The method form is a separate dispatch path from the function form."""
+    meta = _gm_tensor_1d(8, dtype=tla.Float32)
+    out = _gm_tensor_1d(8, dtype=tla.Float32)
+    mlir = _kernel_numeric_round_method_in_simt.dump_mlir(type_args=(meta, out))
+    assert "tla.simt_round" in mlir
+
+
+def test_numeric_round_rejects_integer() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Int32)
+    out = _gm_tensor_1d(8, dtype=tla.Int32)
+    with pytest.raises(tla.TlaCoreAPIError, match="float-only"):
+        _kernel_numeric_round_in_simt.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_round_rejects_unsupported_float_type_in_simt() -> None:
+    meta = _gm_tensor_1d(8, dtype=tla.Float64)
+    out = _gm_tensor_1d(8, dtype=tla.Float64)
+    match = "requires f16, f32, or bf16 element type"
+    with pytest.raises(tla.TlaCoreAPIError, match=match):
+        _kernel_numeric_round_in_simt.dump_mlir(type_args=(meta, out))
+    with pytest.raises(UnsupportedExecutionLowering, match=match):
+        _kernel_numeric_round_method_in_simt.dump_mlir(type_args=(meta, out))
+
+
+def test_numeric_round_constant_folds_ties_away_from_zero() -> None:
+    assert float(tla.Float32(0.5).round().value) == 1.0
+    assert float(tla.Float32(-0.5).round().value) == -1.0
+    assert float(tla.Float32(1.5).round().value) == 2.0
+    assert float(tla.Float32(2.5).round().value) == 3.0
+    assert float(tla.Float32(-2.5).round().value) == -3.0
+    assert float(tla.Float32(1.4).round().value) == 1.0
+    assert float(tla.Float32(-1.4).round().value) == -1.0
+    assert float(tla.Float32(0.25).round().value) == 0.0
+    assert float(tla.Float32(-0.25).round().value) == 0.0
+    assert float(tla.Float16(2.5).round().value) == 3.0
+    assert float(tla.BFloat16(-0.5).round().value) == -1.0
+    # The rounding instruction returns +0 for results that round to zero.
+    assert math.copysign(1.0, float(tla.Float32(-0.0).round().value)) == 1.0
+    assert math.copysign(1.0, float(tla.Float32(-0.4).round().value)) == 1.0
+    # Already-integral values keep their value.
+    assert float(tla.Float32(2048.0).round().value) == 2048.0
+
+
+def test_numeric_round_constant_folds_at_declared_precision() -> None:
+    # The literal is materialized at its own type's precision before rounding,
+    # so the host fold agrees with the device instruction: 0.4999 is 0.5 in f16
+    # and bf16 (a tie that rounds away from zero), and 2.4999 is 2.5 in f16.
+    assert float(tla.Float16(0.4999).round().value) == 1.0
+    assert float(tla.BFloat16(0.4999).round().value) == 1.0
+    assert float(tla.Float32(1.49999999).round().value) == 2.0
+    assert float(tla.Float16(2.4999).round().value) == 3.0
+    assert float(tla.Float16(-2.4999).round().value) == -3.0
+
+
+def test_numeric_round_constant_keeps_non_finite_values() -> None:
+    assert math.isnan(float(tla.Float32(float("nan")).round().value))
+    assert float(tla.Float16(float("inf")).round().value) == float("inf")
+    assert float(tla.BFloat16(float("-inf")).round().value) == float("-inf")
+
+
+def test_numeric_round_rejects_unsupported_host_float_type() -> None:
+    with pytest.raises(TypeError, match="requires f16, f32, or bf16 element type"):
+        tla.Float64(2.5).round()
 
 
 @tla.kernel

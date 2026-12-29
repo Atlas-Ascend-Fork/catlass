@@ -1,13 +1,13 @@
 /**
- * This program is free software, you can redistribute it and/or modify.
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This file is a part of the CANN Open Software.
- * Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING
- * BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE. See LICENSE in the root of
- * the software repository for the full text of the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
  */
+
 #ifndef CATLASS_GEMM_KERNEL_GROUPED_MATMUL_SLICE_M_GELU_KERNEL_HPP
 #define CATLASS_GEMM_KERNEL_GROUPED_MATMUL_SLICE_M_GELU_KERNEL_HPP
 
@@ -382,13 +382,19 @@ public:
     CATLASS_DEVICE void MmadWaitUBBuffIdleProc(uint16_t ubStageId)
     {
         AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE_4, PIPE_FIX>(AIV_TO_AIC_FLAG_ID + ubStageId);
-        AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE_4, PIPE_FIX>(AIV_TO_AIC_FLAG_ID + FLAG_ID_MAX + ubStageId);
+        if constexpr (
+            !std::is_same_v<ArchTag, Arch::Ascend950NX_RZ> && !std::is_same_v<ArchTag, Arch::Ascend950NX_ZR>) {
+            AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE_4, PIPE_FIX>(AIV_TO_AIC_FLAG_ID + FLAG_ID_MAX + ubStageId);
+        }
     }
 
     CATLASS_DEVICE void MmadSetUBBuffReadyProc(uint16_t ubStageId)
     {
         AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE_4, PIPE_FIX>(AIC_TO_AIV_FLAG_ID + ubStageId);
-        AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE_4, PIPE_FIX>(AIC_TO_AIV_FLAG_ID + FLAG_ID_MAX + ubStageId);
+        if constexpr (
+            !std::is_same_v<ArchTag, Arch::Ascend950NX_RZ> && !std::is_same_v<ArchTag, Arch::Ascend950NX_ZR>) {
+            AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE_4, PIPE_FIX>(AIC_TO_AIV_FLAG_ID + FLAG_ID_MAX + ubStageId);
+        }
     }
 #endif
 

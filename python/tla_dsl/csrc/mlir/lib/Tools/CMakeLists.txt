@@ -36,6 +36,9 @@ target_include_directories(_tla_type_bridge_native PRIVATE
   ${Python3_INCLUDE_DIRS}
   ${CATLASS_DSL_PYBIND11_INCLUDE_DIRS}
 )
+# Link the CMake target (not $<TARGET_FILE:...>) so the build waits for the
+# full CatlassAggregateCAPI target, including the libCatlassAggregateCAPI.so
+# symlink that -lCatlassAggregateCAPI needs.
 target_link_libraries(_tla_type_bridge_native PRIVATE
   Python3::Module
   CatlassAggregateCAPI

@@ -16,7 +16,6 @@ tla_root="$(cd "${script_dir}/.." && pwd -P)"
 dockerfile="${script_dir}/Dockerfile-Wheelbuild"
 
 platform=""
-tag=""
 no_cache=0
 pull=0
 
@@ -28,10 +27,11 @@ Build the CATLASS Python wheel-build image used by cibuildwheel.
 
 Options:
   --platform PLATFORM  Docker target platform: linux/amd64 or linux/arm64
-  --tag IMAGE          Output image tag (default: catlass-python-wheelbuild:<arch>)
   --no-cache           Disable Docker layer cache
   --pull               Always pull the base image
   -h, --help           Show this help
+
+The output image is tagged catlass-python-wheelbuild:<yyyymmddhhmmss>.
 EOF
 }
 
@@ -40,11 +40,6 @@ while [[ $# -gt 0 ]]; do
     --platform)
       [[ $# -ge 2 ]] || { echo "ERROR: --platform requires a value." >&2; exit 2; }
       platform="$2"
-      shift 2
-      ;;
-    --tag)
-      [[ $# -ge 2 ]] || { echo "ERROR: --tag requires a value." >&2; exit 2; }
-      tag="$2"
       shift 2
       ;;
     --no-cache)
@@ -93,16 +88,14 @@ esac
 
 case "$platform" in
   linux/amd64)
-    arch="x86_64"
     base_image="quay.io/pypa/manylinux_2_28_x86_64"
     ;;
   linux/arm64)
-    arch="aarch64"
     base_image="quay.io/pypa/manylinux_2_28_aarch64"
     ;;
 esac
 
-tag="${tag:-catlass-python-wheelbuild:${arch}}"
+tag="catlass-python-wheelbuild:$(date +%Y%m%d%H%M%S)"
 
 command -v docker >/dev/null 2>&1 || {
   echo "ERROR: docker is not installed or not in PATH." >&2

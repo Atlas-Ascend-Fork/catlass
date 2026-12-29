@@ -47,13 +47,6 @@ RUN rm -f /etc/yum.repos.d/epel*.repo \
 # Preinstall the pyproject build requirements for every Python interpreter
 # that cibuildwheel builds. The wheel build reuses these packages with
 # --no-isolation.
-COPY pyproject.toml /tmp/catlass-python/
-RUN /opt/python/cp312-cp312/bin/python - > /tmp/catlass-build-requires.txt <<'PY'
-import tomllib
-with open("/tmp/catlass-python/pyproject.toml", "rb") as f:
-    data = tomllib.load(f)
-print("\n".join(data["build-system"]["requires"]))
-PY
 RUN set -eu; \
     for python_tag in cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313; do \
       python_bin="/opt/python/${python_tag}/bin/python"; \
@@ -64,7 +57,14 @@ RUN set -eu; \
       if [ -n "${PIP_TRUSTED_HOST}" ]; then \
         "${python_bin}" -m pip config set global.trusted-host "${PIP_TRUSTED_HOST}"; \
       fi; \
-      "${python_bin}" -m pip install --no-cache-dir --disable-pip-version-check -r /tmp/catlass-build-requires.txt; \
+      "${python_bin}" -m pip install --no-cache-dir --disable-pip-version-check \
+        'setuptools>=68' \
+        'wheel' \
+        'cmake>=3.28,<4.0' \
+        'ninja>=1.12' \
+        'pybind11==2.13.6' \
+        'setuptools-scm>=8' \
+        'cann-shmem==1.9.0.post20261224'; \
     done
 
 # The dependency build, patching and artifact pruning live in the mounted
@@ -73,8 +73,7 @@ RUN --mount=type=bind,source=tools,target=/tmp/catlass-tools,ro \
     CATLASS_DSL_PATCH_ROOT=/tmp/catlass-tools/patches \
     bash /tmp/catlass-tools/build_ascend_npu_ir.sh \
       --source /opt/AscendNPU-IR \
-      --prune \
-    && rm -rf /tmp/catlass-python
+      --prune
 
 # All Python package installation is complete in the image. Any later pip
 # command must fail instead of going online.

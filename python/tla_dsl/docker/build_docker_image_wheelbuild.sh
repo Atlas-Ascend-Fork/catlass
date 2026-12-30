@@ -31,7 +31,7 @@ Options:
   --pull               Always pull the base image
   -h, --help           Show this help
 
-The output image is tagged catlass-python-wheelbuild:<yyyymmddhhmmss>.
+The output image is tagged catlass-python-wheelbuild:<yyyymmdd>.
 EOF
 }
 
@@ -95,7 +95,7 @@ case "$platform" in
     ;;
 esac
 
-tag="catlass-python-wheelbuild:$(date +%Y%m%d%H%M%S)"
+tag="catlass-python-wheelbuild:$(date +%Y%m%d)"
 
 command -v docker >/dev/null 2>&1 || {
   echo "ERROR: docker is not installed or not in PATH." >&2

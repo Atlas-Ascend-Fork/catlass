@@ -8,84 +8,56 @@ CATLASS Python 基于 AscendNPU-IR 的 Dialect 构建 TLA Dialect。构建所需
 
 AscendNPU-IR 的版本以 CATLASS 父仓库中的子模块 gitlink 为准（路径 `python/tla_dsl/3rdparty/AscendNPU-IR`，当前为 `stable@693abf31…`）。`.gitmodules` 只记录子模块 URL 与跟踪分支 `stable`，不锁具体 commit。具体的环境版本要求统一见[环境准备](environment.md#构建环境要求)。
 
-## 获取源码
+## 使用脚本构建
 
-AscendNPU-IR 是 CATLASS 的 Git 子模块，并包含自身子模块。在 CATLASS 仓库根目录递归初始化：
+构建脚本 `python/tla_dsl/tools/build_ascend_npu_ir.sh` 自动完成 AscendNPU-IR 源码获取或校验、子模块初始化、CATLASS 补丁应用、`lit` 安装、编译和构建产物校验。将 `/path/to/catlass` 替换为实际 CATLASS 仓库路径后执行：
 
 ```bash
-# /path/to/catlass 需替换为你 clone 的 CATLASS 仓库实际路径
 cd /path/to/catlass
-git submodule sync --recursive
-git submodule update --init --recursive python/tla_dsl/3rdparty/AscendNPU-IR
+bash python/tla_dsl/tools/build_ascend_npu_ir.sh --jobs 128
 ```
 
-确认检出的提交与 CATLASS 父仓库记录的子模块 gitlink（当前为 `stable@693abf31…`）一致：
+`--jobs 128` 只是示例，默认值为 `64`，可根据可用 CPU、内存和磁盘 I/O 调整；并发数过大时可能耗尽资源。
+
+脚本默认使用 `python/tla_dsl/3rdparty/AscendNPU-IR` 作为源码与构建根目录。目录为空或不存在时，脚本按固定 revision `693abf31f3d88d13d30d9578fcf6513b90c0ee33` 做浅克隆；目录已是 Git 仓库时，脚本校验其 `HEAD` 与固定 revision 一致，不一致时直接退出；目录非空且不是 Git 仓库时报错退出。可通过 `--source PATH` 或环境变量 `CATLASS_DSL_ASCENDNPU_IR_ROOT` 指定其他源码目录，规则相同。
+
+脚本在构建前检查 `git`、`clang`、`clang++`、`ld.lld`、`cmake`、`ninja` 和 Python，缺失时输出错误并退出。编译器默认使用 `clang`、`clang++`，可通过 `CC`、`CXX` 指定；Python 默认使用 `python`，可通过 `CATLASS_DSL_PYTHON` 指定。例如：
 
 ```bash
-git submodule status python/tla_dsl/3rdparty/AscendNPU-IR
-git -C python/tla_dsl/3rdparty/AscendNPU-IR rev-parse HEAD
+CC="$(command -v clang-19)" \
+CXX="$(command -v clang++-19)" \
+CATLASS_DSL_PYTHON=python3 \
+bash python/tla_dsl/tools/build_ascend_npu_ir.sh --jobs 128
 ```
 
-CATLASS Python 的兼容范围以仓库记录的 AscendNPU-IR 固定版本（revision）为准。
+常用选项：
 
-## 构建
+| 选项 | 说明 |
+| --- | --- |
+| `--source PATH` | 指定源码与构建根目录，默认 `python/tla_dsl/3rdparty/AscendNPU-IR` |
+| `--jobs N` | 设置编译并发数，默认 `64` |
+| `--debug` | 使用 Debug 配置构建，默认 Release |
+| `--clean` | 构建前清理已有 `build` 目录 |
+| `--prune` | 构建后仅保留安装产物和 MLIR 源码，移除 `.git`、构建中间文件及未使用源码；仅适用于新建或空源码目录 |
+| `-h`、`--help` | 显示帮助信息 |
 
-在 AscendNPU-IR 源码根目录执行以下命令。先逐个检查工具，找到时 `command -v` 会输出名称或路径，缺失项会显示 `MISSING`。
-
-```bash
-for tool in clang clang++ ld.lld cmake ninja; do
-    command -v "$tool" || printf 'MISSING: %s\n' "$tool"
-done
-```
-
-```bash
-export CATLASS_DSL_ASCENDNPU_IR_ROOT="/path/to/catlass/python/tla_dsl/3rdparty/AscendNPU-IR"
-
-bash /path/to/catlass/python/tla_dsl/tools/patches/apply_patch.sh
-
-cd $CATLASS_DSL_ASCENDNPU_IR_ROOT
-./build-tools/build.sh \
-  --c-compiler /path/to/clang \
-  --cxx-compiler /path/to/clang++ \
-  '--add-cmake-options=-DCMAKE_SYSROOT=/' \
-  '--add-cmake-options=-DLLVM_ENABLE_ZSTD=OFF' \
-  '--add-cmake-options=-DLLVM_ENABLE_RTTI=ON' \
-  --build-type Release \
-  -j 128 \
-  --enable-assertion \
-  --disable-werror \
-  --disable-mlir-werror \
-  --disable-bishengir-werror \
-  --build-triton \
-  --enable-lld \
-  --bishengir-publish OFF \
-  --build ./build
-```
-
-将 `/path/to/clang` 和 `/path/to/clang++` 替换为实际编译器路径，例如 `$(command -v clang-19)` 和 `$(command -v clang++-19)` 对应的结果。`-j 128` 只是示例，请根据可用 CPU、内存和磁盘 I/O 调整；并发数过大会导致资源耗尽。
+可用环境变量包括 `CATLASS_DSL_ASCENDNPU_IR_ROOT`、`CATLASS_DSL_ASCENDNPU_IR_BUILD_JOBS`、`CATLASS_DSL_PATCH_ROOT`、`CC`、`CXX` 和 `CATLASS_DSL_PYTHON`。
 
 ## 验证构建产物
 
-仍在 AscendNPU-IR 源码根目录执行：
+脚本在编译完成后检查以下安装产物，任一缺失时以非零状态退出：
 
-```bash
-install_paths=(
-  build/install/include/bishengir/Dialect/HIVM/IR/HIVM.h
-  build/install/include/bishengir/Interfaces/BiShengIREnums.h.inc
-  build/install/lib/cmake/mlir/MLIRConfig.cmake
-  build/install/lib/cmake/llvm/LLVMConfig.cmake
-  build/install/lib/libBiShengIRHIVMDialect.a
-  build/install/lib/libMLIRHIVMAVEToStandard.a
-)
-for p in "${install_paths[@]}"; do
-  [[ -e "$p" ]] && echo "OK   $p" || echo "MISS $p"
-done
+```text
+build/install/include/bishengir/Dialect/HIVM/IR/HIVM.h
+build/install/include/bishengir/Interfaces/BiShengIREnums.h.inc
+build/install/lib/cmake/mlir/MLIRConfig.cmake
+build/install/lib/cmake/llvm/LLVMConfig.cmake
+build/install/lib/libBiShengIRHIVMDialect.a
+build/install/lib/libMLIRHIVMAVEToStandard.a
 ```
 
-将当前构建树导出为：
+构建成功后脚本输出 `CATLASS_DSL_PREBUILT_ASCENDNPU_IR` 的导出命令，设置该环境变量后返回 Python 子项目，按照[构建 CATLASS Python](build.md)和[运行测试用例](testing.md)继续：
 
 ```bash
-export CATLASS_DSL_PREBUILT_ASCENDNPU_IR="$PWD"
+export CATLASS_DSL_PREBUILT_ASCENDNPU_IR="/path/to/catlass/python/tla_dsl/3rdparty/AscendNPU-IR"
 ```
-
-然后返回 Python 子项目并按照[构建 CATLASS Python](build.md)和[运行测试用例](testing.md)继续。

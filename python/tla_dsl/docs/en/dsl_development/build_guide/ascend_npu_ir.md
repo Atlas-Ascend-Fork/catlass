@@ -8,84 +8,56 @@ CATLASS Python builds the TLA Dialect on top of the AscendNPU-IR Dialect. The so
 
 The AscendNPU-IR version is the submodule gitlink recorded in the CATLASS parent repository (path `python/tla_dsl/3rdparty/AscendNPU-IR`, currently `stable@693abf31…`). `.gitmodules` only records the submodule URL and tracking branch `stable`; it does not pin a commit. For specific environment version requirements, see [Environment Preparation](environment.md#build-environment-requirements).
 
-## Getting the Source Code
+## Building with the Script
 
-AscendNPU-IR is a Git submodule of CATLASS and contains its own submodules. Recursively initialize it in the CATLASS repository root:
+The build script `python/tla_dsl/tools/build_ascend_npu_ir.sh` automatically handles AscendNPU-IR source checkout or validation, submodule initialization, CATLASS patch application, `lit` installation, compilation, and build artifact verification. Replace `/path/to/catlass` with the actual CATLASS repository path and run:
 
 ```bash
-# Replace /path/to/catlass with the actual path of the CATLASS repository you cloned
 cd /path/to/catlass
-git submodule sync --recursive
-git submodule update --init --recursive python/tla_dsl/3rdparty/AscendNPU-IR
+bash python/tla_dsl/tools/build_ascend_npu_ir.sh --jobs 128
 ```
 
-Confirm that the checked-out commit matches the submodule gitlink recorded by CATLASS in the parent repository (currently `stable@693abf31…`):
+`--jobs 128` is only an example; the default is `64`. Adjust it based on available CPU, memory, and disk I/O, since too much concurrency can exhaust resources.
+
+By default, the script uses `python/tla_dsl/3rdparty/AscendNPU-IR` as the source and build root. If the directory is empty or does not exist, the script performs a shallow clone at the fixed revision `693abf31f3d88d13d30d9578fcf6513b90c0ee33`; if the directory is already a Git repository, the script verifies that its `HEAD` matches the fixed revision and exits on a mismatch; if the directory is non-empty and not a Git repository, the script reports an error and exits. Use `--source PATH` or the `CATLASS_DSL_ASCENDNPU_IR_ROOT` environment variable to specify another source directory, with the same rules.
+
+Before building, the script checks `git`, `clang`, `clang++`, `ld.lld`, `cmake`, `ninja`, and Python, and exits with an error if any is missing. The compilers default to `clang` and `clang++`, and can be specified with `CC` and `CXX`; Python defaults to `python`, and can be specified with `CATLASS_DSL_PYTHON`. For example:
 
 ```bash
-git submodule status python/tla_dsl/3rdparty/AscendNPU-IR
-git -C python/tla_dsl/3rdparty/AscendNPU-IR rev-parse HEAD
+CC="$(command -v clang-19)" \
+CXX="$(command -v clang++-19)" \
+CATLASS_DSL_PYTHON=python3 \
+bash python/tla_dsl/tools/build_ascend_npu_ir.sh --jobs 128
 ```
 
-The compatibility scope of CATLASS Python is determined by the fixed AscendNPU-IR revision recorded in the repository.
+Common options:
 
-## Build
+| Option | Description |
+| --- | --- |
+| `--source PATH` | Source and build root (default: `python/tla_dsl/3rdparty/AscendNPU-IR`) |
+| `--jobs N` | Build parallelism (default: `64`) |
+| `--debug` | Build with the Debug configuration (default: Release) |
+| `--clean` | Remove the existing `build` directory before building |
+| `--prune` | After building, keep only installed artifacts and MLIR sources, removing `.git`, intermediate build files, and unused sources; only applies to a new or empty source directory |
+| `-h`, `--help` | Show help |
 
-Run the following commands from the AscendNPU-IR source root. Check each tool individually. `command -v` prints the name or path when found, and missing tools are marked `MISSING`.
+Available environment variables include `CATLASS_DSL_ASCENDNPU_IR_ROOT`, `CATLASS_DSL_ASCENDNPU_IR_BUILD_JOBS`, `CATLASS_DSL_PATCH_ROOT`, `CC`, `CXX`, and `CATLASS_DSL_PYTHON`.
+
+## Verifying Build Artifacts
+
+After compilation, the script checks the following installed artifacts and exits with a non-zero status if any is missing:
+
+```text
+build/install/include/bishengir/Dialect/HIVM/IR/HIVM.h
+build/install/include/bishengir/Interfaces/BiShengIREnums.h.inc
+build/install/lib/cmake/mlir/MLIRConfig.cmake
+build/install/lib/cmake/llvm/LLVMConfig.cmake
+build/install/lib/libBiShengIRHIVMDialect.a
+build/install/lib/libMLIRHIVMAVEToStandard.a
+```
+
+After a successful build, the script prints the export command for `CATLASS_DSL_PREBUILT_ASCENDNPU_IR`. Set this environment variable, return to the Python subproject, and continue with [Building CATLASS Python](build.md) and [Running Test Cases](testing.md):
 
 ```bash
-for tool in clang clang++ ld.lld cmake ninja; do
-    command -v "$tool" || printf 'MISSING: %s\n' "$tool"
-done
+export CATLASS_DSL_PREBUILT_ASCENDNPU_IR="/path/to/catlass/python/tla_dsl/3rdparty/AscendNPU-IR"
 ```
-
-```bash
-export CATLASS_DSL_ASCENDNPU_IR_ROOT="/path/to/catlass/python/tla_dsl/3rdparty/AscendNPU-IR"
-
-bash /path/to/catlass/python/tla_dsl/tools/patches/apply_patch.sh
-
-cd $CATLASS_DSL_ASCENDNPU_IR_ROOT
-./build-tools/build.sh \
-  --c-compiler /path/to/clang \
-  --cxx-compiler /path/to/clang++ \
-  '--add-cmake-options=-DCMAKE_SYSROOT=/' \
-  '--add-cmake-options=-DLLVM_ENABLE_ZSTD=OFF' \
-  '--add-cmake-options=-DLLVM_ENABLE_RTTI=ON' \
-  --build-type Release \
-  -j 128 \
-  --enable-assertion \
-  --disable-werror \
-  --disable-mlir-werror \
-  --disable-bishengir-werror \
-  --build-triton \
-  --enable-lld \
-  --bishengir-publish OFF \
-  --build ./build
-```
-
-Replace `/path/to/clang` and `/path/to/clang++` with the actual compiler paths, for example the results of `$(command -v clang-19)` and `$(command -v clang++-19)`. `-j 128` is only an example; adjust it based on available CPU, memory, and disk I/O, since too much concurrency exhausts resources.
-
-## Verifying the Build Artifacts
-
-Still in the AscendNPU-IR source root directory, run:
-
-```bash
-install_paths=(
-  build/install/include/bishengir/Dialect/HIVM/IR/HIVM.h
-  build/install/include/bishengir/Interfaces/BiShengIREnums.h.inc
-  build/install/lib/cmake/mlir/MLIRConfig.cmake
-  build/install/lib/cmake/llvm/LLVMConfig.cmake
-  build/install/lib/libBiShengIRHIVMDialect.a
-  build/install/lib/libMLIRHIVMAVEToStandard.a
-)
-for p in "${install_paths[@]}"; do
-  [[ -e "$p" ]] && echo "OK   $p" || echo "MISS $p"
-done
-```
-
-Export the current build tree as:
-
-```bash
-export CATLASS_DSL_PREBUILT_ASCENDNPU_IR="$PWD"
-```
-
-Then return to the CATLASS Python subproject and continue with [Building CATLASS Python](build.md) and [Running Test Cases](testing.md).
